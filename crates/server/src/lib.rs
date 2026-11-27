@@ -2,9 +2,14 @@
 //! all in one process backed by one SQLite file.
 
 pub mod api;
+pub mod auth;
 pub mod db;
+pub mod gateway;
+pub mod hub;
+pub mod store;
 
 use std::future::Future;
+use std::sync::Arc;
 
 use axum::Router;
 use tokio::net::TcpListener;
@@ -13,10 +18,44 @@ use tokio::net::TcpListener;
 #[derive(Clone)]
 pub struct AppState {
     pub db: db::Db,
+    pub hub: Arc<hub::Hub>,
+    pub login_throttle: Arc<auth::LoginThrottle>,
+}
+
+impl AppState {
+    pub fn new(db: db::Db) -> Self {
+        Self {
+            db,
+            hub: Arc::default(),
+            login_throttle: Arc::default(),
+        }
+    }
+
+    pub async fn server_name(&self) -> anyhow::Result<String> {
+        Ok(self
+            .db
+            .setting("server_name")
+            .await?
+            .unwrap_or_else(|| "Nerve".into()))
+    }
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new().nest("/api", api::routes()).with_state(state)
+}
+
+/// While the server has no accounts, mint a fresh single-use invite for the
+/// owner and return its code. Returns `None` once anyone has signed up.
+pub async fn owner_invite_if_needed(db: &db::Db) -> anyhow::Result<Option<String>> {
+    db.call(|c| {
+        if store::user_count(c)? > 0 {
+            return Ok(None);
+        }
+        let code = auth::new_invite_code();
+        store::reset_owner_invite(c, &code)?;
+        Ok(Some(code))
+    })
+    .await
 }
 
 /// Serve until `shutdown` resolves, then finish in-flight requests and return.

@@ -9,7 +9,10 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// Schema migrations, applied in order. Never edit a released one; append a new file.
 /// The applied count is stored in SQLite's `user_version`.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_accounts_and_chat.sql"),
+];
 
 /// Handle to the database. Cheap to clone.
 ///
@@ -98,6 +101,32 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn write_ahead_log_stays_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nerve.db");
+        let db = Db::open(&path).unwrap();
+        for i in 0..3000 {
+            db.call(move |c| {
+                c.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                    (format!("k{i}"), "x".repeat(1000)),
+                )
+            })
+            .await
+            .unwrap();
+        }
+        let wal = std::fs::metadata(dir.path().join("nerve.db-wal"))
+            .unwrap()
+            .len();
+        let main = std::fs::metadata(&path).unwrap().len();
+        assert!(wal < 8 << 20, "WAL grew to {wal} bytes (main db {main})");
+        assert!(
+            main > 1 << 20,
+            "nothing checkpointed into main db ({main} bytes)"
+        );
+    }
 
     #[tokio::test]
     async fn fresh_database_is_fully_migrated() {

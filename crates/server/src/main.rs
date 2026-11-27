@@ -43,7 +43,14 @@ async fn main() -> anyhow::Result<()> {
         "nerve-server listening"
     );
 
-    nerve_server::serve(listener, AppState { db }, shutdown_signal()).await?;
+    if let Some(code) = nerve_server::owner_invite_if_needed(&db).await? {
+        tracing::warn!(
+            "no accounts yet: create the owner account with invite code {code} \
+             (single use; a new one is printed on each start until someone signs up)"
+        );
+    }
+
+    nerve_server::serve(listener, AppState::new(db), shutdown_signal()).await?;
     tracing::info!("shut down cleanly");
     Ok(())
 }

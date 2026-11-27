@@ -20,3 +20,7 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.
 - `unsafe` is forbidden workspace-wide (crates that need FFI opt out explicitly).
 - API errors are JSON `nerve_proto::ApiError` with a stable `code`.
+- SQL lives in `crates/server/src/store.rs`. Any `INSERT/UPDATE ... RETURNING` must go through
+  `write_returning`, never `query_row`: a statement reset before completion skips SQLite's
+  automatic WAL checkpoint and the WAL grows without bound (regression test in store.rs).
+- Every state change publishes a `ServerEvent` through `Hub`, after the DB write succeeds.
