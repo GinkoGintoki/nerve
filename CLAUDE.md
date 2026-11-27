@@ -16,6 +16,11 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Must-have: every user can stream 1080p60 with system audio; push-to-talk and voice activation.
 - Server runs on the owner's home machine: home upload bandwidth is the main constraint.
 
+## Media findings so far (see crates/media-spike/README.md)
+- macOS builds that link libwebrtc need `-C link-arg=-ObjC` (crate build.rs).
+- Start WebRTC's bandwidth estimate at the max bitrate; use zero playout delay for streams.
+- Opt out of macOS App Nap while streaming. Prefer HW H.264; fall back to VP9 (not OpenH264).
+
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.
 - `unsafe` is forbidden workspace-wide (crates that need FFI opt out explicitly).
