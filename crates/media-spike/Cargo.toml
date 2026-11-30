@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+cpal = "0.18.2"
 env_logger = "0.11.12"
 futures-util = "0.3.34"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
@@ -20,3 +21,6 @@ libwebrtc = "0.4.2"
 log = "0.4.35"
 sysinfo = "0.38.4"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "12.0.0", features = ["macos_13_0"] }

@@ -2,7 +2,7 @@
 //!
 //! source (screen or test pattern) → NativeVideoSource → encoder → sender
 //! PeerConnection ⇄ loopback UDP ⇄ receiver PeerConnection → decoder →
-//! BGRA frame for the UI.
+//! BGRA frame for the UI. Sound rides the same connection (see `audio`).
 //!
 //! Every frame carries its capture wall-clock time in a packet trailer, so the
 //! receiver can measure true capture → decoded delay.
@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, anyhow};
 use futures_util::{FutureExt, StreamExt};
 use gpui::RenderImage;
+use libwebrtc::audio_source::AudioSourceOptions;
+use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::desktop_capturer::{
     CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame,
 };
@@ -28,6 +30,7 @@ use libwebrtc::video_stream::native::NativeVideoStream;
 use tokio::sync::{mpsc, watch};
 
 use crate::Args;
+use crate::audio::{self, AudioCounters, AudioSource};
 use crate::stats::{Sample, SampleWindow};
 
 /// Encode at most this many pixels tall; wider-than-16:9 screens keep their aspect.
@@ -63,6 +66,7 @@ pub fn start(args: Args, runtime: &tokio::runtime::Runtime) -> anyhow::Result<Ou
     let pipeline = Pipeline {
         args,
         counters,
+        audio: Arc::default(),
         frame_tx,
         stats_tx,
     };
@@ -78,6 +82,7 @@ pub fn start(args: Args, runtime: &tokio::runtime::Runtime) -> anyhow::Result<Ou
 struct Pipeline {
     args: Args,
     counters: Arc<Counters>,
+    audio: Arc<AudioCounters>,
     frame_tx: watch::Sender<Option<Arc<RenderImage>>>,
     stats_tx: watch::Sender<Option<Sample>>,
 }
@@ -165,6 +170,43 @@ impl Pipeline {
             })
             .map_err(|e| anyhow!("bitrate: {e:?}"))?;
 
+        // Sound: stereo Opus at music quality, no voice processing (echo
+        // cancellation or noise suppression would mangle music and games).
+        let audio_kind = self.args.audio_source();
+        let audio_kbps = self.args.audio_kbps;
+        let audio_source = if audio_kind == AudioSource::Off {
+            None
+        } else {
+            let source = NativeAudioSource::new(
+                AudioSourceOptions::default(),
+                audio::RATE,
+                audio::CHANNELS,
+                0,
+            );
+            let track = factory.create_audio_track("sound", source.clone());
+            send_pc
+                .add_transceiver(
+                    MediaStreamTrack::Audio(track),
+                    RtpTransceiverInit {
+                        direction: RtpTransceiverDirection::SendOnly,
+                        stream_ids: vec!["screen".into()],
+                        send_encodings: vec![RtpEncodingParameters {
+                            max_bitrate: Some(audio_kbps as u64 * 1000),
+                            ..Default::default()
+                        }],
+                    },
+                )
+                .map_err(|e| anyhow!("add audio transceiver: {e:?}"))?;
+            Some(source)
+        };
+        let music = |sdp: SessionDescription| {
+            SessionDescription::parse(
+                &audio::opus_music_sdp(&sdp.to_string(), audio_kbps),
+                sdp.sdp_type(),
+            )
+            .map_err(|e| anyhow!("munged sdp: {e:?}"))
+        };
+
         // Capture timestamps travel inside each encoded frame.
         let trailer = packet_trailer::create_sender_handler(&factory, &sender);
         trailer.set_enabled(true);
@@ -190,6 +232,7 @@ impl Pipeline {
             .create_offer(OfferOptions::default())
             .await
             .map_err(|e| anyhow!("offer: {e:?}"))?;
+        let offer = music(offer)?;
         send_pc
             .set_local_description(offer.clone())
             .await
@@ -202,6 +245,7 @@ impl Pipeline {
             .create_answer(AnswerOptions::default())
             .await
             .map_err(|e| anyhow!("answer: {e:?}"))?;
+        let answer = music(answer)?;
         recv_pc
             .set_local_description(answer.clone())
             .await
@@ -233,28 +277,59 @@ impl Pipeline {
                 crate::Source::Screen => screen_loop(source, &args, counters),
             })?;
 
-        // Receive and decode.
-        let event = tokio::time::timeout(Duration::from_secs(10), track_rx.recv())
-            .await
-            .context("no remote track within 10 s (connection failed?)")?
-            .context("track channel closed")?;
-        let MediaStreamTrack::Video(remote) = event.track else {
-            anyhow::bail!("remote track isn't video");
+        if let Some(source) = audio_source.clone() {
+            let blocks = audio::start_source(audio_kind, self.audio.clone())?;
+            tokio::spawn(audio::feed(
+                source,
+                blocks,
+                self.audio.clone(),
+                audio_kind == AudioSource::System,
+            ));
+        }
+        let speaker = match (self.args.play, &audio_source) {
+            (true, Some(_)) => match audio::open_speaker() {
+                Ok(speaker) => Some(speaker),
+                Err(err) => {
+                    eprintln!("can't play sound: {err:#}");
+                    None
+                }
+            },
+            _ => None,
         };
-        let receive_trailer = packet_trailer::create_receiver_handler(&factory, &event.receiver);
-        receive_trailer.set_enabled(true);
-        remote.set_packet_trailer_handler(receive_trailer);
-        let stream = NativeVideoStream::new(remote);
-        tokio::spawn(receive_loop(
-            stream,
-            self.counters.clone(),
-            self.frame_tx.clone(),
-        ));
+
+        // Receive and decode.
+        let (mut got_video, mut got_audio) = (false, audio_source.is_none());
+        while !(got_video && got_audio) {
+            let event = tokio::time::timeout(Duration::from_secs(10), track_rx.recv())
+                .await
+                .context("remote tracks missing after 10 s (connection failed?)")?
+                .context("track channel closed")?;
+            match event.track {
+                MediaStreamTrack::Video(remote) => {
+                    let receive_trailer =
+                        packet_trailer::create_receiver_handler(&factory, &event.receiver);
+                    receive_trailer.set_enabled(true);
+                    remote.set_packet_trailer_handler(receive_trailer);
+                    let stream = NativeVideoStream::new(remote);
+                    tokio::spawn(receive_loop(
+                        stream,
+                        self.counters.clone(),
+                        self.frame_tx.clone(),
+                    ));
+                    got_video = true;
+                }
+                MediaStreamTrack::Audio(remote) => {
+                    tokio::spawn(audio::receive(remote, self.audio.clone(), speaker.clone()));
+                    got_audio = true;
+                }
+            }
+        }
 
         stats_loop(
             send_pc,
             recv_pc,
             self.counters,
+            self.audio,
             self.stats_tx,
             self.args.clone(),
         )
@@ -462,6 +537,7 @@ async fn stats_loop(
     send_pc: PeerConnection,
     recv_pc: PeerConnection,
     counters: Arc<Counters>,
+    audio: Arc<AudioCounters>,
     stats_tx: watch::Sender<Option<Sample>>,
     args: Args,
 ) {
@@ -484,7 +560,14 @@ async fn stats_loop(
 
         if let Ok(stats) = send_pc.get_stats().await {
             let mut codec_ids = Vec::new();
+            let mut audio_codec_id = None;
             for s in &stats {
+                if let RtcStats::OutboundRtp(o) = s
+                    && o.stream.kind == "audio"
+                {
+                    sample.audio_bytes_sent = o.sent.bytes_sent;
+                    audio_codec_id = Some(o.stream.codec_id.clone());
+                }
                 if let RtcStats::OutboundRtp(o) = s
                     && o.stream.kind == "video"
                 {
@@ -506,10 +589,28 @@ async fn stats_loop(
                 {
                     sample.codec = c.codec.mime_type.clone();
                 }
+                if let RtcStats::Codec(c) = s
+                    && audio_codec_id.as_ref() == Some(&c.rtc.id)
+                {
+                    sample.audio_codec = format!(
+                        "{} {}ch",
+                        c.codec.mime_type.trim_start_matches("audio/"),
+                        c.codec.channels
+                    );
+                }
             }
         }
         if let Ok(stats) = recv_pc.get_stats().await {
             for s in &stats {
+                if let RtcStats::InboundRtp(i) = s
+                    && i.stream.kind == "audio"
+                {
+                    sample.audio_samples_total = i.inbound.total_samples_received;
+                    sample.audio_concealed_total = i.inbound.concealed_samples;
+                    sample.audio_jitter_delay_total = i.inbound.jitter_buffer_delay;
+                    sample.audio_jitter_count_total = i.inbound.jitter_buffer_emitted_count;
+                    sample.audio_packets_lost = i.received.packets_lost;
+                }
                 if let RtcStats::InboundRtp(i) = s
                     && i.stream.kind == "video"
                 {
@@ -535,6 +636,12 @@ async fn stats_loop(
         sample.decoded = counters.decoded.swap(0, Ordering::Relaxed);
         let delays = std::mem::take(&mut *counters.delays_us.lock().unwrap());
         sample.set_delays(delays);
+        sample.audio_frames_sent = audio.frames_sent.swap(0, Ordering::Relaxed);
+        sample.audio_frames_received = audio.frames_received.swap(0, Ordering::Relaxed);
+        sample.audio_send_peak = audio.send_peak.swap(0, Ordering::Relaxed);
+        sample.audio_receive_peak = audio.receive_peak.swap(0, Ordering::Relaxed);
+        let audio_delays = std::mem::take(&mut *audio.delays_us.lock().unwrap());
+        sample.set_audio_delays(audio_delays);
         window.push(&mut sample);
 
         println!("{}", sample.line());

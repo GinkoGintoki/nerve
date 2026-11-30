@@ -20,6 +20,8 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - macOS builds that link libwebrtc need `-C link-arg=-ObjC` (crate build.rs).
 - Start WebRTC's bandwidth estimate at the max bitrate; use zero playout delay for streams.
 - Opt out of macOS App Nap while streaming. Prefer HW H.264; fall back to VP9 (not OpenH264).
+- System sound on macOS: ScreenCaptureKit with excludesCurrentProcessAudio (no echo loops);
+  Opus stereo via SDP fmtp `stereo=1;maxaveragebitrate`; no AEC/NS on screen sound.
 
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.

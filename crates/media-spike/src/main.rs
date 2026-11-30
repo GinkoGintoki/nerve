@@ -11,8 +11,10 @@
 //! ```sh
 //! cargo run --release -p media-spike -- --source pattern --seconds 20
 //! cargo run --release -p media-spike -- --source screen
+//! cargo run --release -p media-spike -- --source screen --play   # hear the received sound
 //! ```
 
+mod audio;
 mod media;
 mod stats;
 mod ui;
@@ -114,6 +116,25 @@ pub struct Args {
     /// Use the macOS system picker to choose what to share.
     #[arg(long)]
     pub picker: bool,
+    /// Sound sent along with the video.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub audio: audio::AudioSource,
+    /// Opus bitrate for the sound.
+    #[arg(long, default_value_t = 128)]
+    pub audio_kbps: u32,
+    /// Play the received sound through the speakers.
+    #[arg(long)]
+    pub play: bool,
+}
+
+impl Args {
+    pub fn audio_source(&self) -> audio::AudioSource {
+        match (self.audio, self.source) {
+            (audio::AudioSource::Auto, Source::Screen) => audio::AudioSource::System,
+            (audio::AudioSource::Auto, Source::Pattern) => audio::AudioSource::Tone,
+            (other, _) => other,
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
