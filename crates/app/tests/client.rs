@@ -1,0 +1,358 @@
+//! The app's networking and chat state against a real Nerve server running
+//! in this process.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use nerve_app::client::{Api, Gateway, GatewayUpdate, Page};
+use nerve_app::state::Chat;
+use nerve_proto::{ClientEvent, ServerEvent};
+use nerve_server::{AppState, db::Db};
+use tokio::sync::{mpsc, oneshot};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct Server {
+    addr: SocketAddr,
+    owner_invite: Option<String>,
+    _stop: oneshot::Sender<()>,
+}
+
+async fn start_on(addr: &str, db_path: Option<&Path>) -> Server {
+    let db = match db_path {
+        Some(path) => Db::open(path).unwrap(),
+        None => Db::open_in_memory().unwrap(),
+    };
+    let owner_invite = nerve_server::owner_invite_if_needed(&db).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(nerve_server::serve(listener, AppState::new(db), async {
+        let _ = stopped.await;
+    }));
+    Server {
+        addr,
+        owner_invite,
+        _stop: stop,
+    }
+}
+
+async fn start() -> Server {
+    start_on("127.0.0.1:0", None).await
+}
+
+impl Server {
+    fn api(&self) -> Api {
+        Api::new(&self.addr.to_string()).unwrap()
+    }
+
+    async fn owner(&self) -> Api {
+        let auth = self
+            .api()
+            .register(
+                self.owner_invite.as_deref().unwrap(),
+                "ana",
+                Some("Ana"),
+                "password1",
+            )
+            .await
+            .unwrap();
+        self.api().with_token(auth.token)
+    }
+}
+
+async fn member(server: &Server, owner: &Api, name: &str) -> Api {
+    let invite = owner.create_invite().await.unwrap();
+    let auth = server
+        .api()
+        .register(&invite.code, name, None, "password1")
+        .await
+        .unwrap();
+    server.api().with_token(auth.token)
+}
+
+fn gateway(api: &Api) -> (Gateway, mpsc::UnboundedReceiver<GatewayUpdate>) {
+    Gateway::spawn(
+        &tokio::runtime::Handle::current(),
+        api.gateway_url(),
+        api.token().unwrap().to_owned(),
+    )
+}
+
+/// Next server event, skipping connection status updates.
+async fn next_event(updates: &mut mpsc::UnboundedReceiver<GatewayUpdate>) -> ServerEvent {
+    loop {
+        match tokio::time::timeout(WAIT, updates.recv()).await {
+            Ok(Some(GatewayUpdate::Event(event))) => return *event,
+            Ok(Some(GatewayUpdate::Connecting { .. })) => continue,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+}
+
+/// Apply events to `chat` until one matches `want`; returns that one.
+async fn until(
+    updates: &mut mpsc::UnboundedReceiver<GatewayUpdate>,
+    chat: &mut Chat,
+    want: impl Fn(&ServerEvent) -> bool,
+) -> ServerEvent {
+    loop {
+        let event = next_event(updates).await;
+        chat.apply(event.clone());
+        if want(&event) {
+            return event;
+        }
+    }
+}
+
+async fn next_update(updates: &mut mpsc::UnboundedReceiver<GatewayUpdate>) -> GatewayUpdate {
+    tokio::time::timeout(WAIT, updates.recv())
+        .await
+        .expect("an update in time")
+        .expect("gateway still running")
+}
+
+#[tokio::test]
+async fn sign_up_and_sign_in_errors_are_readable() {
+    let server = start().await;
+    let owner = server.owner().await;
+    let me = owner.me().await.unwrap();
+    assert_eq!(
+        (me.username.as_str(), me.display_name.as_str()),
+        ("ana", "Ana")
+    );
+
+    let wrong = server.api().login("Ana ", "nope-nope").await.unwrap_err();
+    assert_eq!(wrong.code(), Some("invalid_credentials"));
+    assert!(!wrong.to_string().is_empty());
+
+    let ok = server.api().login("  ANA", "password1").await;
+    assert!(ok.is_ok(), "usernames are trimmed and lowercased");
+
+    let bad_invite = server
+        .api()
+        .register("zzzzzzzzzz", "bob", None, "password1")
+        .await
+        .unwrap_err();
+    assert!(bad_invite.code().is_some(), "{bad_invite:?}");
+
+    let unreachable = Api::new("127.0.0.1:1").unwrap().info().await.unwrap_err();
+    assert!(
+        unreachable
+            .to_string()
+            .starts_with("can't reach the server"),
+        "{unreachable}"
+    );
+}
+
+#[tokio::test]
+async fn live_chat_between_two_people() {
+    let server = start().await;
+    let ana = server.owner().await;
+    let (_ana_gw, mut ana_events) = gateway(&ana);
+    let mut ana_chat = Chat::default();
+    ana_chat.apply(next_event(&mut ana_events).await);
+    let general = ana_chat.first_text_channel().expect("a text channel");
+
+    // Bob joins with an invite and comes online.
+    let bob = member(&server, &ana, "bob").await;
+    until(
+        &mut ana_events,
+        &mut ana_chat,
+        |e| matches!(e, ServerEvent::UserJoined { user } if user.username == "bob"),
+    )
+    .await;
+    let (bob_gw, mut bob_events) = gateway(&bob);
+    let mut bob_chat = Chat::default();
+    bob_chat.apply(next_event(&mut bob_events).await);
+    let bob_id = bob_chat.me_id().unwrap();
+    until(
+        &mut ana_events,
+        &mut ana_chat,
+        |e| matches!(e, ServerEvent::Presence { user_id, online: true } if *user_id == bob_id),
+    )
+    .await;
+    assert_eq!(ana_chat.members().0.len(), 2, "both online");
+
+    // Ana opens #general, then Bob types and sends.
+    let page = ana.messages(general, Page::Latest).await.unwrap();
+    ana_chat.latest_loaded(general, page, 50);
+    bob_gw.send(ClientEvent::Typing {
+        channel_id: general,
+    });
+    until(&mut ana_events, &mut ana_chat, |e| {
+        matches!(e, ServerEvent::Typing { .. })
+    })
+    .await;
+    let typers = ana_chat.typing_in(general, std::time::Instant::now());
+    assert_eq!(
+        typers
+            .iter()
+            .map(|u| u.username.as_str())
+            .collect::<Vec<_>>(),
+        ["bob"]
+    );
+
+    bob_chat.latest_loaded(general, vec![], 50);
+    bob_chat.add_pending(general, "n-1".into(), "hello ana".into());
+    let sent = bob.send_message(general, "hello ana", "n-1").await;
+    bob_chat.send_finished(general, "n-1", sent.map_err(|e| e.to_string()));
+    until(&mut bob_events, &mut bob_chat, |e| {
+        matches!(e, ServerEvent::MessageCreated { .. })
+    })
+    .await;
+    let log = bob_chat.log(general).unwrap();
+    assert!(log.pending.is_empty());
+    assert_eq!(log.messages.len(), 1, "own message shows exactly once");
+
+    until(&mut ana_events, &mut ana_chat, |e| {
+        matches!(e, ServerEvent::MessageCreated { .. })
+    })
+    .await;
+    let log = ana_chat.log(general).unwrap();
+    assert_eq!(log.messages.last().unwrap().content, "hello ana");
+    assert!(
+        ana_chat
+            .typing_in(general, std::time::Instant::now())
+            .is_empty(),
+        "sending clears typing"
+    );
+
+    // Bob deletes it; Ana sees it go. Then Bob quits the app.
+    let id = log.messages.last().unwrap().id;
+    bob.delete_message(id).await.unwrap();
+    until(&mut ana_events, &mut ana_chat, |e| {
+        matches!(e, ServerEvent::MessageDeleted { .. })
+    })
+    .await;
+    assert!(ana_chat.log(general).unwrap().messages.is_empty());
+
+    drop(bob_gw);
+    until(
+        &mut ana_events,
+        &mut ana_chat,
+        |e| matches!(e, ServerEvent::Presence { user_id, online: false } if *user_id == bob_id),
+    )
+    .await;
+    assert!(!ana_chat.is_online(bob_id));
+}
+
+#[tokio::test]
+async fn history_pages_back_to_the_start() {
+    let server = start().await;
+    let ana = server.owner().await;
+    let mut chat = Chat::default();
+    let (_gw, mut events) = gateway(&ana);
+    chat.apply(next_event(&mut events).await);
+    let general = chat.first_text_channel().unwrap();
+    for n in 0..120 {
+        ana.send_message(general, &format!("m{n}"), &format!("n{n}"))
+            .await
+            .unwrap();
+    }
+
+    let latest = ana.messages(general, Page::Latest).await.unwrap();
+    chat.latest_loaded(general, latest, 50);
+    while chat.log(general).unwrap().has_older {
+        let oldest = chat.oldest_loaded(general).unwrap();
+        let page = ana.messages(general, Page::Before(oldest)).await.unwrap();
+        chat.older_loaded(general, page, 50);
+    }
+    let log = chat.log(general).unwrap();
+    assert_eq!(log.messages.len(), 120);
+    assert_eq!(log.messages.first().unwrap().content, "m0");
+    assert_eq!(log.messages.last().unwrap().content, "m119");
+}
+
+#[tokio::test]
+async fn bad_session_stops_the_gateway() {
+    let server = start().await;
+    let (_gw, mut updates) = Gateway::spawn(
+        &tokio::runtime::Handle::current(),
+        server.api().gateway_url(),
+        "not-a-real-token".into(),
+    );
+    assert!(matches!(
+        next_update(&mut updates).await,
+        GatewayUpdate::Connecting { attempt: 1 }
+    ));
+    assert_eq!(next_update(&mut updates).await, GatewayUpdate::Unauthorized);
+    assert!(
+        updates.recv().await.is_none(),
+        "gives up instead of retrying"
+    );
+}
+
+/// A TCP relay we can cut, like a Wi-Fi drop between app and server.
+struct Relay {
+    accept: tokio::task::JoinHandle<()>,
+    links: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Relay {
+    async fn start(listen: &str, target: SocketAddr) -> (Relay, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind(listen).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let links: std::sync::Arc<std::sync::Mutex<Vec<_>>> = Default::default();
+        let tracked = links.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let link = tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+                tracked.lock().unwrap().push(link);
+            }
+        });
+        (Relay { accept, links }, addr)
+    }
+
+    fn cut(self) {
+        self.accept.abort();
+        for link in self.links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnects_after_the_network_drops() {
+    let server = start().await;
+    let ana = server.owner().await;
+    let (relay, relay_addr) = Relay::start("127.0.0.1:0", server.addr).await;
+    let via_relay = Api::new(&relay_addr.to_string())
+        .unwrap()
+        .with_token(ana.token().unwrap());
+    let (_gw, mut updates) = gateway(&via_relay);
+    assert!(matches!(
+        next_event(&mut updates).await,
+        ServerEvent::Ready { .. }
+    ));
+
+    relay.cut();
+    loop {
+        match next_update(&mut updates).await {
+            GatewayUpdate::Disconnected { retry_in, .. } => {
+                assert_eq!(retry_in, Duration::from_secs(1), "first retry is quick");
+                break;
+            }
+            GatewayUpdate::Event(_) => continue,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // The network comes back on the same address.
+    let (relay, _) = Relay::start(&relay_addr.to_string(), server.addr).await;
+    let ready = loop {
+        match next_update(&mut updates).await {
+            GatewayUpdate::Event(event) if matches!(*event, ServerEvent::Ready { .. }) => {
+                break *event;
+            }
+            GatewayUpdate::Unauthorized => panic!("session should still be valid"),
+            _ => continue,
+        }
+    };
+    assert!(matches!(ready, ServerEvent::Ready { ref user, .. } if user.username == "ana"));
+    relay.cut();
+}
