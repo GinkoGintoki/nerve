@@ -1,0 +1,533 @@
+//! Talking to a Nerve server: the HTTP API and the live gateway.
+//!
+//! Everything here runs on Tokio and knows nothing about the UI, so it is
+//! tested directly against a real server (tests/client.rs).
+
+use std::fmt;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use nerve_proto::{
+    ApiError, AuthResponse, Channel, ChannelId, ChannelKind, ClientEvent, CreateChannelRequest,
+    CreateInviteRequest, CreateMessageRequest, Invite, InvitePreview, LoginRequest, Message,
+    MessageId, RegisterRequest, ServerEvent, ServerInfo, User, close_code,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+/// Why a request failed, worded for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    /// The server answered with an error; `message` is meant to be shown.
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The server couldn't be reached or answered with something unexpected.
+    Network(String),
+    /// The address typed in isn't usable.
+    BadAddress(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientError::Api { message, .. } => f.write_str(message),
+            ClientError::Network(detail) => write!(f, "can't reach the server ({detail})"),
+            ClientError::BadAddress(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl ClientError {
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            ClientError::Api { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+}
+
+/// Turn what someone typed ("myhost:7878", "http://1.2.3.4:7878/") into a
+/// base URL like `http://myhost:7878`.
+pub fn normalize_server(input: &str) -> Result<String, ClientError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ClientError::BadAddress("enter the server address".into()));
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some(("http", rest)) => ("http", rest),
+        Some(("https", rest)) => ("https", rest),
+        Some(_) => {
+            return Err(ClientError::BadAddress(
+                "the address must start with http:// or https://".into(),
+            ));
+        }
+        None => ("http", trimmed),
+    };
+    // Drop any path; the API lives at /api.
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err(ClientError::BadAddress(
+            "that doesn't look like an address".into(),
+        ));
+    }
+    Ok(format!("{scheme}://{host}"))
+}
+
+/// HTTP API client. Cheap to clone.
+#[derive(Clone)]
+pub struct Api {
+    http: reqwest::Client,
+    base: String,
+    token: Option<String>,
+}
+
+impl fmt::Debug for Api {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Api").field("base", &self.base).finish()
+    }
+}
+
+/// Which page of a channel's history to fetch.
+#[derive(Debug, Clone, Copy)]
+pub enum Page {
+    Latest,
+    Before(MessageId),
+    After(MessageId),
+}
+
+pub const PAGE_SIZE: u32 = 50;
+
+impl Api {
+    pub fn new(server: &str) -> Result<Self, ClientError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| ClientError::Network(e.to_string()))?;
+        Ok(Self {
+            http,
+            base: normalize_server(server)?,
+            token: None,
+        })
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// The gateway address for this server (`ws://…/api/gateway`).
+    pub fn gateway_url(&self) -> String {
+        let ws = if let Some(rest) = self.base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else {
+            format!("ws://{}", self.base.trim_start_matches("http://"))
+        };
+        format!("{ws}/api/gateway")
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&(impl Serialize + ?Sized)>,
+    ) -> Result<T, ClientError> {
+        let mut request = self
+            .http
+            .request(method, format!("{}/api{path}", self.base));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ClientError::Network(short_error(&e)))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ClientError::Network(short_error(&e)))?;
+        if status.is_success() {
+            let bytes = if bytes.is_empty() {
+                &b"null"[..]
+            } else {
+                &bytes
+            };
+            serde_json::from_slice(bytes).map_err(|_| {
+                ClientError::Network("unexpected reply; is this a Nerve server?".into())
+            })
+        } else {
+            Err(match serde_json::from_slice::<ApiError>(&bytes) {
+                Ok(error) => ClientError::Api {
+                    status: status.as_u16(),
+                    code: error.code,
+                    message: error.message,
+                },
+                Err(_) => ClientError::Network(format!("HTTP {status}; is this a Nerve server?")),
+            })
+        }
+    }
+
+    pub async fn info(&self) -> Result<ServerInfo, ClientError> {
+        self.call(reqwest::Method::GET, "/info", None::<&()>).await
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> Result<AuthResponse, ClientError> {
+        let body = LoginRequest {
+            username: username.trim().to_lowercase(),
+            password: password.to_owned(),
+        };
+        self.call(reqwest::Method::POST, "/auth/login", Some(&body))
+            .await
+    }
+
+    pub async fn register(
+        &self,
+        invite: &str,
+        username: &str,
+        display_name: Option<&str>,
+        password: &str,
+    ) -> Result<AuthResponse, ClientError> {
+        let body = RegisterRequest {
+            invite: invite.trim().to_owned(),
+            username: username.trim().to_lowercase(),
+            display_name: display_name
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned),
+            password: password.to_owned(),
+        };
+        self.call(reqwest::Method::POST, "/auth/register", Some(&body))
+            .await
+    }
+
+    pub async fn logout(&self) -> Result<(), ClientError> {
+        self.call::<serde_json::Value>(reqwest::Method::POST, "/auth/logout", None::<&()>)
+            .await
+            .map(drop)
+    }
+
+    pub async fn me(&self) -> Result<User, ClientError> {
+        self.call(reqwest::Method::GET, "/users/me", None::<&()>)
+            .await
+    }
+
+    pub async fn preview_invite(&self, code: &str) -> Result<InvitePreview, ClientError> {
+        self.call(
+            reqwest::Method::GET,
+            &format!("/invites/{}", code.trim()),
+            None::<&()>,
+        )
+        .await
+    }
+
+    pub async fn create_invite(&self) -> Result<Invite, ClientError> {
+        let body = CreateInviteRequest {
+            max_uses: Some(1),
+            expires_in_secs: Some(7 * 24 * 3600),
+        };
+        self.call(reqwest::Method::POST, "/invites", Some(&body))
+            .await
+    }
+
+    pub async fn messages(
+        &self,
+        channel: ChannelId,
+        page: Page,
+    ) -> Result<Vec<Message>, ClientError> {
+        let query = match page {
+            Page::Latest => String::new(),
+            Page::Before(id) => format!("&before={id}"),
+            Page::After(id) => format!("&after={id}"),
+        };
+        self.call(
+            reqwest::Method::GET,
+            &format!("/channels/{channel}/messages?limit={PAGE_SIZE}{query}"),
+            None::<&()>,
+        )
+        .await
+    }
+
+    pub async fn send_message(
+        &self,
+        channel: ChannelId,
+        content: &str,
+        nonce: &str,
+    ) -> Result<Message, ClientError> {
+        let body = CreateMessageRequest {
+            content: content.to_owned(),
+            reply_to: None,
+            nonce: Some(nonce.to_owned()),
+        };
+        self.call(
+            reqwest::Method::POST,
+            &format!("/channels/{channel}/messages"),
+            Some(&body),
+        )
+        .await
+    }
+
+    pub async fn delete_message(&self, id: MessageId) -> Result<(), ClientError> {
+        self.call::<serde_json::Value>(
+            reqwest::Method::DELETE,
+            &format!("/messages/{id}"),
+            None::<&()>,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn create_channel(
+        &self,
+        name: &str,
+        kind: ChannelKind,
+    ) -> Result<Channel, ClientError> {
+        let body = CreateChannelRequest {
+            name: name.trim().to_owned(),
+            kind,
+        };
+        self.call(reqwest::Method::POST, "/channels", Some(&body))
+            .await
+    }
+}
+
+fn short_error(e: &reqwest::Error) -> String {
+    if e.is_connect() {
+        "connection refused or no route".into()
+    } else if e.is_timeout() {
+        "timed out".into()
+    } else {
+        e.to_string()
+    }
+}
+
+/// A random token for matching a sent message with its echo.
+pub fn new_nonce() -> String {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("OS random source");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the gateway connection reports to the app.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GatewayUpdate {
+    /// Trying to (re)connect; `attempt` starts at 1.
+    Connecting {
+        attempt: u32,
+    },
+    Event(Box<ServerEvent>),
+    /// The connection dropped; it will retry in `retry_in`.
+    Disconnected {
+        reason: String,
+        retry_in: Duration,
+    },
+    /// The session is no longer valid (logged out elsewhere or expired).
+    /// The gateway stops; sign in again.
+    Unauthorized,
+}
+
+/// Handle to a running gateway connection. Dropping it closes the connection.
+pub struct Gateway {
+    outgoing: mpsc::UnboundedSender<ClientEvent>,
+}
+
+impl Gateway {
+    /// Connect in the background on the given Tokio runtime, reconnecting
+    /// with backoff until the handle is dropped or the session is rejected.
+    pub fn spawn(
+        runtime: &tokio::runtime::Handle,
+        url: String,
+        token: String,
+    ) -> (Gateway, mpsc::UnboundedReceiver<GatewayUpdate>) {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
+        runtime.spawn(run_gateway(url, token, out_rx, update_tx));
+        (Gateway { outgoing: out_tx }, update_rx)
+    }
+
+    pub fn send(&self, event: ClientEvent) {
+        let _ = self.outgoing.send(event);
+    }
+}
+
+/// Wait before reconnect attempt `n` (1-based): 1, 2, 4, 8, 15, 15… seconds.
+pub fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.saturating_sub(1).min(4)).min(15))
+}
+
+enum SessionEnd {
+    /// The app dropped its handle; stop quietly.
+    Closed,
+    Unauthorized,
+    Lost(String),
+}
+
+async fn run_gateway(
+    url: String,
+    token: String,
+    mut outgoing: mpsc::UnboundedReceiver<ClientEvent>,
+    updates: mpsc::UnboundedSender<GatewayUpdate>,
+) {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        if updates.send(GatewayUpdate::Connecting { attempt }).is_err() {
+            return;
+        }
+        let end = session(&url, &token, &mut outgoing, &updates, &mut attempt).await;
+        let reason = match end {
+            SessionEnd::Closed => return,
+            SessionEnd::Unauthorized => {
+                let _ = updates.send(GatewayUpdate::Unauthorized);
+                return;
+            }
+            SessionEnd::Lost(reason) => reason,
+        };
+        let retry_in = backoff(attempt);
+        if updates
+            .send(GatewayUpdate::Disconnected { reason, retry_in })
+            .is_err()
+        {
+            return;
+        }
+        // Wait, but stop at once if the app lets go of the gateway meanwhile.
+        tokio::select! {
+            () = tokio::time::sleep(retry_in) => {}
+            () = updates.closed() => return,
+        }
+    }
+}
+
+async fn session(
+    url: &str,
+    token: &str,
+    outgoing: &mut mpsc::UnboundedReceiver<ClientEvent>,
+    updates: &mpsc::UnboundedSender<GatewayUpdate>,
+    attempt: &mut u32,
+) -> SessionEnd {
+    let connect = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(url),
+    );
+    let mut socket = match connect.await {
+        Ok(Ok((socket, _))) => socket,
+        Ok(Err(e)) => return SessionEnd::Lost(e.to_string()),
+        Err(_) => return SessionEnd::Lost("connection timed out".into()),
+    };
+    let identify = ClientEvent::Identify {
+        token: token.to_owned(),
+    };
+    let json = serde_json::to_string(&identify).expect("events serialize");
+    if let Err(e) = socket.send(WsMessage::text(json)).await {
+        return SessionEnd::Lost(e.to_string());
+    }
+
+    loop {
+        tokio::select! {
+            frame = socket.next() => match frame {
+                Some(Ok(WsMessage::Text(text))) => {
+                    let event = match serde_json::from_str::<ServerEvent>(&text) {
+                        Ok(event) => event,
+                        // Newer server, unknown event: skip it.
+                        Err(_) => continue,
+                    };
+                    if matches!(event, ServerEvent::Ready { .. }) {
+                        *attempt = 0;
+                    }
+                    if updates.send(GatewayUpdate::Event(Box::new(event))).is_err() {
+                        let _ = socket.close(None).await;
+                        return SessionEnd::Closed;
+                    }
+                }
+                Some(Ok(WsMessage::Close(frame))) => {
+                    return match frame {
+                        Some(f) if f.code == CloseCode::Library(close_code::UNAUTHORIZED) => {
+                            SessionEnd::Unauthorized
+                        }
+                        Some(f) => SessionEnd::Lost(format!("server closed the connection ({})", f.reason)),
+                        None => SessionEnd::Lost("server closed the connection".into()),
+                    };
+                }
+                // Pings are answered by the library while reading.
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return SessionEnd::Lost(e.to_string()),
+                None => return SessionEnd::Lost("connection closed".into()),
+            },
+            event = outgoing.recv() => match event {
+                Some(event) => {
+                    let json = serde_json::to_string(&event).expect("events serialize");
+                    if let Err(e) = socket.send(WsMessage::text(json)).await {
+                        return SessionEnd::Lost(e.to_string());
+                    }
+                }
+                None => {
+                    let _ = socket.close(None).await;
+                    return SessionEnd::Closed;
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_addresses_are_normalized() {
+        let ok = |s: &str| normalize_server(s).unwrap();
+        assert_eq!(ok("127.0.0.1:7878"), "http://127.0.0.1:7878");
+        assert_eq!(
+            ok("  http://nerve.example:7878/ "),
+            "http://nerve.example:7878"
+        );
+        assert_eq!(
+            ok("https://nerve.example/some/path"),
+            "https://nerve.example"
+        );
+        assert!(normalize_server("").is_err());
+        assert!(normalize_server("ftp://x").is_err());
+        assert!(normalize_server("http://").is_err());
+    }
+
+    #[test]
+    fn gateway_url_follows_the_scheme() {
+        let api = Api::new("127.0.0.1:7878").unwrap();
+        assert_eq!(api.gateway_url(), "ws://127.0.0.1:7878/api/gateway");
+        let api = Api::new("https://nerve.example").unwrap();
+        assert_eq!(api.gateway_url(), "wss://nerve.example/api/gateway");
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        let secs: Vec<u64> = (1..=7).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 15, 15, 15]);
+    }
+
+    #[test]
+    fn nonces_are_unique_hex() {
+        let a = new_nonce();
+        assert_eq!(a.len(), 16);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, new_nonce());
+    }
+}

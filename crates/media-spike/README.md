@@ -83,7 +83,8 @@ played with `afplay` during the run):
 - **Software H.264 can't do 1080p60**; software VP9 can, at ~1.7 cores. Machines without a
   hardware encoder (likely Linux) should send VP9.
 
+Checked by ear (2026-11-30): `--play` gives the expected double sound, with no howl or echo loop.
+
 ## Not tested yet
 
-- Speaker playback (`--play`) and "no echo loop" by ear.
 - Two machines over a real network, and Windows / Linux.

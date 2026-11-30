@@ -11,7 +11,8 @@ and 1080p60 screen sharing with sound. One small Rust server, one native desktop
 |---|---|
 | `crates/proto` | Types shared by server and app: every API body and live event |
 | `crates/server` | `nerve-server`: HTTP API + live events + (later) voice/video relay, SQLite storage |
-| `crates/app` | Desktop client built with GPUI *(not started yet)* |
+| `crates/app` | `nerve`: the desktop app (GPUI + gpui-component) |
+| `crates/media-spike` | Test app that proved 1080p60 screen share + system sound |
 
 ## Run the server
 
@@ -25,6 +26,29 @@ Sign up with it first; that account becomes the owner and can create invites for
 Everything the server stores lives in `--data-dir` (`nerve.db` plus uploads), so backing
 up that folder backs up the whole server. Logging is controlled by `NERVE_LOG`
 (e.g. `NERVE_LOG=debug`).
+
+## Run the app
+
+```sh
+cargo run --release -p nerve-app
+```
+
+Enter the server address (e.g. `127.0.0.1:7878`), then either sign in or pick
+**Join with invite** and use an invite code. The app remembers the sign-in
+(macOS: `~/Library/Application Support/Nerve/session.json`). To run a second,
+separately signed-in copy on the same computer, give it its own folder:
+`NERVE_CONFIG_DIR=/tmp/nerve-2 cargo run --release -p nerve-app`.
+
+What works so far: sign in / join with invite / sign out, text channels, live messages,
+history that loads as you scroll up, "… is typing", who's online, deleting your messages,
+admins create channels and one-time invite codes (copied to the clipboard), automatic
+reconnect with a banner while offline. Voice channels are listed but not working yet.
+
+A pretend friend for trying it alone (signs in, types, sends three messages):
+
+```sh
+cargo run --release -p nerve-app --example friend -- http://127.0.0.1:7878 <username> <password>
+```
 
 ## API (v1, so far)
 

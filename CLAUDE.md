@@ -23,6 +23,15 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - System sound on macOS: ScreenCaptureKit with excludesCurrentProcessAudio (no echo loops);
   Opus stereo via SDP fmtp `stereo=1;maxaveragebitrate`; no AEC/NS on screen sound.
 
+## App (crates/app)
+- `gpui-component` is pinned to 0.5.1, the last version built on crates.io `gpui` 0.2.2 (newer
+  ones use a `gpui-pre` fork). gpui needs the `runtime_shaders` feature (no full Xcode here).
+- Networking (`client.rs`) and chat state (`state.rs`) are UI-free and tested against a real
+  in-process server (`tests/client.rs`). UI code calls Tokio through `ui::on_tokio`.
+- reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
+- To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
+  (a 10-line Swift tool) and `screencapture -l<id>`. Never capture the whole screen.
+
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.
 - `unsafe` is forbidden workspace-wide (crates that need FFI opt out explicitly).
