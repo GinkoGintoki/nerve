@@ -5,6 +5,7 @@ mod login;
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, Entity, Global, Hsla, IntoElement, KeyBinding,
@@ -198,8 +199,12 @@ impl NerveApp {
     }
 }
 
+/// How many times the window has been laid out; the smoke test checks it.
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Render for NerveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let screen = match &self.screen {
             Screen::Login(view) => view.clone().into_any_element(),
             Screen::Chat(view) => view.clone().into_any_element(),
@@ -214,8 +219,11 @@ impl Render for NerveApp {
     }
 }
 
-pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf) {
+pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<Duration>) {
     Application::new().run(move |cx: &mut App| {
+        if let Some(stay) = smoke {
+            run_smoke_test(stay, cx);
+        }
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         {
@@ -266,3 +274,37 @@ pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf) {
 }
 
 gpui::actions!(nerve, [Quit]);
+
+/// Pass once the window has opened and been drawn, after keeping it up for
+/// `stay` (long enough for CI to take a screenshot). Fail after 30 s.
+fn run_smoke_test(stay: Duration, cx: &mut App) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    cx.spawn(async move |cx| {
+        let mut first_frame: Option<Instant> = None;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let frames = FRAMES.load(Ordering::Relaxed);
+            if frames > 0 && first_frame.is_none() {
+                first_frame = Some(Instant::now());
+                println!(
+                    "smoke test: window drawn {} ms after start",
+                    started.elapsed().as_millis()
+                );
+            }
+            if first_frame.is_some_and(|t| t.elapsed() >= stay) {
+                println!("smoke test passed: {frames} frames laid out");
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                eprintln!("smoke test FAILED: no frame drawn within 30 s");
+                std::process::exit(1);
+            }
+        }
+    })
+    .detach();
+}

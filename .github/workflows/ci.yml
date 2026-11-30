@@ -1,0 +1,139 @@
+# Checks on every pull request (Linux only: cheap), plus downloadable builds
+# of the app and server for Windows, Linux and macOS when started by hand
+# (Actions → CI → Run workflow), for a version tag like v0.1.0, or for a pull
+# request carrying the label "build".
+#
+# The repository is private, so Actions minutes are limited and macOS
+# minutes count 10×; that's why full builds don't run on every push.
+
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_TOOLCHAIN: "1.92.0"
+  # Libraries GPUI needs to build on Linux, plus a software GPU and a
+  # virtual screen for the smoke test.
+  LINUX_PACKAGES: >-
+    pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
+    libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
+    xvfb imagemagick
+
+jobs:
+  checks:
+    name: Format, lints, tests (Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux libraries
+        run: sudo apt-get update -q && sudo apt-get install -yq $LINUX_PACKAGES
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      # media-spike downloads a large libwebrtc build; it stays a local test app.
+      - run: cargo clippy --workspace --exclude media-spike --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude media-spike
+
+  build:
+    name: Build ${{ matrix.name }}
+    if: >-
+      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.pull_request.labels.*.name, 'build')
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-2022, exe: ".exe" }
+          - { name: linux-x64, os: ubuntu-22.04, exe: "" }
+          - { name: macos-arm64, os: macos-14, exe: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq $LINUX_PACKAGES
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build app and server
+        run: cargo build --release -p nerve-app -p nerve-server
+
+      # Smoke test: start the real app, let it draw its window, screenshot
+      # the (otherwise empty) CI desktop, and require a clean exit.
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s "-screen 0 1400x900x24" bash -c '
+            NERVE_SMOKE_TEST=6 ./target/release/nerve & app=$!
+            sleep 4; import -window root smoke-${{ matrix.name }}.png
+            wait $app'
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:NERVE_SMOKE_TEST = "6"
+          $p = Start-Process -FilePath .\target\release\nerve.exe -PassThru `
+                 -RedirectStandardOutput smoke.out -RedirectStandardError smoke.err
+          Start-Sleep -Seconds 5
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $img.Save("smoke-${{ matrix.name }}.png")
+          $p.WaitForExit()
+          Get-Content smoke.out, smoke.err
+          if ($p.ExitCode -ne 0) { throw "smoke test failed with exit code $($p.ExitCode)" }
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          NERVE_SMOKE_TEST=6 ./target/release/nerve & app=$!
+          sleep 4; screencapture -x smoke-${{ matrix.name }}.png || true
+          wait $app
+
+      # Downloads arrive zipped; on Linux/macOS a .tar.gz inside keeps the
+      # "executable" permission that a plain zip would lose.
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist/app dist/server
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/nerve.exe dist/app/
+            cp target/release/nerve-server.exe dist/server/
+          else
+            tar czf dist/app/nerve-${{ matrix.name }}.tar.gz -C target/release nerve
+            tar czf dist/server/nerve-server-${{ matrix.name }}.tar.gz -C target/release nerve-server
+          fi
+          ls -l dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nerve-app-${{ matrix.name }}
+          path: dist/app/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nerve-server-${{ matrix.name }}
+          path: dist/server/*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-screenshot-${{ matrix.name }}
+          path: smoke-*.png
+          if-no-files-found: ignore

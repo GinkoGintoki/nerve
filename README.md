@@ -68,6 +68,22 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 
 Wire types live in [`crates/proto`](crates/proto/src/lib.rs).
 
+## Downloads (GitHub builds)
+
+GitHub builds the app (`nerve`) and the server (`nerve-server`) for Windows (x64),
+Linux (x64) and macOS (Apple Silicon). Start a build from **Actions → CI → Run workflow**,
+by adding the label **build** to a pull request, or by pushing a tag like `v0.1.0`.
+The files appear at the bottom of the finished run under **Artifacts**. Each build also
+starts the app once on that system and saves a screenshot (`smoke-screenshot-…`).
+
+Every pull request gets the cheaper checks only (format, lints, tests on Linux), because
+the repository is private and Actions minutes are limited (macOS minutes count 10×).
+
+The builds aren't signed yet, so the first start shows a warning:
+- **Windows:** "Windows protected your PC" → **More info** → **Run anyway**.
+- **macOS:** unpack, then in Terminal `xattr -d com.apple.quarantine nerve && ./nerve`.
+- **Linux:** unpack, then `./nerve`. Needs a Vulkan driver (standard on desktop distros).
+
 ## Check it
 
 ```sh
