@@ -96,6 +96,9 @@ jobs:
         shell: pwsh
         run: |
           $env:NERVE_SMOKE_TEST = "6"
+          # The runner's own console window can otherwise cover the app.
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          Start-Sleep -Seconds 1
           $p = Start-Process -FilePath .\target\release\nerve.exe -PassThru `
                  -RedirectStandardOutput smoke.out -RedirectStandardError smoke.err
           Start-Sleep -Seconds 5
