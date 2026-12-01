@@ -4278,6 +4278,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 7.0.0",
+ "env_logger",
  "futures-util",
  "getrandom 0.4.3",
  "gpui",

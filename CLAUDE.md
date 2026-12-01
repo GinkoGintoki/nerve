@@ -31,6 +31,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Cargo.lock pins `libc` 0.2.189 and `mio` 1.2.4: gpui 0.2.2 pulls `xattr` 0.2.3 (via
   gpui_http_client → zed-async-tar), which doesn't compile on Linux with libc ≥ 0.2.190
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
+- The app logs warnings/errors to stderr (env_logger; `RUST_LOG=info` for more). GPUI reports GPU
+  and windowing trouble only through this log.
+- Linux smoke test under Xvfb (CI): GPUI's X11 frame loop starts only after an X event wakes it (no
+  window manager there), and the Composite extension makes its window screenshot black. CI runs
+  Xvfb with `-extension Composite` and nudges the mouse with xdotool. Reproduce locally in Docker
+  (rust:1.92.0-bookworm plus the CI apt packages) instead of spending Actions minutes.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool) and `screencapture -l<id>`. Never capture the whole screen.

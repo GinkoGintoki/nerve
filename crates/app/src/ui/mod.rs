@@ -275,8 +275,9 @@ pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<D
 
 gpui::actions!(nerve, [Quit]);
 
-/// Pass once the window has opened and been drawn, after keeping it up for
-/// `stay` (long enough for CI to take a screenshot). Fail after 30 s.
+/// Pass once the window has opened and kept redrawing for `stay` (long
+/// enough for CI to take a screenshot). Fail if nothing is drawn within 30 s,
+/// or if the window drew once and then stopped (its frame loop never started).
 fn run_smoke_test(stay: Duration, cx: &mut App) {
     use std::io::Write;
     use std::sync::atomic::Ordering;
@@ -287,6 +288,8 @@ fn run_smoke_test(stay: Duration, cx: &mut App) {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
+            // Ask for a redraw every tick, so a live window keeps counting frames.
+            let _ = cx.refresh();
             let frames = FRAMES.load(Ordering::Relaxed);
             if frames > 0 && first_frame.is_none() {
                 first_frame = Some(Instant::now());
@@ -296,6 +299,12 @@ fn run_smoke_test(stay: Duration, cx: &mut App) {
                 );
             }
             if first_frame.is_some_and(|t| t.elapsed() >= stay) {
+                if frames < 5 {
+                    eprintln!(
+                        "smoke test FAILED: window drew {frames} frame(s), then stopped redrawing"
+                    );
+                    std::process::exit(1);
+                }
                 println!("smoke test passed: {frames} frames laid out");
                 let _ = std::io::stdout().flush();
                 std::process::exit(0);

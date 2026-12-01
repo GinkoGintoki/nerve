@@ -29,7 +29,7 @@ env:
   LINUX_PACKAGES: >-
     pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
     libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
-    xvfb imagemagick
+    xvfb imagemagick xdotool
 
 jobs:
   checks:
@@ -61,7 +61,7 @@ jobs:
         include:
           - { name: windows-x64, os: windows-2022, exe: ".exe" }
           - { name: linux-x64, os: ubuntu-22.04, exe: "" }
-          - { name: macos-arm64, os: macos-14, exe: "" }
+          - { name: macos-arm64, os: macos-latest, exe: "" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -79,12 +79,17 @@ jobs:
 
       # Smoke test: start the real app, let it draw its window, screenshot
       # the (otherwise empty) CI desktop, and require a clean exit.
+      # A bare virtual screen differs from a real desktop in two ways that
+      # matter here: no window manager sends events, so GPUI's frame loop only
+      # starts once something does (the mouse nudge); and with the Composite
+      # extension on, screenshots of GPUI's window come out black.
       - name: Smoke test (Linux)
         if: runner.os == 'Linux'
         run: |
-          xvfb-run -a -s "-screen 0 1400x900x24" bash -c '
+          xvfb-run -a -s "-screen 0 1400x900x24 -extension Composite" bash -c '
             NERVE_SMOKE_TEST=6 ./target/release/nerve & app=$!
-            sleep 4; import -window root smoke-${{ matrix.name }}.png
+            sleep 2; xdotool mousemove 700 450; sleep 2
+            import -window root smoke-${{ matrix.name }}.png
             wait $app'
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
