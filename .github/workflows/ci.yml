@@ -81,15 +81,17 @@ jobs:
       # the (otherwise empty) CI desktop, and require a clean exit.
       # A bare virtual screen differs from a real desktop in two ways that
       # matter here: no window manager sends events, so GPUI's frame loop only
-      # starts once something does (the mouse nudge); and with the Composite
-      # extension on, screenshots of GPUI's window come out black.
+      # starts once something does (mouse nudges, sent after the window
+      # exists; startup time varies a lot between runs); and with the
+      # Composite extension on, screenshots of GPUI's window come out black.
       - name: Smoke test (Linux)
         if: runner.os == 'Linux'
         run: |
           xvfb-run -a -s "-screen 0 1400x900x24 -extension Composite" bash -c '
             NERVE_SMOKE_TEST=6 ./target/release/nerve & app=$!
-            sleep 2; xdotool mousemove 700 450; sleep 2
-            import -window root smoke-${{ matrix.name }}.png
+            timeout 30 xdotool search --sync --name "^Nerve$" > /dev/null || true
+            for x in 600 640 680 720; do sleep 0.5; xdotool mousemove $x 450; done
+            sleep 1; import -window root smoke-${{ matrix.name }}.png
             wait $app'
       - name: Smoke test (Windows)
         if: runner.os == 'Windows'
