@@ -17,6 +17,7 @@ workspace = true
 anyhow = "1.0.105"
 chrono = "0.4.45"
 dirs = "7.0.0"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 futures-util = "0.3.34"
 getrandom = "0.4"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

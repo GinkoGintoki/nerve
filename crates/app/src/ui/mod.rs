@@ -5,6 +5,7 @@ mod login;
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Application, Bounds, Context, Entity, Global, Hsla, IntoElement, KeyBinding,
@@ -198,8 +199,12 @@ impl NerveApp {
     }
 }
 
+/// How many times the window has been laid out; the smoke test checks it.
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Render for NerveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let screen = match &self.screen {
             Screen::Login(view) => view.clone().into_any_element(),
             Screen::Chat(view) => view.clone().into_any_element(),
@@ -214,8 +219,11 @@ impl Render for NerveApp {
     }
 }
 
-pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf) {
+pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<Duration>) {
     Application::new().run(move |cx: &mut App| {
+        if let Some(stay) = smoke {
+            run_smoke_test(stay, cx);
+        }
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         {
@@ -243,11 +251,12 @@ pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf) {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+        let screen = cx.primary_display().map(|d| d.bounds().size);
+        let bounds = Bounds::centered(None, window_size(screen), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(760.), px(480.))),
+                window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some("Nerve".into()),
                     ..Default::default()
@@ -266,3 +275,90 @@ pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf) {
 }
 
 gpui::actions!(nerve, [Quit]);
+
+/// 1180×760, shrunk on small screens (a 1366×768 laptop, a 1024×768 VM) so
+/// the whole window fits with room for the menu bar, Dock or taskbar.
+fn window_size(screen: Option<gpui::Size<gpui::Pixels>>) -> gpui::Size<gpui::Pixels> {
+    let (mut width, mut height) = (1180f32, 760f32);
+    if let Some(screen) = screen {
+        width = width.min(f32::from(screen.width) * 0.9);
+        height = height.min(f32::from(screen.height) * 0.8);
+    }
+    size(px(width.max(MIN_WIDTH)), px(height.max(MIN_HEIGHT)))
+}
+
+const MIN_WIDTH: f32 = 760.;
+const MIN_HEIGHT: f32 = 480.;
+
+/// Pass once the window has opened and kept redrawing for `stay` (long
+/// enough for CI to take a screenshot). Fail if nothing is drawn within 30 s,
+/// or if the window drew once and then stopped (its frame loop never started).
+fn run_smoke_test(stay: Duration, cx: &mut App) {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    cx.spawn(async move |cx| {
+        let mut first_frame: Option<Instant> = None;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            // Ask for a redraw every tick, so a live window keeps counting frames.
+            let _ = cx.refresh();
+            let frames = FRAMES.load(Ordering::Relaxed);
+            if frames > 0 && first_frame.is_none() {
+                first_frame = Some(Instant::now());
+                println!(
+                    "smoke test: window drawn {} ms after start",
+                    started.elapsed().as_millis()
+                );
+            }
+            if first_frame.is_some_and(|t| t.elapsed() >= stay) {
+                if frames < 5 {
+                    eprintln!(
+                        "smoke test FAILED: window drew {frames} frame(s), then stopped redrawing"
+                    );
+                    std::process::exit(1);
+                }
+                println!("smoke test passed: {frames} frames laid out");
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                eprintln!("smoke test FAILED: no frame drawn within 30 s");
+                std::process::exit(1);
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit(w: f32, h: f32) -> (f32, f32) {
+        let s = window_size(Some(size(px(w), px(h))));
+        (f32::from(s.width), f32::from(s.height))
+    }
+
+    #[test]
+    fn window_fits_the_screen() {
+        assert_eq!(
+            fit(1920., 1080.),
+            (1180., 760.),
+            "full size on a normal screen"
+        );
+        assert_eq!(fit(1440., 900.), (1180., 720.), "MacBook Air: shorter");
+        let (w, h) = fit(1366., 768.);
+        assert!(w <= 1180. && h + 70. <= 768., "1366×768 laptop: {w}×{h}");
+        let (w, h) = fit(1024., 768.);
+        assert!(w + 40. <= 1024. && h + 70. <= 768., "1024×768: {w}×{h}");
+        assert_eq!(fit(800., 500.), (760., 480.), "never below the minimum");
+        assert_eq!(
+            window_size(None),
+            size(px(1180.), px(760.)),
+            "no display info"
+        );
+    }
+}
