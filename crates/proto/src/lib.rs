@@ -142,6 +142,26 @@ pub struct Invite {
     pub created_at: i64,
 }
 
+/// Someone's presence in a voice channel. Everybody sees these, also people
+/// outside the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceState {
+    pub user_id: UserId,
+    pub channel_id: ChannelId,
+    /// Their microphone is off.
+    pub muted: bool,
+    /// They hear nobody (and their microphone is off too).
+    pub deafened: bool,
+}
+
+/// Which person's voice the client wants to hear on one media section (`mid`)
+/// of its WebRTC offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceTrack {
+    pub mid: String,
+    pub user_id: UserId,
+}
+
 // ---------------------------------------------------------------------------
 // HTTP request and response bodies
 
@@ -261,6 +281,31 @@ pub enum ClientEvent {
     Typing {
         channel_id: ChannelId,
     },
+    /// Enter a voice channel, leaving any other one (also on another device).
+    /// Follow up with [`ClientEvent::VoiceOffer`] to start the sound.
+    VoiceJoin {
+        channel_id: ChannelId,
+        muted: bool,
+        deafened: bool,
+    },
+    /// WebRTC offer, without ICE candidates: one audio section the client
+    /// sends on, plus one it receives on per entry in `tracks`. Send a new
+    /// offer on the same peer connection whenever `tracks` changes.
+    VoiceOffer {
+        /// Client-chosen, echoed in the answer.
+        id: u32,
+        sdp: String,
+        tracks: Vec<VoiceTrack>,
+    },
+    VoiceUpdate {
+        muted: bool,
+        deafened: bool,
+    },
+    /// The microphone gate opened or closed (voice detected, or push-to-talk).
+    VoiceSpeaking {
+        speaking: bool,
+    },
+    VoiceLeave,
 }
 
 /// Server → client. JSON: `{"t": "...", "d": {...}}`.
@@ -272,6 +317,9 @@ pub enum ServerEvent {
         users: Vec<User>,
         channels: Vec<Channel>,
         online: Vec<UserId>,
+        /// Everyone who is in a voice channel right now.
+        #[serde(default)]
+        voice: Vec<VoiceState>,
     },
     MessageCreated {
         message: Message,
@@ -309,6 +357,44 @@ pub enum ServerEvent {
         channel_id: ChannelId,
         user_id: UserId,
     },
+    /// Someone entered a voice channel, moved to another, or (un)muted.
+    VoiceState {
+        state: VoiceState,
+    },
+    VoiceLeft {
+        user_id: UserId,
+    },
+    VoiceSpeaking {
+        user_id: UserId,
+        speaking: bool,
+    },
+    /// Reply to [`ClientEvent::VoiceOffer`], only to the connection that sent
+    /// it. The answer has no usable ICE candidate: media goes to UDP `port` on
+    /// the same host the client reaches the gateway at.
+    VoiceAnswer {
+        id: u32,
+        sdp: String,
+        port: u16,
+    },
+    /// The server ended this connection's voice session.
+    VoiceEnded {
+        reason: VoiceEnd,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceEnd {
+    /// The same account joined voice from another connection.
+    JoinedElsewhere,
+    /// The channel is gone or isn't a voice channel.
+    NoSuchChannel,
+    /// No voice packets ever reached the server (UDP blocked on the way).
+    NeverConnected,
+    /// Voice packets stopped arriving.
+    ConnectionLost,
+    /// The WebRTC offer was not usable, or the server has no voice relay.
+    Failed,
 }
 
 /// WebSocket close codes the server uses.
@@ -339,6 +425,20 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ev).unwrap(),
             r#"{"t":"presence","d":{"user_id":3,"online":true}}"#
+        );
+    }
+
+    #[test]
+    fn ready_from_a_server_without_voice_still_parses() {
+        let json = r#"{"t":"ready","d":{"user":{"id":1,"username":"a","display_name":"A",
+            "role":"owner","created_at":0},"users":[],"channels":[],"online":[]}}"#;
+        let ServerEvent::Ready { voice, .. } = serde_json::from_str(json).unwrap() else {
+            panic!("not ready");
+        };
+        assert!(voice.is_empty());
+        assert_eq!(
+            serde_json::to_string(&ClientEvent::VoiceLeave).unwrap(),
+            r#"{"op":"voice_leave"}"#
         );
     }
 

@@ -35,11 +35,29 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   and windowing trouble only through this log.
 - Linux smoke test under Xvfb (CI): GPUI's X11 frame loop starts only after an X event wakes it (no
   window manager there), and the Composite extension makes its window screenshot black. CI runs
-  Xvfb with `-extension Composite` and nudges the mouse with xdotool. Reproduce locally in Docker
-  (rust:1.92.0-bookworm plus the CI apt packages) instead of spending Actions minutes.
+  Xvfb with `-extension Composite` and nudges the mouse with xdotool.
+- Don't build Nerve in the owner's local Docker. Its VM (10 GB RAM, 79 GB disk) is shared with
+  their work containers and nearly full; on 2026-12-02 our builds filled the disk and crashed
+  their databases. Use GitHub Actions for Linux, or ask first.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool) and `screencapture -l<id>`. Never capture the whole screen.
+
+## Voice (crates/voice, crates/server/src/voice)
+- Server: str0m in RTP mode, ICE-lite, one UDP socket on the HTTP port number. Opus packets are
+  forwarded as they are. The *client* makes all offers and names who it wants to hear on each
+  audio section (`VoiceTrack`); use the same scheme for watch-on-click video.
+- Clients ignore the answer's ICE candidate and use the host they reach the gateway at.
+- Packet numbering belongs to the outgoing section and must survive while nobody is on it:
+  restarting it makes the client drop packets as SRTP replays (`Rewrite` in relay.rs).
+- libwebrtc traps: `OfferOptions` must have `offer_to_receive_audio: None` (the default turns
+  recvonly sections off), and a PeerConnection must be closed before its transceivers drop
+  (crash when quitting mid-call; `impl Drop for Connection`).
+- Echo/noise/gain filters run in our own APM (`processing.rs`), so the gate sees clean sound.
+- Voice tests (`crates/app/tests/voice.rs`) use the real engine with fake devices. Never use a
+  non-empty push-to-talk key in tests: it opens macOS's Accessibility question.
+- Linux builds need clang >= 21 (`.github/install-linux-packages.sh`); Windows needs the static C
+  runtime (`.cargo/config.toml`).
 
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.

@@ -219,6 +219,24 @@ impl Gateway {
         }
     }
 
+    /// Like `expect`, for events that may take longer than usual.
+    pub async fn wait_for(
+        &mut self,
+        wait: Duration,
+        pred: impl Fn(&ServerEvent) -> bool,
+    ) -> ServerEvent {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match self.frame(left).await {
+                Some(Frame::Event(event)) if pred(&event) => return event,
+                Some(Frame::Event(_)) => {}
+                Some(Frame::Closed(code)) => panic!("gateway closed ({code:?})"),
+                None => panic!("not within {wait:?}"),
+            }
+        }
+    }
+
     /// Assert no event matching `pred` arrives within `wait`.
     pub async fn expect_none(&mut self, wait: Duration, pred: impl Fn(&ServerEvent) -> bool) {
         let deadline = tokio::time::Instant::now() + wait;

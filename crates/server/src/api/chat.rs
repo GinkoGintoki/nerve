@@ -102,6 +102,7 @@ pub async fn delete_channel(
     if !state.db.call(move |c| store::delete_channel(c, id)).await? {
         return Err(Error::not_found("no such channel"));
     }
+    state.voice.channel_deleted(id);
     state.hub.publish(
         &ServerEvent::ChannelDeleted { channel_id: id },
         Audience::All,

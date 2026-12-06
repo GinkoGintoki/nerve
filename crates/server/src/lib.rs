@@ -1,5 +1,5 @@
-//! Nerve server: HTTP API, live events and (later) the voice/video relay,
-//! all in one process backed by one SQLite file.
+//! Nerve server: HTTP API, live events and the voice relay, all in one process
+//! backed by one SQLite file. Voice uses UDP on the same port number as HTTP.
 
 pub mod api;
 pub mod auth;
@@ -7,26 +7,30 @@ pub mod db;
 pub mod gateway;
 pub mod hub;
 pub mod store;
+pub mod voice;
 
 use std::future::Future;
 use std::sync::Arc;
 
 use axum::Router;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 /// Shared state handed to every request handler. Cheap to clone.
 #[derive(Clone)]
 pub struct AppState {
     pub db: db::Db,
     pub hub: Arc<hub::Hub>,
+    pub voice: Arc<voice::Voice>,
     pub login_throttle: Arc<auth::LoginThrottle>,
 }
 
 impl AppState {
     pub fn new(db: db::Db) -> Self {
+        let hub: Arc<hub::Hub> = Arc::default();
         Self {
             db,
-            hub: Arc::default(),
+            voice: Arc::new(voice::Voice::new(hub.clone())),
+            hub,
             login_throttle: Arc::default(),
         }
     }
@@ -59,11 +63,17 @@ pub async fn owner_invite_if_needed(db: &db::Db) -> anyhow::Result<Option<String
 }
 
 /// Serve until `shutdown` resolves, then finish in-flight requests and return.
+/// Voice packets are served on the UDP port with the listener's number.
 pub async fn serve(
     listener: TcpListener,
     state: AppState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    let udp = UdpSocket::bind(addr).await.map_err(|err| {
+        std::io::Error::new(err.kind(), format!("binding UDP {addr} for voice: {err}"))
+    })?;
+    state.voice.start(udp)?;
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await

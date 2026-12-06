@@ -1,0 +1,5 @@
+# libwebrtc for Windows is built against the static C runtime; everything in
+# one program must use the same one. (It also means no "VC++ Redistributable"
+# to install for friends.)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

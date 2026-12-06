@@ -128,6 +128,15 @@ impl Api {
         &self.base
     }
 
+    /// The server's name or IP address alone, without brackets or port.
+    pub fn host(&self) -> &str {
+        let rest = self.base.split_once("://").map_or("", |(_, rest)| rest);
+        match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((ipv6, _)) => ipv6,
+            None => rest.split(':').next().unwrap_or(rest),
+        }
+    }
+
     pub fn token(&self) -> Option<&str> {
         self.token.as_deref()
     }
@@ -515,6 +524,14 @@ mod tests {
         assert_eq!(api.gateway_url(), "ws://127.0.0.1:7878/api/gateway");
         let api = Api::new("https://nerve.example").unwrap();
         assert_eq!(api.gateway_url(), "wss://nerve.example/api/gateway");
+    }
+
+    #[test]
+    fn host_is_just_the_host() {
+        let host = |s: &str| Api::new(s).unwrap().host().to_owned();
+        assert_eq!(host("192.168.10.3:7878"), "192.168.10.3");
+        assert_eq!(host("https://nerve.example"), "nerve.example");
+        assert_eq!(host("http://[::1]:7878"), "::1");
     }
 
     #[test]

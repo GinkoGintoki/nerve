@@ -1,10 +1,12 @@
-//! The saved sign-in, so the app reopens straight into chat.
+//! The saved sign-in, so the app reopens straight into chat, and voice settings.
 //!
 //! Stored as JSON in the OS config folder (macOS: ~/Library/Application
 //! Support/Nerve, Windows: %APPDATA%\Nerve, Linux: ~/.config/nerve).
 
 use std::path::{Path, PathBuf};
 
+use nerve_voice::VoiceSettings;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,20 +28,36 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 pub fn load(dir: &Path) -> Option<SavedSession> {
-    let text = std::fs::read_to_string(dir.join("session.json")).ok()?;
-    serde_json::from_str(&text).ok()
+    load_json(dir, "session.json")
 }
 
 pub fn save(dir: &Path, session: &SavedSession) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join("session.json");
-    let tmp = dir.join("session.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(session)?)?;
-    restrict(&tmp)?;
-    std::fs::rename(tmp, path)
+    save_json(dir, "session.json", session)
 }
 
-/// The file holds a login token: readable by this user only.
+/// Voice settings; the defaults when nothing (usable) is saved.
+pub fn load_voice(dir: &Path) -> VoiceSettings {
+    load_json(dir, "voice.json").unwrap_or_default()
+}
+
+pub fn save_voice(dir: &Path, settings: &VoiceSettings) -> std::io::Result<()> {
+    save_json(dir, "voice.json", settings)
+}
+
+fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
+    let text = std::fs::read_to_string(dir.join(name)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    restrict(&tmp)?;
+    std::fs::rename(tmp, dir.join(name))
+}
+
+/// The session file holds a login token: readable by this user only.
 #[cfg(unix)]
 fn restrict(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -75,6 +93,24 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn voice_settings_survive_restarts_and_new_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_voice(dir.path()), VoiceSettings::default());
+        let mut settings = VoiceSettings {
+            key: "F8".into(),
+            ..Default::default()
+        };
+        settings.volumes.insert(7, 0.5);
+        save_voice(dir.path(), &settings).unwrap();
+        assert_eq!(load_voice(dir.path()), settings);
+        // A file from an older version lacks newer fields.
+        std::fs::write(dir.path().join("voice.json"), r#"{"key":"F9"}"#).unwrap();
+        let loaded = load_voice(dir.path());
+        assert_eq!(loaded.key, "F9");
+        assert!(loaded.echo_cancellation);
     }
 
     #[test]
