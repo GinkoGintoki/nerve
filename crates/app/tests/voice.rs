@@ -143,13 +143,18 @@ struct Server {
 }
 
 async fn start() -> Server {
+    start_on("127.0.0.1:0").await
+}
+
+/// A server listening on `listen`; the apps reach it at 127.0.0.1.
+async fn start_on(listen: &str) -> Server {
     let db = Db::open_in_memory().unwrap();
     let invite = nerve_server::owner_invite_if_needed(&db)
         .await
         .unwrap()
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind(listen).await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
     let forever = std::future::pending::<()>();
     tokio::spawn(nerve_server::serve(listener, AppState::new(db), forever));
     let api = Api::new(&addr.to_string()).unwrap();
@@ -343,6 +348,26 @@ async fn three_people_hear_each_other() {
     run(&mut [&mut ana, &mut bob, &mut cat], MS(1000)).await;
     assert!(ana.devices.heard(TONES[1], from) > 0.97);
     assert!(cat.devices.heard(TONES[1], from) > 0.97);
+}
+
+/// At home the server listens on every address and the owner's app may run on
+/// the same computer, at 127.0.0.1. WebRTC sends from the computer's network
+/// address even then, and accepts only replies from the address it sent to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_listening_on_every_address_answers_from_the_right_one() {
+    let server = start_on("0.0.0.0:0").await;
+    let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "two connected", all).await;
+    run(&mut [&mut ana, &mut bob], MS(300)).await;
+    let from = Instant::now() + MS(400);
+    ana.devices.beep(true);
+    run(&mut [&mut ana, &mut bob], MS(1200)).await;
+    let share = bob.devices.heard(TONES[0], from);
+    assert!(share > 0.97, "gaps: heard only {share}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

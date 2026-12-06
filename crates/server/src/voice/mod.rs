@@ -6,12 +6,13 @@
 //! late news about an old session can never affect a newer one.
 
 mod relay;
+mod sockets;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nerve_proto::{ChannelId, ServerEvent, UserId, VoiceEnd, VoiceState, VoiceTrack};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::hub::{Audience, Hub};
@@ -58,10 +59,11 @@ impl Voice {
         }
     }
 
-    /// Start relaying on `socket`. Stops when this `Voice` is dropped.
-    pub fn start(self: &Arc<Self>, socket: UdpSocket) -> std::io::Result<()> {
+    /// Start relaying on `listen`'s UDP port; for 0.0.0.0 or [::], on each of
+    /// this computer's addresses. Stops when this `Voice` is dropped.
+    pub fn start(self: &Arc<Self>, listen: SocketAddr) -> std::io::Result<()> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let relay = relay::Relay::new(socket, Arc::downgrade(self))?;
+        let relay = relay::Relay::new(listen, Arc::downgrade(self))?;
         tokio::spawn(relay.run(rx));
         self.lock().relay = Some(tx);
         Ok(())

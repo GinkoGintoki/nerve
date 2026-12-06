@@ -48,6 +48,10 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   forwarded as they are. The *client* makes all offers and names who it wants to hear on each
   audio section (`VoiceTrack`); use the same scheme for watch-on-click video.
 - Clients ignore the answer's ICE candidate and use the host they reach the gateway at.
+- Listening on 0.0.0.0, the relay opens one UDP socket per local address (`sockets.rs`, rescanned
+  every 5 s). WebRTC ignores replies from another address than it sent to, and a wildcard socket
+  lets the OS pick by route: the app on the server's computer, at 127.0.0.1, sends from its LAN
+  address and voice never connected. Setting the source per packet (quinn-udp) doesn't work on macOS.
 - Packet numbering belongs to the outgoing section and must survive while nobody is on it:
   restarting it makes the client drop packets as SRTP replays (`Rewrite` in relay.rs).
 - libwebrtc traps: `OfferOptions` must have `offer_to_receive_audio: None` (the default turns

@@ -1,14 +1,16 @@
 //! The voice relay: receives each person's Opus packets over WebRTC and
 //! forwards them, unchanged, to everyone who asked to hear that person.
 //!
-//! One task owns one UDP socket and all peer connections. str0m does the
-//! WebRTC protocol work without any I/O of its own, so this file is the loop
-//! around it: packets in, packets out, timers.
+//! One task owns all peer connections; packets arrive from the UDP sockets in
+//! `sockets` (one per address of this computer). str0m does the WebRTC
+//! protocol work without any I/O of its own, so this file is the loop around
+//! it: packets in, packets out, timers.
 //!
 //! ICE is simplified because clients always know where the server is (they are
 //! already talking to it): the server is "ICE lite" with one placeholder local
-//! address, and answers whichever address a client's packets come from. That
-//! works unchanged behind port forwarding, VPNs and several network cards.
+//! address, and answers whichever address a client's packets come from,
+//! through the socket they came in on. That works unchanged behind port
+//! forwarding, VPNs and several network cards.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -26,12 +28,13 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+use super::sockets::{Datagram, RESCAN, Sockets};
 use super::{Direct, SessionId, Voice};
 
 /// Give up on a session whose first packets never arrive.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Larger than any packet WebRTC sends.
-const MAX_PACKET: usize = 2048;
+/// Packets waiting for the relay; beyond this the sockets' own buffers fill.
+const QUEUE: usize = 1024;
 /// Opus always counts time in 48 kHz samples.
 const OPUS_CLOCK: u128 = 48_000;
 /// 20 ms, the usual Opus packet.
@@ -51,7 +54,8 @@ pub enum Command {
 }
 
 pub struct Relay {
-    socket: UdpSocket,
+    sockets: Sockets,
+    datagrams: mpsc::Receiver<Datagram>,
     port: u16,
     voice: Weak<Voice>,
     crypto: Arc<str0m::crypto::CryptoProvider>,
@@ -65,6 +69,8 @@ struct Peer {
     opus: Option<Pt>,
     /// Who is heard on which outgoing audio section.
     listening: HashMap<UserId, Mid>,
+    /// The socket each of the client's addresses reached us on.
+    routes: HashMap<SocketAddr, Arc<UdpSocket>>,
     /// Packet numbering per section. Kept while nobody is heard on it: the
     /// client rejects numbers it has seen before, for as long as it's connected.
     numbering: HashMap<Mid, Rewrite>,
@@ -78,10 +84,13 @@ struct Peer {
 type Lost = VoiceEnd;
 
 impl Relay {
-    pub fn new(socket: UdpSocket, voice: Weak<Voice>) -> std::io::Result<Self> {
+    /// Listen on `listen`'s UDP port (see [`Sockets::bind`]). Needs a Tokio runtime.
+    pub fn new(listen: SocketAddr, voice: Weak<Voice>) -> std::io::Result<Self> {
+        let (received, datagrams) = mpsc::channel(QUEUE);
         Ok(Self {
-            port: socket.local_addr()?.port(),
-            socket,
+            sockets: Sockets::bind(listen, received)?,
+            datagrams,
+            port: listen.port(),
             voice,
             crypto: Arc::new(str0m::crypto::from_feature_flags()),
             peers: HashMap::new(),
@@ -89,7 +98,8 @@ impl Relay {
     }
 
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
-        let mut buf = vec![0u8; MAX_PACKET];
+        let mut rescan = tokio::time::interval_at((Instant::now() + RESCAN).into(), RESCAN);
+        rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let wake = self
                 .peers
@@ -102,12 +112,9 @@ impl Relay {
                     Some(command) => self.command(command),
                     None => return, // the server is shutting down
                 },
-                received = self.socket.recv_from(&mut buf) => match received {
-                    Ok((len, from)) => self.datagram(&buf[..len], from),
-                    // E.g. Windows reports "port unreachable" for an earlier send.
-                    Err(err) => tracing::debug!("voice socket: {err}"),
-                },
+                Some(datagram) = self.datagrams.recv() => self.datagram(datagram),
                 () = tokio::time::sleep_until(wake.into()) => self.timers(),
+                _ = rescan.tick(), if self.sockets.follows_changes() => self.sockets.rescan(),
             }
         }
     }
@@ -147,10 +154,9 @@ impl Relay {
         }
     }
 
-    fn datagram(&mut self, data: &[u8], from: SocketAddr) {
-        // A dual-stack socket reports IPv4 senders as ::ffff:a.b.c.d.
-        let source = SocketAddr::new(from.ip().to_canonical(), from.port());
-        let Ok(contents) = data.try_into() else {
+    fn datagram(&mut self, datagram: Datagram) {
+        let source = datagram.from;
+        let Ok(contents) = datagram.data.as_slice().try_into() else {
             return;
         };
         let input = Input::Receive(
@@ -169,6 +175,12 @@ impl Relay {
         else {
             return; // stray packets from a session that just ended
         };
+        match peer.routes.get(&source) {
+            Some(socket) if Arc::ptr_eq(socket, &datagram.socket) => {}
+            _ => {
+                peer.routes.insert(source, datagram.socket.clone());
+            }
+        }
         if let Err(err) = peer.rtc.handle_input(input) {
             tracing::debug!(user = peer.user, "voice packet: {err}");
         }
@@ -197,7 +209,7 @@ impl Relay {
             return;
         };
         let mut heard = Vec::new();
-        let result = peer.poll(&self.socket, &mut heard);
+        let result = peer.poll(&mut heard);
         let (speaker, channel) = (peer.user, peer.channel);
         if let Err(reason) = result {
             return self.lost(session, reason);
@@ -213,7 +225,7 @@ impl Relay {
             }
             if peer.forward(session, speaker, &heard) {
                 // What listeners send back is never audio, so `heard` stays empty.
-                if let Err(reason) = peer.poll(&self.socket, &mut Vec::new()) {
+                if let Err(reason) = peer.poll(&mut Vec::new()) {
                     lost.push((listener, reason));
                 }
             }
@@ -266,6 +278,7 @@ impl Peer {
             rtc,
             opus: None,
             listening: HashMap::new(),
+            routes: HashMap::new(),
             numbering: HashMap::new(),
             created: now,
             connected: false,
@@ -293,7 +306,7 @@ impl Peer {
     }
 
     /// Run str0m until it has nothing more to do for now.
-    fn poll(&mut self, socket: &UdpSocket, heard: &mut Vec<RtpPacket>) -> Result<(), Lost> {
+    fn poll(&mut self, heard: &mut Vec<RtpPacket>) -> Result<(), Lost> {
         loop {
             if !self.rtc.is_alive() {
                 return Err(VoiceEnd::ConnectionLost);
@@ -311,6 +324,11 @@ impl Peer {
                     return Ok(());
                 }
                 Ok(Output::Transmit(packet)) => {
+                    // str0m only ever sends to addresses it heard from.
+                    let Some(socket) = self.routes.get(&packet.destination) else {
+                        tracing::debug!(to = %packet.destination, "voice send: no route");
+                        continue;
+                    };
                     match socket.try_send_to(&packet.contents, packet.destination) {
                         Ok(_) => {}
                         // A full send buffer drops the packet, like any busy router.

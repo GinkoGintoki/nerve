@@ -13,7 +13,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use axum::Router;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::TcpListener;
 
 /// Shared state handed to every request handler. Cheap to clone.
 #[derive(Clone)]
@@ -70,10 +70,9 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
-    let udp = UdpSocket::bind(addr).await.map_err(|err| {
+    state.voice.start(addr).map_err(|err| {
         std::io::Error::new(err.kind(), format!("binding UDP {addr} for voice: {err}"))
     })?;
-    state.voice.start(udp)?;
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
