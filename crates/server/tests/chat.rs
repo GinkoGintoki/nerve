@@ -179,6 +179,7 @@ async fn gateway_ready_snapshot_and_presence() {
         users,
         channels,
         online,
+        voice,
     } = ready
     else {
         unreachable!()
@@ -187,6 +188,7 @@ async fn gateway_ready_snapshot_and_presence() {
     assert_eq!(users.len(), 2);
     assert_eq!(channels.len(), 2);
     assert_eq!(online, vec![owner.user.id]);
+    assert_eq!(voice, []);
 
     let (alice_gw, ready) = s.gateway(&alice.token).await;
     let ServerEvent::Ready { online, .. } = ready else {

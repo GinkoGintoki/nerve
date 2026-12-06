@@ -10,8 +10,9 @@ and 1080p60 screen sharing with sound. One small Rust server, one native desktop
 | Path | What it is |
 |---|---|
 | `crates/proto` | Types shared by server and app: every API body and live event |
-| `crates/server` | `nerve-server`: HTTP API + live events + (later) voice/video relay, SQLite storage |
+| `crates/server` | `nerve-server`: HTTP API + live events + voice relay (str0m), SQLite storage |
 | `crates/app` | `nerve`: the desktop app (GPUI + gpui-component) |
+| `crates/voice` | Microphone, speakers, push-to-talk and the voice connection (libwebrtc) |
 | `crates/media-spike` | Test app that proved 1080p60 screen share + system sound |
 
 ## Run the server
@@ -26,6 +27,8 @@ Sign up with it first; that account becomes the owner and can create invites for
 Everything the server stores lives in `--data-dir` (`nerve.db` plus uploads), so backing
 up that folder backs up the whole server. Logging is controlled by `NERVE_LOG`
 (e.g. `NERVE_LOG=debug`).
+
+**Open the same port number twice in firewalls and routers: TCP for the app, UDP for voice.**
 
 ## Run the app
 
@@ -42,13 +45,44 @@ separately signed-in copy on the same computer, give it its own folder:
 What works so far: sign in / join with invite / sign out, text channels, live messages,
 history that loads as you scroll up, "… is typing", who's online, deleting your messages,
 admins create channels and one-time invite codes (copied to the clipboard), automatic
-reconnect with a banner while offline. Voice channels are listed but not working yet.
+reconnect with a banner while offline, and voice channels.
 
 A pretend friend for trying it alone (signs in, types, sends three messages):
 
 ```sh
 cargo run --release -p nerve-app --example friend -- http://127.0.0.1:7878 <username> <password>
 ```
+
+## Voice
+
+Click a voice channel to join. The panel above your name mutes, deafens and leaves;
+**Audio** opens the settings: send by voice (with a level slider) or push-to-talk, echo
+cancellation, noise suppression and automatic volume. Click someone in the channel to
+change how loud you hear them. The system's default microphone and speakers are used.
+
+Push-to-talk works while a game is in front on Windows and on Linux with X11. macOS asks
+for the Accessibility permission first. On Wayland it works while Nerve is in front, and
+may work in XWayland games.
+
+Trying voice alone: the parrot joins and repeats what it hears two seconds later. Use
+headphones, and only one parrot at a time.
+
+```sh
+cargo run --release -p nerve-app --example parrot -- http://127.0.0.1:7878 polly password1 <invite code>
+```
+
+Measured on an Apple Silicon Mac, everything on one machine:
+
+| | |
+|---|---|
+| Clicking a channel → voice connected | about 0.3 s |
+| Microphone → other person's speakers, without sound cards and internet | 50–85 ms |
+| Server, 30 people in one channel, 3 talking | 17 % of one CPU core, 62 MB |
+| Server, 10 people, 3 talking | 4 % of one CPU core, 37 MB |
+| Network per person talking | at most 64 kbit/s up, plus packet overhead |
+
+Repeat the server numbers with a throwaway server and
+`cargo run --release -p nerve-app --example crowd -- http://127.0.0.1:7900 <owner invite> 30 3 20`.
 
 ## API (v1, so far)
 
@@ -64,7 +98,7 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 | `GET/POST /channels` · `PATCH/DELETE /channels/{id}` | list; admins manage |
 | `GET/POST /channels/{id}/messages` | history (`before`/`after`/`limit`) and send |
 | `PATCH/DELETE /messages/{id}` | author edits; author or admin deletes |
-| `GET /gateway` | WebSocket: `identify`, then `ready` + live events |
+| `GET /gateway` | WebSocket: `identify`, then `ready` + live events; voice signaling |
 
 Wire types live in [`crates/proto`](crates/proto/src/lib.rs).
 

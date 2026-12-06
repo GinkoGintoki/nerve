@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
-use nerve_proto::{ChannelId, ChannelKind, ClientEvent, ServerEvent, User, close_code};
+use nerve_proto::{
+    ChannelId, ChannelKind, ClientEvent, ServerEvent, User, VoiceEnd, VoiceState, close_code,
+};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 
 use crate::hub::Audience;
+use crate::voice::{Direct, SessionId};
 use crate::{AppState, auth, store};
 
 const IDENTIFY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -18,7 +22,8 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const IDLE_LIMIT: Duration = Duration::from_secs(75);
 /// Ignore repeated typing events for the same channel within this window.
 const TYPING_THROTTLE: Duration = Duration::from_secs(2);
-const MAX_CLIENT_MESSAGE: usize = 16 * 1024;
+/// Voice offers grow with the number of people in the channel (about 1 KB each).
+const MAX_CLIENT_MESSAGE: usize = 128 * 1024;
 
 pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.max_message_size(MAX_CLIENT_MESSAGE)
@@ -100,6 +105,7 @@ async fn snapshot(state: &AppState, user: User) -> anyhow::Result<String> {
         users,
         channels,
         online,
+        voice: state.voice.states(),
     };
     Ok(serde_json::to_string(&ready)?)
 }
@@ -122,6 +128,13 @@ async fn session(
     ping.reset(); // the first tick would otherwise fire immediately
     let mut last_heard = Instant::now();
     let mut last_typing: HashMap<ChannelId, Instant> = HashMap::new();
+    let (direct, mut direct_events) = mpsc::unbounded_channel();
+    let mut voice = VoiceSession {
+        state,
+        user,
+        direct,
+        session: None,
+    };
 
     loop {
         tokio::select! {
@@ -135,6 +148,7 @@ async fn session(
                         }
                         // Already identified; a second identify is harmless.
                         Ok(ClientEvent::Identify { .. }) => {}
+                        Ok(event) => voice.handle(event).await,
                         Err(_) => return End::BadEvent,
                     },
                     Message::Close(_) => return End::ClientGone,
@@ -153,6 +167,13 @@ async fn session(
                 Err(RecvError::Lagged(_)) => return End::TooSlow,
                 Err(RecvError::Closed) => return End::ClientGone,
             },
+            // `voice` keeps a sender, so this never runs dry.
+            Some(event) = direct_events.recv() => {
+                let json = serde_json::to_string(&event).expect("events always serialize");
+                if socket.send(Message::Text(json.into())).await.is_err() {
+                    return End::ClientGone;
+                }
+            }
             _ = ping.tick() => {
                 if last_heard.elapsed() > IDLE_LIMIT {
                     return End::Idle;
@@ -163,6 +184,76 @@ async fn session(
             }
         }
     }
+}
+
+/// This connection's part in voice. Dropping it leaves the channel.
+struct VoiceSession<'a> {
+    state: &'a AppState,
+    user: &'a User,
+    direct: Direct,
+    session: Option<SessionId>,
+}
+
+impl VoiceSession<'_> {
+    async fn handle(&mut self, event: ClientEvent) {
+        let voice = &self.state.voice;
+        if let ClientEvent::VoiceJoin {
+            channel_id,
+            muted,
+            deafened,
+        } = event
+        {
+            if !is_kind(self.state, channel_id, ChannelKind::Voice).await {
+                let reason = VoiceEnd::NoSuchChannel;
+                let _ = self.direct.send(ServerEvent::VoiceEnded { reason });
+                return;
+            }
+            let state = VoiceState {
+                user_id: self.user.id,
+                channel_id,
+                muted,
+                deafened,
+            };
+            self.session = Some(voice.join(state, self.direct.clone()));
+            return;
+        }
+        // Anything else is about the current session; without one it's a
+        // message that crossed with the session's end.
+        let (user, Some(session)) = (self.user.id, self.session) else {
+            return;
+        };
+        match event {
+            ClientEvent::VoiceOffer { id, sdp, tracks } => {
+                voice.offer(user, session, id, sdp, tracks);
+            }
+            ClientEvent::VoiceUpdate { muted, deafened } => {
+                voice.update(user, session, muted, deafened);
+            }
+            ClientEvent::VoiceSpeaking { speaking } => voice.speaking(user, session, speaking),
+            ClientEvent::VoiceLeave => voice.leave(user, session),
+            ClientEvent::VoiceJoin { .. }
+            | ClientEvent::Identify { .. }
+            | ClientEvent::Typing { .. } => {}
+        }
+    }
+}
+
+impl Drop for VoiceSession<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session {
+            self.state.voice.leave(self.user.id, session);
+        }
+    }
+}
+
+async fn is_kind(state: &AppState, channel_id: ChannelId, kind: ChannelKind) -> bool {
+    state
+        .db
+        .call(move |c| store::channel(c, channel_id))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|ch| ch.kind == kind)
 }
 
 async fn typing(
@@ -180,14 +271,7 @@ async fn typing(
     }
     last_typing.insert(channel_id, now);
 
-    let is_text_channel = state
-        .db
-        .call(move |c| store::channel(c, channel_id))
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|ch| ch.kind == ChannelKind::Text);
-    if is_text_channel {
+    if is_kind(state, channel_id, ChannelKind::Text).await {
         state.hub.publish(
             &ServerEvent::Typing {
                 channel_id,

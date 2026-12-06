@@ -1,6 +1,8 @@
 //! The main screen: channels on the left, messages in the middle, members on
 //! the right.
 
+mod voice;
+
 use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
@@ -62,6 +64,7 @@ pub struct ChatView {
     loading_older: bool,
     last_typing_sent: Option<Instant>,
     shown_typing: usize,
+    voice: voice::VoiceUi,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -108,6 +111,7 @@ impl ChatView {
             loading_older: false,
             last_typing_sent: None,
             shown_typing: 0,
+            voice: voice::VoiceUi::new(cx),
         };
         view.connect(cx);
 
@@ -169,6 +173,7 @@ impl ChatView {
                 self.connection = Connection::Connecting { attempt };
             }
             GatewayUpdate::Disconnected { reason, retry_in } => {
+                self.voice_gateway_lost();
                 self.connection = Connection::Lost {
                     reason,
                     retry_at: Instant::now() + retry_in,
@@ -181,9 +186,10 @@ impl ChatView {
                 });
                 return;
             }
-            GatewayUpdate::Event(event) => match self.chat.apply(*event) {
+            GatewayUpdate::Event(event) => match self.apply_event(*event, cx) {
                 Change::Everything => {
                     self.connection = Connection::Online;
+                    self.voice_gateway_back(cx);
                     let keep = self.current.filter(|id| {
                         self.chat
                             .channel(*id)
@@ -455,6 +461,7 @@ impl ChatView {
 
     /// Forget the token but remember the server and name for next time.
     fn sign_out_locally(&mut self, cx: &mut Context<Self>) {
+        self.voice.forget_call();
         self.gateway = None;
         if let Some(mut saved) = saved_session(cx) {
             saved.token = None;
@@ -500,7 +507,6 @@ impl ChatView {
         let is_admin = self.chat.me.as_ref().is_some_and(|me| me.role.is_admin());
         let channel_row = |channel: &nerve_proto::Channel, cx: &mut Context<Self>| {
             let id = channel.id;
-            let text = channel.kind == ChannelKind::Text;
             let selected = self.current == Some(id);
             div()
                 .id(("channel", id as u64))
@@ -515,37 +521,25 @@ impl ChatView {
                 .when(selected, |d| {
                     d.bg(palette::selected()).text_color(palette::text())
                 })
-                .when(!selected && text, |d| {
+                .when(!selected, |d| {
                     d.text_color(palette::muted())
                         .cursor_pointer()
                         .hover(|d| d.bg(palette::hover()).text_color(palette::text()))
                 })
-                .when(!text, |d| d.text_color(palette::faint()))
                 .child(
                     div()
                         .w(px(18.))
                         .flex_none()
                         .text_center()
                         .text_color(palette::faint())
-                        .child(if text { "#" } else { "◖" }),
+                        .child("#"),
                 )
                 .child(channel.name.clone())
-                .when(!text, |d| {
-                    d.child(
-                        div()
-                            .ml_auto()
-                            .text_xs()
-                            .text_color(palette::faint())
-                            .child("soon"),
-                    )
-                })
-                .when(text, |d| {
-                    d.on_click(cx.listener(move |this, _, window, cx| {
-                        this.select(id, cx);
-                        this.composer
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    }))
-                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select(id, cx);
+                    this.composer
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }))
         };
         let section = |title: &'static str| {
             div()
@@ -570,7 +564,7 @@ impl ChatView {
             .channels()
             .iter()
             .filter(|c| c.kind == ChannelKind::Voice)
-            .map(|c| channel_row(c, cx).into_any_element())
+            .map(|c| self.render_voice_channel(c, cx))
             .collect();
 
         div()
@@ -627,6 +621,8 @@ impl ChatView {
                     .child(section("VOICE CHANNELS"))
                     .children(voice_channels),
             )
+            .children(self.render_voice_settings(cx))
+            .children(self.render_call(cx))
             .child(self.render_me(is_admin, cx))
     }
 
@@ -1080,7 +1076,7 @@ impl Render for ChatView {
                     ),
             );
 
-        div()
+        self.with_voice_keys(div(), cx)
             .size_full()
             .flex()
             .child(self.render_sidebar(cx))

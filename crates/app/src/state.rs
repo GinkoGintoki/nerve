@@ -1,10 +1,12 @@
 //! Everything the app knows about the server, kept up to date by applying
 //! gateway events. No UI and no I/O, so it's tested in isolation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use nerve_proto::{Channel, ChannelId, ChannelKind, Message, MessageId, ServerEvent, User, UserId};
+use nerve_proto::{
+    Channel, ChannelId, ChannelKind, Message, MessageId, ServerEvent, User, UserId, VoiceState,
+};
 
 /// How long "… is typing" stays up without a refresh (the server's hint).
 pub const TYPING_SHOWS_FOR: Duration = Duration::from_secs(8);
@@ -39,7 +41,17 @@ pub enum Change {
     Members,
     Messages(ChannelId),
     Typing(ChannelId),
+    /// Who is in voice, muted or speaking.
+    Voice,
     Nothing,
+}
+
+/// Someone in a voice channel, as the sidebar shows them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InVoice<'a> {
+    pub user: &'a User,
+    pub state: VoiceState,
+    pub speaking: bool,
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +62,8 @@ pub struct Chat {
     online: HashSet<UserId>,
     logs: HashMap<ChannelId, ChannelLog>,
     typing: HashMap<ChannelId, HashMap<UserId, Instant>>,
+    voice: BTreeMap<UserId, VoiceState>,
+    speaking: HashSet<UserId>,
 }
 
 impl Chat {
@@ -88,6 +102,34 @@ impl Chat {
         users.into_iter().partition(|u| self.online.contains(&u.id))
     }
 
+    /// Everyone in a voice channel, sorted by name.
+    pub fn in_voice(&self, channel: ChannelId) -> Vec<InVoice<'_>> {
+        let mut people: Vec<_> = self
+            .voice
+            .values()
+            .filter(|state| state.channel_id == channel)
+            .filter_map(|state| {
+                Some(InVoice {
+                    user: self.users.get(&state.user_id)?,
+                    state: *state,
+                    speaking: self.speaking.contains(&state.user_id),
+                })
+            })
+            .collect();
+        people.sort_by_key(|p| (p.user.display_name.to_lowercase(), p.user.id));
+        people
+    }
+
+    /// The people I'd hear in a voice channel.
+    pub fn others_in_voice(&self, channel: ChannelId) -> Vec<UserId> {
+        let me = self.me_id();
+        self.voice
+            .values()
+            .filter(|s| s.channel_id == channel && Some(s.user_id) != me)
+            .map(|s| s.user_id)
+            .collect()
+    }
+
     pub fn log(&self, channel: ChannelId) -> Option<&ChannelLog> {
         self.logs.get(&channel)
     }
@@ -120,6 +162,7 @@ impl Chat {
                 users,
                 channels,
                 online,
+                voice,
             } => {
                 self.me = Some(user);
                 self.users = users.into_iter().map(|u| (u.id, u)).collect();
@@ -127,6 +170,8 @@ impl Chat {
                 self.sort_channels();
                 self.online = online.into_iter().collect();
                 self.typing.clear();
+                self.voice = voice.into_iter().map(|s| (s.user_id, s)).collect();
+                self.speaking.clear();
                 // We may have missed messages while disconnected; history is
                 // fetched again when a channel is shown. Unsent messages stay.
                 for log in self.logs.values_mut() {
@@ -216,6 +261,25 @@ impl Chat {
                     .insert(user_id, now);
                 Change::Typing(channel_id)
             }
+            ServerEvent::VoiceState { state } => {
+                self.voice.insert(state.user_id, state);
+                Change::Voice
+            }
+            ServerEvent::VoiceLeft { user_id } => {
+                self.voice.remove(&user_id);
+                self.speaking.remove(&user_id);
+                Change::Voice
+            }
+            ServerEvent::VoiceSpeaking { user_id, speaking } => {
+                if speaking {
+                    self.speaking.insert(user_id);
+                } else {
+                    self.speaking.remove(&user_id);
+                }
+                Change::Voice
+            }
+            // About this connection's own call; see `voice::Call`.
+            ServerEvent::VoiceAnswer { .. } | ServerEvent::VoiceEnded { .. } => Change::Nothing,
         }
     }
 
@@ -377,6 +441,7 @@ mod tests {
                 channel(10, "general", ChannelKind::Text, 0),
             ],
             online: vec![1, 2],
+            voice: vec![],
         });
         assert_eq!(change, Change::Everything);
         chat
@@ -530,6 +595,7 @@ mod tests {
             users: vec![user(1, "Ana")],
             channels: vec![channel(10, "general", ChannelKind::Text, 0)],
             online: vec![1],
+            voice: vec![],
         });
         let log = chat.log(10).unwrap();
         assert!(!log.loaded && log.messages.is_empty());

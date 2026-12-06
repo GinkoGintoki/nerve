@@ -22,7 +22,9 @@ futures-util = "0.3.34"
 getrandom = "0.4"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 gpui-component = "0.5.1"
+log = "0.4.35"
 nerve-proto = { version = "0.1.0", path = "../proto" }
+nerve-voice = { version = "0.1.0", path = "../voice" }
 # TLS (https/wss) comes with the deployment milestone; plain http for now.
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1.0.229", features = ["derive"] }
