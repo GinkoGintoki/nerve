@@ -4,6 +4,8 @@
 //! sound card takes it on another. A short queue per person bridges the two:
 //! start once 20 ms are waiting, and if the clocks drift until more than 60 ms
 //! pile up, skip ahead so the delay never grows.
+//!
+//! Voices are mono and play on both sides; a shared screen's sound is stereo.
 
 use std::collections::VecDeque;
 
@@ -18,16 +20,29 @@ pub struct Mixer {
 }
 
 struct Slot {
+    /// Interleaved left/right for stereo slots.
     queue: VecDeque<i16>,
+    channels: usize,
     playing: bool,
     volume: f32,
 }
 
 impl Mixer {
     /// A place in the mix for one incoming stream.
+    /// A mono slot, for a voice.
     pub fn add_slot(&mut self) -> usize {
+        self.add(1)
+    }
+
+    /// A stereo slot (interleaved left/right), for a shared screen's sound.
+    pub fn add_stereo_slot(&mut self) -> usize {
+        self.add(2)
+    }
+
+    fn add(&mut self, channels: usize) -> usize {
         self.slots.push(Slot {
-            queue: VecDeque::with_capacity(LIMIT + 480),
+            queue: VecDeque::with_capacity((LIMIT + 480) * channels),
+            channels,
             playing: false,
             volume: 1.0,
         });
@@ -47,33 +62,52 @@ impl Mixer {
     }
 
     /// Add received mono 48 kHz sound.
+    /// Queue sound for a slot (interleaved left/right for a stereo one).
     pub fn push(&mut self, slot: usize, samples: &[i16]) {
         let slot = &mut self.slots[slot];
+        let (start, limit) = (START * slot.channels, LIMIT * slot.channels);
         slot.queue.extend(samples);
-        if slot.queue.len() > LIMIT {
-            let excess = slot.queue.len() - START;
+        if slot.queue.len() > limit {
+            let excess = slot.queue.len() - start;
             slot.queue.drain(..excess);
         }
-        if slot.queue.len() >= START {
+        if slot.queue.len() >= start {
             slot.playing = true;
         }
     }
 
-    /// Fill `out` (mono 48 kHz) with everyone's sound.
-    pub fn mix(&mut self, out: &mut [f32]) {
+    /// Fill `out` (interleaved stereo, 48 kHz) with everyone's sound.
+    pub fn mix_stereo(&mut self, out: &mut [f32]) {
         out.fill(0.0);
+        let frames = out.len() / 2;
         for slot in self.slots.iter_mut().filter(|s| s.playing) {
-            let take = out.len().min(slot.queue.len());
-            let gain = if self.deafened { 0.0 } else { slot.volume };
-            for (o, s) in out.iter_mut().zip(slot.queue.drain(..take)) {
-                *o += s as f32 / 32_768.0 * gain;
+            let take = frames.min(slot.queue.len() / slot.channels);
+            let gain = if self.deafened { 0.0 } else { slot.volume } / 32_768.0;
+            if slot.channels == 1 {
+                for (pair, s) in out.chunks_exact_mut(2).zip(slot.queue.drain(..take)) {
+                    pair[0] += s as f32 * gain;
+                    pair[1] += s as f32 * gain;
+                }
+            } else {
+                for (o, s) in out.iter_mut().zip(slot.queue.drain(..take * 2)) {
+                    *o += s as f32 * gain;
+                }
             }
-            if take < out.len() {
+            if take < frames {
                 slot.playing = false; // ran dry: gather 20 ms again
             }
         }
         for sample in out {
             *sample = sample.clamp(-1.0, 1.0);
+        }
+    }
+
+    /// Fill `out` (mono 48 kHz) with everyone's sound, both sides averaged.
+    pub fn mix(&mut self, out: &mut [f32]) {
+        let mut stereo = vec![0.0; out.len() * 2];
+        self.mix_stereo(&mut stereo);
+        for (o, pair) in out.iter_mut().zip(stereo.chunks_exact(2)) {
+            *o = (pair[0] + pair[1]) / 2.0;
         }
     }
 }
@@ -137,6 +171,27 @@ mod tests {
             mixer.push(slot, &[1; 480]);
             assert!(mixer.slots[slot].queue.len() <= LIMIT);
         }
+    }
+
+    #[test]
+    fn stereo_keeps_its_sides_and_voices_play_on_both() {
+        let mut mixer = Mixer::default();
+        let (voice, screen) = (mixer.add_slot(), mixer.add_stereo_slot());
+        mixer.push(voice, &[8_192; 960]);
+        let left_only: Vec<i16> = (0..1_920)
+            .map(|n| if n % 2 == 0 { 16_384 } else { 0 })
+            .collect();
+        mixer.push(screen, &left_only);
+        let mut out = [0.0; 960];
+        mixer.mix_stereo(&mut out);
+        for pair in out.chunks_exact(2) {
+            assert_eq!(pair, [0.75, 0.25]);
+        }
+        // Stereo waits for 20 ms too, counted per side.
+        let late = mixer.add_stereo_slot();
+        mixer.push(late, &[16_384; 960]);
+        mixer.mix_stereo(&mut out);
+        assert_eq!(out[0], 0.75, "10 ms of stereo isn't enough to start");
     }
 
     #[test]

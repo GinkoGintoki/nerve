@@ -1,7 +1,8 @@
 //! Being in a voice channel: ties the sound engine to the gateway. No UI.
 
-use nerve_proto::{ChannelId, ClientEvent, ServerEvent, VoiceEnd};
+use nerve_proto::{ChannelId, ClientEvent, ServerEvent, StreamInfo, UserId, VoiceEnd};
 use nerve_voice::devices::AudioIo;
+use nerve_voice::stream::{Pictures, Share};
 use nerve_voice::{Engine, Update, VoiceSettings};
 use tokio::sync::mpsc;
 
@@ -46,6 +47,10 @@ pub struct Call {
     pub ping_ms: Option<u32>,
     /// Loudness of my microphone, dBFS.
     pub level_db: f32,
+    /// What I share, if anything.
+    pub sharing: Option<StreamInfo>,
+    /// Whose shared screen I watch.
+    pub watching: Option<UserId>,
 }
 
 impl Call {
@@ -76,6 +81,8 @@ impl Call {
             connected: false,
             ping_ms: None,
             level_db: -100.0,
+            sharing: None,
+            watching: None,
         };
         Ok((call, updates))
     }
@@ -92,6 +99,26 @@ impl Call {
         gateway.send(ClientEvent::VoiceUpdate { muted, deafened });
     }
 
+    /// Share a screen (`info` says what it is to the others), switch to
+    /// another one, or stop (`None`).
+    pub fn share(&mut self, share: Option<(Share, StreamInfo)>, gateway: &Gateway) {
+        let (share, info) = share.unzip();
+        self.engine.share(share);
+        self.sharing = info.clone();
+        gateway.send(ClientEvent::VoiceStream { stream: info });
+    }
+
+    /// Watch someone's shared screen, or stop (`None`).
+    pub fn watch(&mut self, user: Option<UserId>) {
+        self.watching = user;
+        self.engine.watch(user);
+    }
+
+    /// The newest picture of the screen being watched.
+    pub fn pictures(&self) -> Pictures {
+        self.engine.pictures()
+    }
+
     pub fn set_settings(&self, settings: VoiceSettings) {
         self.engine.set_settings(settings);
     }
@@ -103,14 +130,28 @@ impl Call {
     /// News from the sound engine. `Ok(Some(text))` is a hint for the user.
     pub fn update(&mut self, update: Update, gateway: &Gateway) -> Result<Option<String>, Ended> {
         match update {
-            Update::Offer { id, sdp, tracks } => {
-                gateway.send(ClientEvent::VoiceOffer { id, sdp, tracks });
+            Update::Offer {
+                id,
+                sdp,
+                tracks,
+                sending,
+            } => {
+                gateway.send(ClientEvent::VoiceOffer {
+                    id,
+                    sdp,
+                    tracks,
+                    sending,
+                });
             }
             Update::Speaking(speaking) => gateway.send(ClientEvent::VoiceSpeaking { speaking }),
             Update::Connected(connected) => self.connected = connected,
             Update::Ping { ms } => self.ping_ms = Some(ms),
             Update::Level(db) => self.level_db = db,
             Update::Problem(text) => return Ok(Some(text)),
+            Update::ShareEnded(text) => {
+                self.share(None, gateway);
+                return Ok(Some(text));
+            }
             Update::Failed(text) => return Err(Ended::Retry(text)),
         }
         Ok(None)

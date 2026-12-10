@@ -18,10 +18,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use nerve_proto::{ChannelId, ServerEvent, UserId, VoiceEnd, VoiceTrack};
+use nerve_proto::{ChannelId, OutgoingTrack, ServerEvent, TrackKind, UserId, VoiceEnd, VoiceTrack};
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
-use str0m::media::{Mid, Pt};
+use str0m::media::{KeyframeRequestKind, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{RtpPacket, RtpWrite, Ssrc};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
@@ -35,10 +35,14 @@ use super::{Direct, SessionId, Voice};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Packets waiting for the relay; beyond this the sockets' own buffers fill.
 const QUEUE: usize = 1024;
-/// Opus always counts time in 48 kHz samples.
-const OPUS_CLOCK: u128 = 48_000;
-/// 20 ms, the usual Opus packet.
-const OPUS_PACKET_SAMPLES: u32 = 960;
+/// How often a streamer is asked for a full picture at most, however many
+/// viewers join or lose packets.
+const KEYFRAME_EVERY: Duration = Duration::from_millis(300);
+/// The one video format: H.264 constrained baseline, which every hardware
+/// encoder and decoder supports. (Payload numbers as str0m's defaults.)
+const H264_PT: u8 = 108;
+const H264_RTX_PT: u8 = 109;
+const H264_PROFILE: u32 = 0x42e01f;
 
 pub enum Command {
     Offer {
@@ -48,6 +52,7 @@ pub enum Command {
         id: u32,
         sdp: String,
         tracks: Vec<VoiceTrack>,
+        sending: Vec<OutgoingTrack>,
         direct: Direct,
     },
     Remove(SessionId),
@@ -67,8 +72,14 @@ struct Peer {
     channel: ChannelId,
     rtc: Rtc,
     opus: Option<Pt>,
-    /// Who is heard on which outgoing audio section.
-    listening: HashMap<UserId, Mid>,
+    h264: Option<Pt>,
+    /// What the client sends on each of its sections. Empty for clients from
+    /// before screen sharing: then all they send is their voice.
+    sending: HashMap<Mid, TrackKind>,
+    /// Whose voice or stream goes out on which section.
+    listening: HashMap<(UserId, TrackKind), Mid>,
+    /// When this person was last asked for a full picture.
+    keyframe_asked: Option<Instant>,
     /// The socket each of the client's addresses reached us on.
     routes: HashMap<SocketAddr, Arc<UdpSocket>>,
     /// Packet numbering per section. Kept while nobody is heard on it: the
@@ -131,6 +142,7 @@ impl Relay {
                 id,
                 sdp,
                 tracks,
+                sending,
                 direct,
             } => {
                 let peer = match self.peers.entry(session) {
@@ -139,11 +151,13 @@ impl Relay {
                         e.insert(Peer::new(user, channel, self.port, &self.crypto))
                     }
                 };
-                match peer.accept(&sdp, &tracks) {
-                    Ok(sdp) => {
+                match peer.accept(&sdp, &tracks, &sending) {
+                    Ok((sdp, new_streams)) => {
                         let port = self.port;
                         let _ = direct.send(ServerEvent::VoiceAnswer { id, sdp, port });
                         self.drive(session);
+                        // A new viewer needs a full picture to start from.
+                        self.ask_for_keyframes(channel, &new_streams);
                     }
                     Err(err) => {
                         tracing::warn!(user, "voice offer rejected: {err:#}");
@@ -203,18 +217,20 @@ impl Relay {
         }
     }
 
-    /// Send everything a peer has pending and forward the sound it received.
+    /// Send everything a peer has pending and forward the sound and pictures
+    /// it sent.
     fn drive(&mut self, session: SessionId) {
         let Some(peer) = self.peers.get_mut(&session) else {
             return;
         };
-        let mut heard = Vec::new();
-        let result = peer.poll(&mut heard);
+        let mut polled = Polled::default();
+        let result = peer.poll(&mut polled);
         let (speaker, channel) = (peer.user, peer.channel);
         if let Err(reason) = result {
             return self.lost(session, reason);
         }
-        if heard.is_empty() {
+        self.ask_for_keyframes(channel, &polled.keyframe_wanted);
+        if polled.heard.is_empty() {
             return;
         }
 
@@ -223,15 +239,28 @@ impl Relay {
             if listener == session || peer.channel != channel {
                 continue;
             }
-            if peer.forward(session, speaker, &heard) {
-                // What listeners send back is never audio, so `heard` stays empty.
-                if let Err(reason) = peer.poll(&mut Vec::new()) {
-                    lost.push((listener, reason));
-                }
+            let mut forwarded = false;
+            for (kind, packets) in &polled.heard {
+                forwarded |= peer.forward(session, speaker, *kind, packets);
+            }
+            // Only incoming packets make str0m report anything; after writing
+            // there are only packets to send.
+            if forwarded && let Err(reason) = peer.poll(&mut Polled::default()) {
+                lost.push((listener, reason));
             }
         }
         for (session, reason) in lost {
             self.lost(session, reason);
+        }
+    }
+
+    /// Ask these people in `channel` for a full picture of their stream; it
+    /// goes out the next time their connection is driven.
+    fn ask_for_keyframes(&mut self, channel: ChannelId, streamers: &[UserId]) {
+        for peer in self.peers.values_mut() {
+            if peer.channel == channel && streamers.contains(&peer.user) {
+                peer.ask_for_keyframe();
+            }
         }
     }
 
@@ -260,13 +289,19 @@ impl Peer {
         crypto: &Arc<str0m::crypto::CryptoProvider>,
     ) -> Self {
         let now = Instant::now();
-        let mut rtc = Rtc::builder()
+        let mut config = Rtc::builder()
             .set_crypto_provider(crypto.clone())
             .set_ice_lite(true)
             .set_rtp_mode(true)
             .clear_codecs()
-            .enable_opus(true, false)
-            .build(now);
+            .enable_opus(true, false);
+        config.codec_config().add_h264(
+            H264_PT.into(),
+            Some(H264_RTX_PT.into()),
+            true,
+            H264_PROFILE,
+        );
+        let mut rtc = config.build(now);
         for ip in [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()] {
             let candidate = Candidate::host(local_address(ip, port), Protocol::Udp)
                 .expect("a loopback address is a valid candidate");
@@ -277,7 +312,10 @@ impl Peer {
             channel,
             rtc,
             opus: None,
+            h264: None,
+            sending: HashMap::new(),
             listening: HashMap::new(),
+            keyframe_asked: None,
             routes: HashMap::new(),
             numbering: HashMap::new(),
             created: now,
@@ -286,27 +324,78 @@ impl Peer {
         }
     }
 
-    /// Apply a (new) offer; returns the answer.
-    fn accept(&mut self, sdp: &str, tracks: &[VoiceTrack]) -> anyhow::Result<String> {
+    /// Apply a (new) offer. Returns the answer, and whose streams this client
+    /// newly watches.
+    fn accept(
+        &mut self,
+        sdp: &str,
+        tracks: &[VoiceTrack],
+        sending: &[OutgoingTrack],
+    ) -> anyhow::Result<(String, Vec<UserId>)> {
         let offer = SdpOffer::from_sdp_string(sdp)?;
         let answer = self.rtc.sdp_api().accept_offer(offer)?;
-        self.opus = self
-            .rtc
-            .codec_config()
-            .params()
-            .iter()
-            .find(|p| p.spec().codec == Codec::Opus)
-            .map(|p| p.pt());
+        let pt = |codec| {
+            self.rtc
+                .codec_config()
+                .params()
+                .iter()
+                .find(|p| p.spec().codec == codec)
+                .map(|p| p.pt())
+        };
+        self.opus = pt(Codec::Opus);
+        self.h264 = pt(Codec::H264);
 
-        self.listening = tracks
+        self.sending = sending
             .iter()
-            .map(|track| (track.user_id, Mid::from(track.mid.as_str())))
+            .map(|track| (Mid::from(track.mid.as_str()), track.kind))
             .collect();
-        Ok(answer.to_sdp_string())
+        let listening: HashMap<_, _> = tracks
+            .iter()
+            .map(|track| ((track.user_id, track.kind), Mid::from(track.mid.as_str())))
+            .collect();
+        let new_streams = listening
+            .iter()
+            .filter(|(key, mid)| key.1 == TrackKind::Screen && self.listening.get(key) != Some(mid))
+            .map(|((user, _), _)| *user)
+            .collect();
+        self.listening = listening;
+        Ok((answer.to_sdp_string(), new_streams))
+    }
+
+    /// What arrives on the section with this stream, if anyone may hear it.
+    fn kind_of(&mut self, ssrc: Ssrc) -> Option<TrackKind> {
+        let mid = self.rtc.direct_api().stream_rx(&ssrc)?.mid();
+        if self.sending.is_empty() {
+            return Some(TrackKind::Voice);
+        }
+        self.sending.get(&mid).copied()
+    }
+
+    fn ask_for_keyframe(&mut self) {
+        let now = Instant::now();
+        if self
+            .keyframe_asked
+            .is_some_and(|at| now.duration_since(at) < KEYFRAME_EVERY)
+        {
+            return;
+        }
+        let Some(mid) = self
+            .sending
+            .iter()
+            .find(|(_, kind)| **kind == TrackKind::Screen)
+            .map(|(mid, _)| *mid)
+        else {
+            return;
+        };
+        if let Some(stream) = self.rtc.direct_api().stream_rx_by_mid(mid, None) {
+            stream.request_keyframe(KeyframeRequestKind::Pli);
+            self.keyframe_asked = Some(now);
+            self.timeout = now;
+        }
     }
 
     /// Run str0m until it has nothing more to do for now.
-    fn poll(&mut self, heard: &mut Vec<RtpPacket>) -> Result<(), Lost> {
+    fn poll(&mut self, polled: &mut Polled) -> Result<(), Lost> {
         loop {
             if !self.rtc.is_alive() {
                 return Err(VoiceEnd::ConnectionLost);
@@ -343,7 +432,20 @@ impl Peer {
                     {
                         return Err(VoiceEnd::ConnectionLost);
                     }
-                    Event::RtpPacket(packet) => heard.push(packet),
+                    Event::RtpPacket(packet) => {
+                        if let Some(kind) = self.kind_of(packet.header.ssrc) {
+                            polled.add(kind, packet);
+                        }
+                    }
+                    // A viewer lost packets for good, or its picture broke.
+                    Event::KeyframeRequest(request) => {
+                        let streamer = self.listening.iter().find(|((_, kind), mid)| {
+                            *kind == TrackKind::Screen && **mid == request.mid
+                        });
+                        if let Some(((user, _), _)) = streamer {
+                            polled.keyframe_wanted.push(*user);
+                        }
+                    }
                     _ => {}
                 },
                 Err(err) => {
@@ -354,19 +456,33 @@ impl Peer {
         }
     }
 
-    /// Queue `speaker`'s packets for this peer. False if it isn't listening.
-    fn forward(&mut self, session: SessionId, speaker: UserId, packets: &[RtpPacket]) -> bool {
-        let Some(opus) = self.opus.filter(|_| self.connected) else {
+    /// Queue `speaker`'s packets of this kind for this peer. False if it isn't
+    /// listening.
+    fn forward(
+        &mut self,
+        session: SessionId,
+        speaker: UserId,
+        kind: TrackKind,
+        packets: &[RtpPacket],
+    ) -> bool {
+        let pt = match kind {
+            TrackKind::Voice | TrackKind::ScreenSound => self.opus,
+            TrackKind::Screen => self.h264,
+        };
+        let Some(pt) = pt.filter(|_| self.connected) else {
             return false;
         };
-        let Some(&mid) = self.listening.get(&speaker) else {
+        let Some(&mid) = self.listening.get(&(speaker, kind)) else {
             return false;
         };
         let mut api = self.rtc.direct_api();
         let Some(stream) = api.stream_tx_by_mid(mid, None) else {
             return false;
         };
-        let numbering = self.numbering.entry(mid).or_default();
+        let numbering = self
+            .numbering
+            .entry(mid)
+            .or_insert_with(|| Rewrite::new(Clock::of(kind)));
         for packet in packets {
             let source = (session, packet.header.ssrc);
             let Some((seq, time)) = numbering.map(
@@ -379,23 +495,71 @@ impl Peer {
             };
             stream.write_rtp(
                 RtpWrite::new(
-                    opus,
+                    pt,
                     seq.into(),
                     time,
                     packet.timestamp,
                     packet.payload.clone(),
                 )
-                .marker(packet.header.marker),
+                .marker(packet.header.marker)
+                // Video can be resent when lost; old sound is useless.
+                .nackable(kind == TrackKind::Screen),
             );
         }
         true
     }
 }
 
+/// What one poll of a connection brought.
+#[derive(Default)]
+struct Polled {
+    /// Packets received, by kind.
+    heard: Vec<(TrackKind, Vec<RtpPacket>)>,
+    /// People whose stream a viewer needs a full picture of.
+    keyframe_wanted: Vec<UserId>,
+}
+
+impl Polled {
+    fn add(&mut self, kind: TrackKind, packet: RtpPacket) {
+        match self.heard.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, packets)) => packets.push(packet),
+            None => self.heard.push((kind, vec![packet])),
+        }
+    }
+}
+
+/// How a kind of media counts time.
+#[derive(Clone, Copy)]
+struct Clock {
+    /// Ticks per second.
+    rate: u128,
+    /// The smallest step between two packets of different sources: one
+    /// 20 ms Opus packet, or one frame at 60 fps.
+    min_step: u32,
+}
+
+impl Clock {
+    const OPUS: Clock = Clock {
+        rate: 48_000,
+        min_step: 960,
+    };
+    const VIDEO: Clock = Clock {
+        rate: 90_000,
+        min_step: 1_500,
+    };
+
+    fn of(kind: TrackKind) -> Clock {
+        match kind {
+            TrackKind::Voice | TrackKind::ScreenSound => Clock::OPUS,
+            TrackKind::Screen => Clock::VIDEO,
+        }
+    }
+}
+
 /// Renumbers packets so one outgoing section looks like a single continuous
 /// recording, even when the person heard on it changes or reconnects.
-#[derive(Default)]
 struct Rewrite {
+    clock: Clock,
     current: Option<Source>,
 }
 
@@ -410,6 +574,13 @@ struct Source {
 }
 
 impl Rewrite {
+    fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            current: None,
+        }
+    }
+
     /// Outgoing (sequence number, timestamp) for an incoming packet, or `None`
     /// for a straggler from before this source's first packet.
     fn map(
@@ -424,10 +595,10 @@ impl Rewrite {
                 None => (1, 0),
                 Some(old) => {
                     let gap = at.saturating_duration_since(old.last_at).as_micros();
-                    let samples = (gap * OPUS_CLOCK / 1_000_000) as u32;
+                    let ticks = (gap * self.clock.rate / 1_000_000) as u32;
                     (
                         old.last_seq + 1,
-                        old.last_time.wrapping_add(samples.max(OPUS_PACKET_SAMPLES)),
+                        old.last_time.wrapping_add(ticks.max(self.clock.min_step)),
                     )
                 }
             };
@@ -461,7 +632,7 @@ mod tests {
     fn rewrite_continues_across_speakers() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut r = Rewrite::default();
+        let mut r = Rewrite::new(Clock::OPUS);
         let ana = (1, Ssrc::from(10));
         let bob = (2, Ssrc::from(20));
 

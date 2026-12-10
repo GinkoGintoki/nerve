@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::{Gateway, Server};
 use nerve_proto::{
-    AuthResponse, ChannelId, ClientEvent, ServerEvent, UserId, VoiceEnd, VoiceState, VoiceTrack,
+    AuthResponse, ChannelId, ClientEvent, ServerEvent, TrackKind, UserId, VoiceEnd, VoiceState,
+    VoiceTrack,
 };
 use serde_json::json;
 use str0m::change::SdpAnswer;
@@ -103,6 +104,7 @@ impl Talker {
             .map(|(user, mid)| VoiceTrack {
                 mid: mid.to_string(),
                 user_id: *user,
+                kind: TrackKind::Voice,
             })
             .collect();
         self.offers += 1;
@@ -111,6 +113,7 @@ impl Talker {
                 id: self.offers,
                 sdp: offer.to_sdp_string(),
                 tracks,
+                sending: vec![],
             })
             .await;
         let answer = self
@@ -333,6 +336,7 @@ async fn everyone_sees_who_is_in_voice() {
         channel_id: voice,
         muted,
         deafened,
+        stream: None,
     };
 
     // Joining something that isn't a voice channel is refused.
@@ -440,8 +444,14 @@ async fn broken_and_silent_connections_are_ended() {
     let ended = |e: &ServerEvent| matches!(e, ServerEvent::VoiceEnded { .. });
 
     gw.send(&join(voice)).await;
-    let (id, sdp, tracks) = (1, "not sdp".into(), vec![]);
-    gw.send(&ClientEvent::VoiceOffer { id, sdp, tracks }).await;
+    let (id, sdp, tracks, sending) = (1, "not sdp".into(), vec![], vec![]);
+    gw.send(&ClientEvent::VoiceOffer {
+        id,
+        sdp,
+        tracks,
+        sending,
+    })
+    .await;
     let reason = VoiceEnd::Failed;
     assert_eq!(gw.expect(ended).await, ServerEvent::VoiceEnded { reason });
 

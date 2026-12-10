@@ -1,50 +1,90 @@
-//! The WebRTC connection to the server: one outgoing audio section for the
-//! microphone, one incoming section per other person in the channel.
+//! The WebRTC connection to the server.
+//!
+//! Sending: one audio section for the microphone and, from the first time a
+//! screen is shared, a video section for its picture and an audio section for
+//! its sound. Receiving: one audio section per other person in the channel,
+//! plus a video and an audio section for the stream being watched.
 //!
 //! Sections are never removed, only reused: when someone leaves, the next
-//! person to join is heard on their section.
+//! person to join is heard on their section, and sharing again uses the same
+//! outgoing sections.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_stream::native::NativeAudioStream;
+use libwebrtc::native::packet_trailer;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::prelude::*;
+use libwebrtc::rtp_parameters::DegradationPreference;
 use libwebrtc::stats::RtcStats;
-use nerve_proto::{UserId, VoiceTrack};
-use tokio::sync::mpsc;
+use libwebrtc::video_frame::VideoFormatType;
+use libwebrtc::video_source::VideoResolution;
+use libwebrtc::video_source::native::NativeVideoSource;
+use libwebrtc::video_stream::native::NativeVideoStream;
+use nerve_proto::{OutgoingTrack, TrackKind, UserId, VoiceTrack};
+use tokio::sync::{mpsc, watch};
 
 use crate::devices::Playback;
+use crate::stream::{FrameSink, Picture, Quality, Share, SoundSink, wall_clock_us};
 use crate::{Controls, RATE, Update};
 
 /// Discord's default quality. Opus at this rate is close to transparent for
 /// one voice.
 const VOICE_BITRATE: u64 = 64_000;
+/// Stereo Opus at this rate carries music and games well.
+const SCREEN_SOUND_BITRATE: u64 = 128_000;
 const STATS_EVERY: Duration = Duration::from_secs(2);
+/// The most one person's connection sends: the best screen quality plus its
+/// sound and the voice.
+const MAX_BITRATE: u64 = 10_000_000;
+/// The H.264 variant the server relays: constrained baseline (profile
+/// `42e0`, at any level), which every hardware encoder and decoder supports.
+const H264_PROFILE: &str = "42e0";
 
 pub enum Command {
     People(Vec<UserId>),
+    Watch(Option<UserId>),
+    Share(Option<Share>),
     Answer { id: u32, sdp: String, port: u16 },
     VolumesChanged,
 }
 
-/// One incoming audio section.
+/// One incoming section.
 struct Section {
     transceiver: RtpTransceiver,
-    /// Its place in the mixer.
-    slot: usize,
+    kind: TrackKind,
+    /// Its place in the mixer, for sound.
+    slot: Option<usize>,
     user: Option<UserId>,
+}
+
+/// The sections a shared screen goes out on.
+struct Outgoing {
+    picture: RtpTransceiver,
+    sound: RtpTransceiver,
+    frames: NativeVideoSource,
+    samples: NativeAudioSource,
 }
 
 pub struct Connection {
     host: String,
     pc: PeerConnection,
     factory: PeerConnectionFactory,
+    voice: RtpTransceiver,
     microphone: NativeAudioSource,
+    outgoing: Option<Outgoing>,
+    /// Screen and sound capture while sharing; dropping them stops it.
+    sharing: Mutex<Vec<Box<dyn Send>>>,
+    watching: Option<UserId>,
+    pictures: watch::Sender<Option<Arc<Picture>>>,
+    /// Whether pictures that arrive are shown (not after switching off).
+    showing: Arc<AtomicBool>,
     states: mpsc::UnboundedReceiver<PeerConnectionState>,
     playback: Arc<Playback>,
     controls: Arc<Controls>,
@@ -53,7 +93,7 @@ pub struct Connection {
     last_offer: u32,
     /// An offer is waiting for its answer.
     waiting: bool,
-    /// The people changed since the last offer.
+    /// Sections changed since the last offer.
     outdated: bool,
     found_server: bool,
 }
@@ -64,15 +104,18 @@ impl Connection {
         playback: Arc<Playback>,
         controls: Arc<Controls>,
         updates: mpsc::UnboundedSender<Update>,
+        pictures: watch::Sender<Option<Arc<Picture>>>,
     ) -> anyhow::Result<Self> {
-        let factory = PeerConnectionFactory::default();
+        // Show each picture as soon as it's decoded: for a live stream, low
+        // delay beats perfectly even pacing.
+        let factory = PeerConnectionFactory::with_zero_playout_delay();
         let pc = factory
             .create_peer_connection(RtcConfiguration::default())
             .map_err(|e| anyhow!("creating the voice connection: {e:?}"))?;
         // Clean-up happens in `processing`, so WebRTC's own stays off.
         let microphone = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 0);
         let track = factory.create_audio_track("voice", microphone.clone());
-        let transceiver = pc
+        let voice = pc
             .add_transceiver(
                 MediaStreamTrack::Audio(track),
                 RtpTransceiverInit {
@@ -85,7 +128,16 @@ impl Connection {
                 },
             )
             .map_err(|e| anyhow!("adding the microphone: {e:?}"))?;
-        only_opus(&factory, &transceiver)?;
+        only_opus(&factory, &voice)?;
+        // The estimate of how much the network takes starts here when the
+        // connection does, and later only grows slowly: start high enough
+        // for a full-quality screen, even if only voice goes out at first.
+        pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: None,
+            start_bitrate_bps: Some(Quality::FULL_HD_60.max_bitrate),
+            max_bitrate_bps: Some(MAX_BITRATE),
+        })
+        .map_err(|e| anyhow!("bitrate: {e:?}"))?;
 
         let (state_tx, states) = mpsc::unbounded_channel();
         pc.on_connection_state_change(Some(Box::new(move |state| {
@@ -95,7 +147,13 @@ impl Connection {
             host: host.trim_matches(['[', ']']).to_owned(),
             pc,
             factory,
+            voice,
             microphone,
+            outgoing: None,
+            sharing: Mutex::default(),
+            watching: None,
+            pictures,
+            showing: Arc::new(AtomicBool::new(false)),
             states,
             playback,
             controls,
@@ -146,6 +204,29 @@ impl Connection {
                 }
                 self.offer_if_needed().await
             }
+            Command::Watch(user) => {
+                if self.watching != user {
+                    self.watching = user;
+                    self.watch_sections()?;
+                    self.outdated = true;
+                }
+                self.offer_if_needed().await
+            }
+            Command::Share(share) => {
+                self.stop_sharing();
+                if let Some(share) = share {
+                    if self.outgoing.is_none() {
+                        self.add_outgoing()?;
+                        self.outdated = true;
+                    }
+                    if let Err(err) = self.start_sharing(share) {
+                        self.stop_sharing();
+                        let message = format!("Sharing didn't start: {err:#}");
+                        let _ = self.updates.send(Update::Problem(message));
+                    }
+                }
+                self.offer_if_needed().await
+            }
             Command::Answer { id, sdp, port } if self.waiting && id == self.last_offer => {
                 self.waiting = false;
                 self.accept(&sdp, port).await?;
@@ -156,8 +237,10 @@ impl Connection {
                 let settings = self.controls.settings();
                 let mut mixer = self.playback.mixer.lock().unwrap();
                 for section in &self.sections {
-                    if let Some(user) = section.user {
-                        mixer.set_volume(section.slot, volume(&settings.volumes, user));
+                    if let (Some(user), Some(slot), TrackKind::Voice) =
+                        (section.user, section.slot, section.kind)
+                    {
+                        mixer.set_volume(slot, volume(&settings.volumes, user));
                     }
                 }
                 Ok(())
@@ -165,64 +248,215 @@ impl Connection {
         }
     }
 
-    /// Give everyone a section. Returns whether anything changed.
+    /// Give everyone a voice section. Returns whether anything changed.
     fn assign(&mut self, people: &[UserId]) -> anyhow::Result<bool> {
         let mut changed = false;
         for section in &mut self.sections {
-            if section.user.is_some_and(|u| !people.contains(&u)) {
+            if section.kind == TrackKind::Voice
+                && section.user.is_some_and(|u| !people.contains(&u))
+            {
                 section.user = None;
                 changed = true;
             }
         }
         let settings = self.controls.settings();
         for &user in people {
-            if self.sections.iter().any(|s| s.user == Some(user)) {
+            let voices = || self.sections.iter().filter(|s| s.kind == TrackKind::Voice);
+            if voices().any(|s| s.user == Some(user)) {
                 continue;
             }
-            let index = match self.sections.iter().position(|s| s.user.is_none()) {
+            let free = self
+                .sections
+                .iter()
+                .position(|s| s.kind == TrackKind::Voice && s.user.is_none());
+            let index = match free {
                 Some(free) => free,
-                None => self.add_section()?,
+                None => self.add_section(TrackKind::Voice)?,
             };
             let section = &mut self.sections[index];
             section.user = Some(user);
-            let volume = volume(&settings.volumes, user);
-            let mut mixer = self.playback.mixer.lock().unwrap();
-            mixer.reset_slot(section.slot, volume);
+            if let Some(slot) = section.slot {
+                let volume = volume(&settings.volumes, user);
+                self.playback.mixer.lock().unwrap().reset_slot(slot, volume);
+            }
             changed = true;
         }
         Ok(changed)
     }
 
-    fn add_section(&mut self) -> anyhow::Result<usize> {
+    /// Point the stream sections at the person now watched.
+    fn watch_sections(&mut self) -> anyhow::Result<()> {
+        self.showing
+            .store(self.watching.is_some(), Ordering::Relaxed);
+        let _ = self.pictures.send(None);
+        for kind in [TrackKind::Screen, TrackKind::ScreenSound] {
+            let index = match self.sections.iter().position(|s| s.kind == kind) {
+                Some(index) => index,
+                None => self.add_section(kind)?,
+            };
+            let section = &mut self.sections[index];
+            section.user = self.watching;
+            if let Some(slot) = section.slot {
+                self.playback.mixer.lock().unwrap().reset_slot(slot, 1.0);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_section(&mut self, kind: TrackKind) -> anyhow::Result<usize> {
+        let media = match kind {
+            TrackKind::Voice | TrackKind::ScreenSound => MediaType::Audio,
+            TrackKind::Screen => MediaType::Video,
+        };
         let transceiver = self
             .pc
             .add_transceiver_for_media(
-                MediaType::Audio,
+                media,
                 RtpTransceiverInit {
                     direction: RtpTransceiverDirection::RecvOnly,
                     stream_ids: vec![],
                     send_encodings: vec![],
                 },
             )
-            .map_err(|e| anyhow!("adding an incoming voice: {e:?}"))?;
-        only_opus(&self.factory, &transceiver)?;
-        let Some(MediaStreamTrack::Audio(track)) = transceiver.receiver().track() else {
-            anyhow::bail!("incoming voice has no sound track");
-        };
-        let slot = self.playback.mixer.lock().unwrap().add_slot();
-        let playback = self.playback.clone();
-        tokio::spawn(async move {
-            let mut stream = NativeAudioStream::new(track, RATE as i32, 1);
-            while let Some(frame) = stream.next().await {
-                playback.mixer.lock().unwrap().push(slot, &frame.data);
+            .map_err(|e| anyhow!("adding an incoming section: {e:?}"))?;
+        let slot = match transceiver.receiver().track() {
+            Some(MediaStreamTrack::Audio(track)) => {
+                only_opus(&self.factory, &transceiver)?;
+                let channels = if kind == TrackKind::ScreenSound { 2 } else { 1 };
+                let slot = {
+                    let mut mixer = self.playback.mixer.lock().unwrap();
+                    if channels == 2 {
+                        mixer.add_stereo_slot()
+                    } else {
+                        mixer.add_slot()
+                    }
+                };
+                let playback = self.playback.clone();
+                tokio::spawn(async move {
+                    let mut stream = NativeAudioStream::new(track, RATE as i32, channels);
+                    while let Some(frame) = stream.next().await {
+                        playback.mixer.lock().unwrap().push(slot, &frame.data);
+                    }
+                });
+                Some(slot)
             }
-        });
+            Some(MediaStreamTrack::Video(track)) => {
+                only_h264(&self.factory, &transceiver, false)?;
+                // Reads the capture time each frame carries.
+                let trailer =
+                    packet_trailer::create_receiver_handler(&self.factory, &transceiver.receiver());
+                trailer.set_enabled(true);
+                track.set_packet_trailer_handler(trailer);
+                let stream = NativeVideoStream::new(track);
+                tokio::spawn(receive_pictures(
+                    stream,
+                    self.pictures.clone(),
+                    self.showing.clone(),
+                ));
+                None
+            }
+            None => anyhow::bail!("an incoming section has no track"),
+        };
         self.sections.push(Section {
             transceiver,
+            kind,
             slot,
             user: None,
         });
         Ok(self.sections.len() - 1)
+    }
+
+    /// The sections a screen goes out on; made once, kept while connected.
+    fn add_outgoing(&mut self) -> anyhow::Result<()> {
+        let quality = Quality::FULL_HD_60;
+        // Adapts to the size of the pictures it gets; this is a first guess.
+        let frames = NativeVideoSource::new(
+            VideoResolution {
+                width: 1920,
+                height: quality.max_height,
+            },
+            true,
+        );
+        let track = self.factory.create_video_track("screen", frames.clone());
+        let picture = self
+            .pc
+            .add_transceiver(
+                MediaStreamTrack::Video(track),
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: vec!["screen".into()],
+                    send_encodings: vec![RtpEncodingParameters {
+                        max_bitrate: Some(quality.max_bitrate),
+                        max_framerate: Some(quality.fps as f64),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .map_err(|e| anyhow!("adding the screen: {e:?}"))?;
+        only_h264(&self.factory, &picture, true)?;
+        let sender = picture.sender();
+        // Each frame carries its capture time, for measuring the delay.
+        let trailer = packet_trailer::create_sender_handler(&self.factory, &sender);
+        trailer.set_enabled(true);
+        frames.set_packet_trailer_handler(trailer);
+
+        let samples = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 2, 0);
+        let track = self
+            .factory
+            .create_audio_track("screen-sound", samples.clone());
+        let sound = self
+            .pc
+            .add_transceiver(
+                MediaStreamTrack::Audio(track),
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: vec!["screen".into()],
+                    send_encodings: vec![RtpEncodingParameters {
+                        max_bitrate: Some(SCREEN_SOUND_BITRATE),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .map_err(|e| anyhow!("adding the screen's sound: {e:?}"))?;
+        only_opus(&self.factory, &sound)?;
+        self.outgoing = Some(Outgoing {
+            picture,
+            sound,
+            frames,
+            samples,
+        });
+        Ok(())
+    }
+
+    fn start_sharing(&mut self, share: Share) -> anyhow::Result<()> {
+        let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
+        let quality = share.quality;
+        let sender = outgoing.picture.sender();
+        let mut params = sender.parameters();
+        params.set_degradation_preference(DegradationPreference::Balanced);
+        for encoding in &mut params.encodings {
+            encoding.max_bitrate = Some(quality.max_bitrate);
+            encoding.max_framerate = Some(quality.fps as f64);
+        }
+        sender
+            .set_parameters(params)
+            .map_err(|e| anyhow!("picture quality: {e:?}"))?;
+
+        let frames = FrameSink::new(outgoing.frames.clone(), quality, self.updates.clone());
+        let screen = share.screen.start(frames)?;
+        let mut sharing = self.sharing.lock().unwrap();
+        sharing.push(screen);
+        if let Some(sound) = share.sound {
+            let samples = SoundSink::new(outgoing.samples.clone());
+            sharing.push(sound.start(samples)?);
+        }
+        Ok(())
+    }
+
+    fn stop_sharing(&self) {
+        // Taken out first: the capture threads stop while being dropped.
+        let running = std::mem::take(&mut *self.sharing.lock().unwrap());
+        drop(running);
     }
 
     async fn offer_if_needed(&mut self) -> anyhow::Result<()> {
@@ -239,6 +473,9 @@ impl Connection {
             })
             .await
             .map_err(|e| anyhow!("creating the voice offer: {e:?}"))?;
+        let offer =
+            SessionDescription::parse(&stereo_receiving(&offer.to_string()), SdpType::Offer)
+                .map_err(|e| anyhow!("the voice offer: {e:?}"))?;
         self.pc
             .set_local_description(offer.clone())
             .await
@@ -250,6 +487,21 @@ impl Connection {
                 Some(VoiceTrack {
                     mid: s.transceiver.mid()?,
                     user_id: s.user?,
+                    kind: s.kind,
+                })
+            })
+            .collect();
+        let mut sending = vec![(&self.voice, TrackKind::Voice)];
+        if let Some(out) = &self.outgoing {
+            sending.push((&out.picture, TrackKind::Screen));
+            sending.push((&out.sound, TrackKind::ScreenSound));
+        }
+        let sending = sending
+            .into_iter()
+            .filter_map(|(transceiver, kind)| {
+                Some(OutgoingTrack {
+                    mid: transceiver.mid()?,
+                    kind,
                 })
             })
             .collect();
@@ -260,12 +512,14 @@ impl Connection {
             id: self.last_offer,
             sdp: offer.to_string(),
             tracks,
+            sending,
         });
         Ok(())
     }
 
     async fn accept(&mut self, sdp: &str, port: u16) -> anyhow::Result<()> {
-        let sdp = opus_voice_sdp(&without_candidates(sdp));
+        let music = self.outgoing.as_ref().and_then(|o| o.sound.mid());
+        let sdp = opus_sdp(&without_candidates(sdp), music.as_deref());
         let answer = SessionDescription::parse(&sdp, SdpType::Answer)
             .map_err(|e| anyhow!("the server's voice answer: {e:?}"))?;
         self.pc
@@ -323,16 +577,85 @@ impl Connection {
             let ms = (seconds * 1000.0).round() as u32;
             let _ = self.updates.send(Update::Ping { ms });
         }
+        for s in &stats {
+            match s {
+                RtcStats::OutboundRtp(o) if o.stream.kind == "video" => log::info!(
+                    "screen sent: {}x{} {:.0} fps, {} frames ({} full), target {:.0} kbps, \
+                     limited by {:?}, encoder {}, {} lost-packet and {} full-picture requests",
+                    o.outbound.frame_width,
+                    o.outbound.frame_height,
+                    o.outbound.frames_per_second,
+                    o.outbound.frames_encoded,
+                    o.outbound.key_frames_encoded,
+                    o.outbound.target_bitrate / 1000.0,
+                    o.outbound.quality_limitation_reason,
+                    o.outbound.encoder_implementation,
+                    o.outbound.nack_count,
+                    o.outbound.pli_count,
+                ),
+                RtcStats::InboundRtp(i) if i.stream.kind == "video" => log::info!(
+                    "screen received: {}x{} {:.0} fps, {} decoded ({} full), {} dropped, \
+                     {} freezes, {} packets lost, {} lost-packet and {} full-picture requests",
+                    i.inbound.frame_width,
+                    i.inbound.frame_height,
+                    i.inbound.frames_per_second,
+                    i.inbound.frames_decoded,
+                    i.inbound.key_frames_decoded,
+                    i.inbound.frames_dropped,
+                    i.inbound.freeze_count,
+                    i.received.packets_lost,
+                    i.inbound.nack_count,
+                    i.inbound.pli_count,
+                ),
+                _ => {}
+            }
+        }
     }
 }
 
 impl Drop for Connection {
-    /// Close first, whichever way this ends (hanging up, an error, or the app
-    /// quitting mid-call): libwebrtc crashes when a section outlives a
-    /// connection that was never closed.
+    /// Stop capturing, then close, whichever way this ends (hanging up, an
+    /// error, or the app quitting mid-call): libwebrtc crashes when a section
+    /// outlives a connection that was never closed.
     fn drop(&mut self) {
+        self.stop_sharing();
         self.pc.close();
         self.sections.clear();
+        self.outgoing = None;
+    }
+}
+
+/// Decoded pictures to the app, newest only, as B, G, R, A.
+async fn receive_pictures(
+    mut stream: NativeVideoStream,
+    pictures: watch::Sender<Option<Arc<Picture>>>,
+    showing: Arc<AtomicBool>,
+) {
+    while let Some(mut frame) = stream.next().await {
+        // Skip ahead if the app fell behind; never queue old pictures.
+        while let Some(Some(newer)) = stream.next().now_or_never() {
+            frame = newer;
+        }
+        if !showing.load(Ordering::Relaxed) {
+            continue;
+        }
+        let (width, height) = (frame.buffer.width(), frame.buffer.height());
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        // libyuv's "ARGB" is B, G, R, A in memory.
+        frame.buffer.to_argb(
+            VideoFormatType::ARGB,
+            &mut bgra,
+            width * 4,
+            width as i32,
+            height as i32,
+        );
+        let delay_us = frame
+            .frame_metadata
+            .as_ref()
+            .and_then(|m| m.user_timestamp)
+            .map(|sent| wall_clock_us().saturating_sub(sent));
+        let picture = Picture::new(width, height, bgra, delay_us);
+        let _ = pictures.send(Some(Arc::new(picture)));
     }
 }
 
@@ -349,6 +672,49 @@ fn only_opus(factory: &PeerConnectionFactory, section: &RtpTransceiver) -> anyho
         .map_err(|e| anyhow!("choosing the Opus codec: {e:?}"))
 }
 
+/// The one H.264 variant the server relays, plus resending lost packets.
+fn only_h264(
+    factory: &PeerConnectionFactory,
+    section: &RtpTransceiver,
+    sending: bool,
+) -> anyhow::Result<()> {
+    let capabilities = if sending {
+        factory.get_rtp_sender_capabilities(MediaType::Video)
+    } else {
+        factory.get_rtp_receiver_capabilities(MediaType::Video)
+    };
+    let codecs: Vec<_> = capabilities
+        .codecs
+        .into_iter()
+        .filter(|c| {
+            c.mime_type.eq_ignore_ascii_case("video/rtx")
+                || (c.mime_type.eq_ignore_ascii_case("video/h264")
+                    && is_relayed_h264(c.sdp_fmtp_line.as_deref().unwrap_or("")))
+        })
+        .collect();
+    if !codecs
+        .iter()
+        .any(|c| c.mime_type.eq_ignore_ascii_case("video/h264"))
+    {
+        anyhow::bail!("this build of the app can't handle H.264 video");
+    }
+    section
+        .set_codec_preferences(codecs)
+        .map_err(|e| anyhow!("choosing the H.264 codec: {e:?}"))
+}
+
+/// Constrained baseline in packetization mode 1, whatever the level.
+fn is_relayed_h264(format: &str) -> bool {
+    let param = |key: &str| {
+        format
+            .split(';')
+            .find_map(|p| p.trim().strip_prefix(key)?.strip_prefix('='))
+    };
+    param("packetization-mode") == Some("1")
+        && param("profile-level-id")
+            .is_some_and(|id| id.len() == 6 && id[..4].eq_ignore_ascii_case(H264_PROFILE))
+}
+
 fn volume(volumes: &std::collections::HashMap<UserId, f32>, user: UserId) -> f32 {
     volumes.get(&user).copied().unwrap_or(1.0)
 }
@@ -360,28 +726,101 @@ fn without_candidates(sdp: &str) -> String {
         .collect()
 }
 
-/// Ask for voice settings on every Opus section: error correction for lost
-/// packets, (almost) nothing sent during silence, and a fixed quality.
-fn opus_voice_sdp(sdp: &str) -> String {
-    let Some(pt) = sdp.lines().find_map(|line| {
+/// How our Opus encoders should work, set through the answer (what the far
+/// side asks for is what gets sent). Voice: error correction for lost
+/// packets, (almost) nothing sent during silence, a fixed rate. The shared
+/// screen's sound (section `music`): stereo, a higher rate, never silent.
+fn opus_sdp(sdp: &str, music: Option<&str>) -> String {
+    let voice = format!("minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate={VOICE_BITRATE}");
+    let stereo = format!(
+        "stereo=1;sprop-stereo=1;useinbandfec=1;usedtx=0;maxaveragebitrate={SCREEN_SOUND_BITRATE}"
+    );
+    let music = music.map(|mid| format!("a=mid:{mid}"));
+    sections(sdp)
+        .map(|section| {
+            let is_music = music
+                .as_deref()
+                .is_some_and(|line| section.lines().any(|l| l.trim_end() == line));
+            opus_settings(section, if is_music { &stereo } else { &voice })
+        })
+        .collect()
+}
+
+/// Opus decoders are set up from our own description, and without `stereo=1`
+/// they decode a shared screen's stereo sound as mono. Voices are mono
+/// anyway, so every receiving section can say it.
+fn stereo_receiving(sdp: &str) -> String {
+    sections(sdp)
+        .map(|section| {
+            let receiving = section.lines().any(|l| l.trim_end() == "a=recvonly");
+            let Some(pt) = opus_payload(section).filter(|_| receiving) else {
+                return section.to_owned();
+            };
+            let fmtp = format!("a=fmtp:{pt} ");
+            let rtpmap = format!("a=rtpmap:{pt} ");
+            let has_fmtp = section.lines().any(|l| l.starts_with(&fmtp));
+            section
+                .split_inclusive('\n')
+                .flat_map(|line| {
+                    if let Some(params) = line.strip_prefix(&fmtp) {
+                        let params = params.trim_end();
+                        let params = params
+                            .split(';')
+                            .filter(|p| !p.trim().starts_with("stereo="))
+                            .collect::<Vec<_>>()
+                            .join(";");
+                        return [Some(format!("{fmtp}{params};stereo=1\r\n")), None];
+                    }
+                    let added = (!has_fmtp && line.starts_with(&rtpmap))
+                        .then(|| format!("{fmtp}stereo=1\r\n"));
+                    [Some(line.to_owned()), added]
+                })
+                .flatten()
+                .collect()
+        })
+        .collect()
+}
+
+/// The Opus payload number of one section, if it has Opus.
+fn opus_payload(section: &str) -> Option<&str> {
+    section.lines().find_map(|line| {
         let (pt, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
         codec
             .to_ascii_lowercase()
             .starts_with("opus/")
             .then_some(pt)
-    }) else {
-        return sdp.to_owned();
+    })
+}
+
+/// The session part, then each media section (from one `m=` line to the next).
+fn sections(sdp: &str) -> impl Iterator<Item = &str> {
+    let mut starts = vec![0];
+    let mut at = 0;
+    for line in sdp.split_inclusive('\n') {
+        if line.starts_with("m=") && at > 0 {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    starts.push(sdp.len());
+    let bounds: Vec<_> = starts.windows(2).map(|w| (w[0], w[1])).collect();
+    bounds.into_iter().map(move |(from, to)| &sdp[from..to])
+}
+
+/// Replace the Opus format line of one section with `settings`.
+fn opus_settings(section: &str, settings: &str) -> String {
+    let Some(pt) = opus_payload(section) else {
+        return section.to_owned();
     };
     let fmtp = format!("a=fmtp:{pt} ");
     let rtpmap = format!("a=rtpmap:{pt} ");
-    sdp.split_inclusive('\n')
+    section
+        .split_inclusive('\n')
         .filter(|line| !line.starts_with(&fmtp))
         .flat_map(|line| {
-            let settings = line.starts_with(&rtpmap).then(|| {
-                format!(
-                    "{fmtp}minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate={VOICE_BITRATE}\r\n"
-                )
-            });
+            let settings = line
+                .starts_with(&rtpmap)
+                .then(|| format!("{fmtp}{settings}\r\n"));
             [Some(line.to_owned()), settings]
         })
         .flatten()
@@ -395,7 +834,8 @@ mod tests {
     const SDP: &str = "v=0\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n\
         m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
         a=fmtp:111 minptime=10;stereo=1\r\na=mid:0\r\n\
-        m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=mid:1\r\n";
+        m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=mid:1\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 108\r\na=mid:2\r\na=rtpmap:108 H264/90000\r\n";
 
     #[test]
     fn placeholder_addresses_are_removed() {
@@ -406,10 +846,65 @@ mod tests {
 
     #[test]
     fn every_opus_section_gets_voice_settings_once() {
-        let sdp = opus_voice_sdp(SDP);
+        let sdp = opus_sdp(SDP, None);
         let settings: Vec<_> = sdp.lines().filter(|l| l.starts_with("a=fmtp:")).collect();
         let want = "a=fmtp:111 minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=64000";
         assert_eq!(settings, [want, want]);
-        assert_eq!(opus_voice_sdp("v=0\r\n"), "v=0\r\n");
+        assert_eq!(opus_sdp("v=0\r\n", None), "v=0\r\n");
+        assert!(
+            sdp.ends_with("a=rtpmap:108 H264/90000\r\n"),
+            "video untouched"
+        );
+    }
+
+    #[test]
+    fn receiving_sections_accept_stereo() {
+        let offer = "v=0\r\n\
+            m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\n\
+            a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+            m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\na=rtpmap:111 opus/48000/2\r\n\
+            a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+            m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\na=rtpmap:111 opus/48000/2\r\n";
+        let fmtp: Vec<_> = stereo_receiving(offer)
+            .lines()
+            .filter(|l| l.starts_with("a=fmtp"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            fmtp,
+            [
+                "a=fmtp:111 minptime=10;useinbandfec=1",
+                "a=fmtp:111 minptime=10;useinbandfec=1;stereo=1",
+                "a=fmtp:111 stereo=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_constrained_baseline_h264_in_mode_1_is_used() {
+        let format = |id: &str, mode| {
+            format!("level-asymmetry-allowed=1;packetization-mode={mode};profile-level-id={id}")
+        };
+        assert!(is_relayed_h264(&format("42e01f", 1)));
+        assert!(is_relayed_h264(&format("42e034", 1)), "any level");
+        assert!(!is_relayed_h264(&format("42e01f", 0)));
+        assert!(!is_relayed_h264(&format("640c34", 1)), "high profile");
+        assert!(!is_relayed_h264(&format("42001f", 1)), "plain baseline");
+        assert!(!is_relayed_h264(""));
+    }
+
+    #[test]
+    fn the_screens_sound_gets_stereo_music_settings() {
+        let sdp = opus_sdp(SDP, Some("1"));
+        let settings: Vec<_> = sdp.lines().filter(|l| l.starts_with("a=fmtp:")).collect();
+        assert_eq!(
+            settings,
+            [
+                "a=fmtp:111 minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=64000",
+                "a=fmtp:111 stereo=1;sprop-stereo=1;useinbandfec=1;usedtx=0;maxaveragebitrate=128000",
+            ]
+        );
+        // The second section had no format line; it gets one.
+        assert_eq!(sdp.lines().count(), SDP.lines().count() + 1);
     }
 }

@@ -1,21 +1,25 @@
-//! Voice for the Nerve app: microphone → clean-up → gate → Opus → server, and
-//! everyone else's sound → mixer → speakers.
+//! Voice and screen sharing for the Nerve app: microphone → clean-up → gate →
+//! Opus → server, and everyone else's sound → mixer → speakers. Shared screens
+//! go out as H.264 video with stereo sound; a watched one comes back as
+//! [`stream::Picture`]s.
 //!
 //! [`Engine`] is one visit to a voice channel. It knows nothing about the
 //! gateway: it hands out [`Update::Offer`]s to send and is given the answers.
 
 mod connection;
+pub mod desktop;
 pub mod devices;
 pub mod gate;
 pub mod keys;
 pub mod mixer;
 mod processing;
+pub mod stream;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
-use nerve_proto::{UserId, VoiceTrack};
+use nerve_proto::{OutgoingTrack, UserId, VoiceTrack};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -68,6 +72,7 @@ pub enum Update {
         id: u32,
         sdp: String,
         tracks: Vec<VoiceTrack>,
+        sending: Vec<OutgoingTrack>,
     },
     /// Sound flows (`true`) or got interrupted.
     Connected(bool),
@@ -79,6 +84,9 @@ pub enum Update {
     Level(f32),
     /// Something the user should know, e.g. no microphone.
     Problem(String),
+    /// Sharing stopped by itself (e.g. the shared window closed); tell the
+    /// others with a `voice_stream` and show this.
+    ShareEnded(String),
     /// This engine can't go on; leave or join again.
     Failed(String),
 }
@@ -114,6 +122,7 @@ pub struct Engine {
     controls: Arc<Controls>,
     playback: Arc<Playback>,
     commands: mpsc::UnboundedSender<connection::Command>,
+    pictures: stream::Pictures,
     _devices: Box<dyn Send>,
 }
 
@@ -144,11 +153,13 @@ impl Engine {
 
         // WebRTC objects find the runtime through its context.
         let _context = runtime.enter();
+        let (picture_tx, pictures) = tokio::sync::watch::channel(None);
         let connection = connection::Connection::new(
             server_host,
             playback.clone(),
             controls.clone(),
             updates.clone(),
+            picture_tx,
         )?;
         processing::spawn(block_rx, connection.microphone(), controls.clone(), updates)?;
         processing::spawn_key_watcher(controls.clone())?;
@@ -158,6 +169,7 @@ impl Engine {
             controls,
             playback,
             commands,
+            pictures,
             _devices: devices,
         };
         Ok((engine, update_rx))
@@ -166,6 +178,22 @@ impl Engine {
     /// Everyone else in the channel. Leads to an [`Update::Offer`] when needed.
     pub fn set_people(&self, people: Vec<UserId>) {
         let _ = self.commands.send(connection::Command::People(people));
+    }
+
+    /// Watch someone's shared screen (and hear its sound), or stop (`None`).
+    pub fn watch(&self, user: Option<UserId>) {
+        let _ = self.commands.send(connection::Command::Watch(user));
+    }
+
+    /// The newest picture of the watched screen.
+    pub fn pictures(&self) -> stream::Pictures {
+        self.pictures.clone()
+    }
+
+    /// Share a screen, switch to another one, or stop (`None`). Problems
+    /// starting it come back as [`Update::Problem`].
+    pub fn share(&self, share: Option<stream::Share>) {
+        let _ = self.commands.send(connection::Command::Share(share));
     }
 
     /// The server's answer to offer `id`.

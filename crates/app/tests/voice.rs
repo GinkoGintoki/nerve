@@ -1,5 +1,6 @@
-//! People talking through a real server with the app's real voice engine.
-//! Only the microphones and speakers are simulated.
+//! People talking and sharing screens through a real server with the app's
+//! real voice engine. Only the microphones, speakers and screens are
+//! simulated.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -10,15 +11,27 @@ use std::time::{Duration, Instant};
 use nerve_app::client::{Api, Gateway, GatewayUpdate};
 use nerve_app::state::Chat;
 use nerve_app::voice::{Call, Switches};
-use nerve_proto::{ChannelId, ChannelKind, UserId};
+use nerve_proto::{ChannelId, ChannelKind, StreamInfo, UserId};
 use nerve_server::{AppState, db::Db};
 use nerve_voice::devices::{AudioIo, Block, Playback};
 use nerve_voice::gate::TalkMode;
+use nerve_voice::stream::{
+    FrameSink, Pictures, Quality, ScreenSource, Share, SoundSink, SoundSource,
+};
 use nerve_voice::{FRAME, RATE, Update, VoiceSettings};
 use tokio::sync::mpsc;
 
-/// 10 ms from the speakers: when, and how loud each of `TONES` was.
-type Played = (Instant, Vec<f32>);
+/// The screen tests take the computer to themselves (in real life every app
+/// has its own); the voice tests share it.
+static MACHINE: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(tokio::sync::RwLock::default);
+
+/// 10 ms from the speakers: when, and how loud each of `TONES` was (both
+/// sides together, then left and right alone).
+type Played = (Instant, Vec<f32>, [Vec<f32>; 2]);
+
+const LEFT: usize = 0;
+const RIGHT: usize = 1;
 
 /// A microphone that hears a beeper, and speakers that record.
 #[derive(Clone, Default)]
@@ -83,10 +96,19 @@ impl AudioIo for FakeDevices {
                     channels: 1,
                     rate: RATE,
                 });
-                let mut out = [0.0; FRAME];
-                playback.fill(&mut out);
-                let found = TONES.iter().map(|hz| tone(&out, *hz)).collect();
-                self.played.lock().unwrap().push((Instant::now(), found));
+                let mut stereo = [0.0; FRAME * 2];
+                playback.fill_stereo(&mut stereo);
+                let side =
+                    |n: usize| -> Vec<f32> { stereo.iter().skip(n).step_by(2).copied().collect() };
+                let (left, right) = (side(LEFT), side(RIGHT));
+                let both: Vec<f32> = left
+                    .iter()
+                    .zip(&right)
+                    .map(|(l, r)| (l + r) / 2.0)
+                    .collect();
+                let tones = |out: &[f32]| TONES.iter().map(|hz| tone(out, *hz)).collect();
+                let found = (Instant::now(), tones(&both), [tones(&left), tones(&right)]);
+                self.played.lock().unwrap().push(found);
                 let next = start + Duration::from_millis(10 * (n + 1));
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
             }
@@ -111,8 +133,17 @@ impl FakeDevices {
     fn heard(&self, hz: f32, since: Instant) -> f32 {
         let index = TONES.iter().position(|t| *t == hz).unwrap();
         let played = self.played.lock().unwrap();
-        let frames: Vec<_> = played.iter().filter(|(at, _)| *at >= since).collect();
-        let loud = frames.iter().filter(|(_, f)| f[index] > 0.1).count();
+        let frames: Vec<_> = played.iter().filter(|(at, ..)| *at >= since).collect();
+        let loud = frames.iter().filter(|(_, f, _)| f[index] > 0.1).count();
+        loud as f32 / frames.len().max(1) as f32
+    }
+
+    /// The same, for one side only.
+    fn heard_on(&self, side: usize, hz: f32, since: Instant) -> f32 {
+        let index = TONES.iter().position(|t| *t == hz).unwrap();
+        let played = self.played.lock().unwrap();
+        let frames: Vec<_> = played.iter().filter(|(at, ..)| *at >= since).collect();
+        let loud = frames.iter().filter(|(.., s)| s[side][index] > 0.1).count();
         loud as f32 / frames.len().max(1) as f32
     }
 
@@ -122,8 +153,8 @@ impl FakeDevices {
         let played = self.played.lock().unwrap();
         played
             .iter()
-            .find(|(at, f)| *at >= since && f[index] > 0.1)
-            .map(|(at, _)| *at)
+            .find(|(at, f, _)| *at >= since && f[index] > 0.1)
+            .map(|(at, ..)| *at)
     }
 }
 
@@ -259,6 +290,41 @@ impl Person {
         let people = self.chat.in_voice(self.voice_channel());
         people.iter().any(|p| p.user.id == user && p.speaking)
     }
+
+    fn sees_stream(&self, user: UserId) -> bool {
+        let people = self.chat.in_voice(self.voice_channel());
+        people
+            .iter()
+            .any(|p| p.user.id == user && p.state.stream.is_some())
+    }
+
+    /// Share a moving test pattern, with stereo test tones if `sound`.
+    fn share(&mut self, sound: bool) {
+        let (call, _) = self.call.as_mut().unwrap();
+        let share = Share {
+            screen: Box::new(FakeScreen),
+            sound: sound.then(|| Box::new(FakeSound) as Box<dyn SoundSource>),
+            quality: Quality {
+                max_height: SCREEN.1,
+                fps: SCREEN_FPS,
+                max_bitrate: 1_500_000,
+            },
+        };
+        let title = "Test pattern".into();
+        call.share(Some((share, StreamInfo { title, sound })), &self.gateway);
+    }
+
+    fn stop_sharing(&mut self) {
+        let (call, _) = self.call.as_mut().unwrap();
+        call.share(None, &self.gateway);
+    }
+
+    /// Watch someone's screen; returns a log of the pictures that arrive.
+    fn watch(&mut self, user: UserId) -> Seen {
+        let (call, _) = self.call.as_mut().unwrap();
+        call.watch(Some(user));
+        Seen::follow(call.pictures())
+    }
 }
 
 /// Let everyone's app run for a while.
@@ -286,6 +352,7 @@ const MS: fn(u64) -> Duration = Duration::from_millis;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_people_hear_each_other() {
+    let _machine = MACHINE.read().await;
     let server = start().await;
     let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
     let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
@@ -355,6 +422,7 @@ async fn three_people_hear_each_other() {
 /// address even then, and accepts only replies from the address it sent to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_listening_on_every_address_answers_from_the_right_one() {
+    let _machine = MACHINE.read().await;
     let server = start_on("0.0.0.0:0").await;
     let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
     let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
@@ -372,6 +440,7 @@ async fn server_listening_on_every_address_answers_from_the_right_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mute_deafen_push_to_talk_and_volume() {
+    let _machine = MACHINE.read().await;
     let server = start().await;
     let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
     let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
@@ -436,6 +505,7 @@ async fn mute_deafen_push_to_talk_and_volume() {
 /// Mouth to ear, without the sound cards' own delay (usually 10–30 ms more).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delay_is_low() {
+    let _machine = MACHINE.read().await;
     let server = start().await;
     let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
     let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
@@ -463,6 +533,7 @@ async fn delay_is_low() {
 /// Quitting the app during a call used to crash inside libwebrtc.
 #[test]
 fn quitting_mid_call_is_clean() {
+    let _machine = MACHINE.blocking_read();
     for _ in 0..5 {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let people = runtime.block_on(async {
@@ -478,4 +549,246 @@ fn quitting_mid_call_is_clean() {
         drop(runtime);
         drop(people);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Screen sharing
+
+/// The fake screen's size, and how often it changes.
+const SCREEN: (u32, u32) = (640, 360);
+const SCREEN_FPS: u32 = 30;
+
+/// Stripes and a gradient moving sideways: real work for the encoder, cheap
+/// to make (each picture is a window into a wider one).
+struct FakeScreen;
+
+impl ScreenSource for FakeScreen {
+    fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
+        let (w, h) = (SCREEN.0 as usize, SCREEN.1 as usize);
+        let wide = w * 2;
+        let mut world = vec![0u8; wide * h * 4];
+        for (i, px) in world.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % wide, i / wide);
+            px.copy_from_slice(&[
+                (x * 3) as u8,
+                (y * 2) as u8,
+                ((x / 16 + y / 16) % 2 * 200) as u8,
+                255,
+            ]);
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Stop(stopped.clone());
+        std::thread::spawn(move || {
+            let mut picture = vec![0u8; w * h * 4];
+            let start = Instant::now();
+            for n in 0u32.. {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let shift = (n as usize * 4) % w;
+                for (row, out) in picture.chunks_exact_mut(w * 4).enumerate() {
+                    let from = (row * wide + shift) * 4;
+                    out.copy_from_slice(&world[from..from + w * 4]);
+                }
+                sink.push_bgra(&picture, SCREEN.0 * 4, SCREEN.0, SCREEN.1);
+                let next = start + Duration::from_secs(n as u64 + 1) / SCREEN_FPS;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+        Ok(Box::new(stop))
+    }
+}
+
+/// `TONES[0]` on the left, `TONES[2]` on the right.
+struct FakeSound;
+
+impl SoundSource for FakeSound {
+    fn start(self: Box<Self>, sink: SoundSink) -> anyhow::Result<Box<dyn Send>> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Stop(stopped.clone());
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            for n in 0u64.. {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut frame = Vec::with_capacity(FRAME * 2);
+                for i in 0..FRAME as u64 {
+                    let t = (n * FRAME as u64 + i) as f32 / RATE as f32;
+                    for hz in [TONES[0], TONES[2]] {
+                        let sine = (t * hz * 2.0 * std::f32::consts::PI).sin();
+                        frame.push((sine * 12_000.0) as i16);
+                    }
+                }
+                sink.push(&frame);
+                let next = start + Duration::from_millis(10 * (n + 1));
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+        Ok(Box::new(stop))
+    }
+}
+
+/// A picture that reached a viewer: when, its size, and its delay (µs).
+type Shown = (Instant, (u32, u32), Option<u64>);
+
+/// Every picture that reached a viewer.
+#[derive(Clone, Default)]
+struct Seen(Arc<Mutex<Vec<Shown>>>);
+
+impl Seen {
+    fn follow(mut pictures: Pictures) -> Seen {
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while pictures.changed().await.is_ok() {
+                let picture = pictures.borrow_and_update().clone();
+                if let Some(p) = picture {
+                    let entry = (Instant::now(), (p.width, p.height), p.delay_us);
+                    log.0.lock().unwrap().push(entry);
+                }
+            }
+        });
+        seen
+    }
+
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn first(&self) -> Option<Instant> {
+        self.0.lock().unwrap().first().map(|p| p.0)
+    }
+
+    /// Pictures per second since `since`.
+    fn fps(&self, since: Instant) -> f32 {
+        let seen = self.0.lock().unwrap();
+        let n = seen.iter().filter(|p| p.0 >= since).count();
+        n as f32 / since.elapsed().as_secs_f32()
+    }
+
+    fn sizes(&self) -> Vec<(u32, u32)> {
+        let mut sizes: Vec<_> = self.0.lock().unwrap().iter().map(|p| p.1).collect();
+        sizes.dedup();
+        sizes
+    }
+
+    /// Capture → shown delays in ms: (median, 95th percentile).
+    fn delays_ms(&self) -> (u64, u64) {
+        let mut ms: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.2)
+            .map(|us| us / 1000)
+            .collect();
+        ms.sort();
+        assert!(!ms.is_empty(), "no picture carried its capture time");
+        (ms[ms.len() / 2], ms[ms.len() * 95 / 100])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_screen_reaches_exactly_its_viewers() {
+    let _machine = MACHINE.write().await;
+    let _ = env_logger::builder()
+        .is_test(true)
+        .parse_filters("nerve_voice=info")
+        .try_init();
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    let mut cat = Person::new(server.member("cat").await, TONES[2]).await;
+    for p in [&mut ana, &mut bob, &mut cat] {
+        p.join(plain());
+    }
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob, &mut cat], "all connected", all).await;
+
+    // Ana shares her screen with its sound; everyone sees that she does.
+    let ana_id = ana.id();
+    ana.share(true);
+    let sees = |people: &[&mut Person]| people.iter().all(|p| p.sees_stream(ana_id));
+    run_until(
+        &mut [&mut ana, &mut bob, &mut cat],
+        "everyone sees the stream",
+        sees,
+    )
+    .await;
+
+    // Bob watches; Cat doesn't.
+    let asked = Instant::now();
+    let bob_sees = bob.watch(ana_id);
+    let cat_sees = Seen::follow(cat.call.as_ref().unwrap().0.pictures());
+    run(&mut [&mut ana, &mut bob, &mut cat], MS(1500)).await;
+    let from = Instant::now();
+    run(&mut [&mut ana, &mut bob, &mut cat], MS(2000)).await;
+
+    let first = bob_sees.first().expect("Bob sees Ana's screen") - asked;
+    let fps = bob_sees.fps(from);
+    let (median, p95) = bob_sees.delays_ms();
+    println!(
+        "first picture {} ms after asking; {fps:.1} fps; delay {median} ms (95%: {p95} ms)",
+        first.as_millis()
+    );
+    assert!(first < MS(1500), "first picture took {first:?}");
+    assert!(fps >= SCREEN_FPS as f32 * 0.8, "only {fps} fps");
+    assert_eq!(bob_sees.sizes(), [SCREEN], "full size throughout");
+    assert!(median < 150, "delay {median} ms");
+    assert_eq!(cat_sees.count(), 0, "Cat didn't ask to watch");
+
+    // The sound comes with it, left and right kept apart; only for Bob.
+    assert!(bob.devices.heard_on(LEFT, TONES[0], from) > 0.9);
+    assert!(bob.devices.heard_on(RIGHT, TONES[2], from) > 0.9);
+    assert!(bob.devices.heard_on(LEFT, TONES[2], from) < 0.05);
+    assert!(bob.devices.heard_on(RIGHT, TONES[0], from) < 0.05);
+    assert_eq!(cat.devices.heard(TONES[0], from), 0.0);
+    assert_eq!(
+        ana.devices.heard(TONES[0], from),
+        0.0,
+        "Ana doesn't hear her own screen"
+    );
+
+    // Ana stops: everyone sees it, and Bob's pictures and sound stop.
+    ana.stop_sharing();
+    let stopped = |people: &[&mut Person]| people.iter().all(|p| !p.sees_stream(ana_id));
+    run_until(
+        &mut [&mut ana, &mut bob, &mut cat],
+        "the stream is over",
+        stopped,
+    )
+    .await;
+    run(&mut [&mut ana, &mut bob, &mut cat], MS(300)).await;
+    let (count, from) = (bob_sees.count(), Instant::now());
+    run(&mut [&mut ana, &mut bob, &mut cat], MS(700)).await;
+    assert_eq!(bob_sees.count(), count, "pictures after the end");
+    assert_eq!(
+        bob.devices.heard(TONES[0], from),
+        0.0,
+        "sound after the end"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_viewers_get_a_picture_quickly() {
+    let _machine = MACHINE.write().await;
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "both connected", all).await;
+    ana.share(false);
+    // Long enough that the stream's first full picture is long gone.
+    run(&mut [&mut ana, &mut bob], MS(3000)).await;
+
+    let asked = Instant::now();
+    let seen = bob.watch(ana.id());
+    let pictured = |_: &[&mut Person]| seen.count() > 0;
+    run_until(&mut [&mut ana, &mut bob], "a picture", pictured).await;
+    let first = seen.first().unwrap() - asked;
+    println!("late viewer: first picture after {} ms", first.as_millis());
+    assert!(first < MS(1000), "first picture took {first:?}");
 }

@@ -7,7 +7,8 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use nerve_proto::{
-    ChannelId, ChannelKind, ClientEvent, ServerEvent, User, VoiceEnd, VoiceState, close_code,
+    ChannelId, ChannelKind, ClientEvent, ServerEvent, StreamInfo, User, VoiceEnd, VoiceState,
+    close_code,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
@@ -213,6 +214,7 @@ impl VoiceSession<'_> {
                 channel_id,
                 muted,
                 deafened,
+                stream: None,
             };
             self.session = Some(voice.join(state, self.direct.clone()));
             return;
@@ -223,8 +225,24 @@ impl VoiceSession<'_> {
             return;
         };
         match event {
-            ClientEvent::VoiceOffer { id, sdp, tracks } => {
-                voice.offer(user, session, id, sdp, tracks);
+            ClientEvent::VoiceOffer {
+                id,
+                sdp,
+                tracks,
+                sending,
+            } => {
+                voice.offer(user, session, id, sdp, tracks, sending);
+            }
+            ClientEvent::VoiceStream { mut stream } => {
+                if let Some(stream) = &mut stream {
+                    stream.title = stream
+                        .title
+                        .trim()
+                        .chars()
+                        .take(StreamInfo::MAX_TITLE)
+                        .collect();
+                }
+                voice.stream(user, session, stream);
             }
             ClientEvent::VoiceUpdate { muted, deafened } => {
                 voice.update(user, session, muted, deafened);

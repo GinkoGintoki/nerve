@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nerve_proto::{ChannelId, ServerEvent, UserId, VoiceEnd, VoiceState, VoiceTrack};
+use nerve_proto::{
+    ChannelId, OutgoingTrack, ServerEvent, StreamInfo, UserId, VoiceEnd, VoiceState, VoiceTrack,
+};
 use tokio::sync::mpsc;
 
 use crate::hub::{Audience, Hub};
@@ -89,7 +91,11 @@ impl Voice {
 
     /// Everyone currently in a voice channel.
     pub fn states(&self) -> Vec<VoiceState> {
-        self.lock().members.values().map(|m| m.state).collect()
+        self.lock()
+            .members
+            .values()
+            .map(|m| m.state.clone())
+            .collect()
     }
 
     /// Enter a channel, ending any session this person had before.
@@ -99,7 +105,7 @@ impl Voice {
         let session = inner.last_session;
         let member = Member {
             session,
-            state,
+            state: state.clone(),
             speaking: false,
             direct: direct.clone(),
         };
@@ -122,6 +128,7 @@ impl Voice {
         id: u32,
         sdp: String,
         tracks: Vec<VoiceTrack>,
+        sending: Vec<OutgoingTrack>,
     ) {
         let mut inner = self.lock();
         let Some(member) = inner.member(user, session) else {
@@ -134,6 +141,7 @@ impl Voice {
             id,
             sdp,
             tracks,
+            sending,
             direct: member.direct.clone(),
         };
         if !inner.to_relay(command) {
@@ -152,7 +160,7 @@ impl Voice {
         member.state.muted = muted;
         member.state.deafened = deafened;
         let stopped_speaking = (muted || deafened) && std::mem::take(&mut member.speaking);
-        self.publish_state(member.state);
+        self.publish_state(member.state.clone());
         if stopped_speaking {
             self.publish_speaking(user, false);
         }
@@ -167,6 +175,18 @@ impl Voice {
         if member.speaking != speaking {
             member.speaking = speaking;
             self.publish_speaking(user, speaking);
+        }
+    }
+
+    /// Start, change or stop (`None`) sharing a screen.
+    pub fn stream(&self, user: UserId, session: SessionId, stream: Option<StreamInfo>) {
+        let mut inner = self.lock();
+        let Some(member) = inner.member(user, session) else {
+            return;
+        };
+        if member.state.stream != stream {
+            member.state.stream = stream;
+            self.publish_state(member.state.clone());
         }
     }
 

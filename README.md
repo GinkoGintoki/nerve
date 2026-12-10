@@ -84,6 +84,34 @@ Measured on an Apple Silicon Mac, everything on one machine:
 Repeat the server numbers with a throwaway server and
 `cargo run --release -p nerve-app --example crowd -- http://127.0.0.1:7900 <owner invite> 30 3 20`.
 
+## Screen sharing (in progress)
+
+In a voice channel, **Share screen** under the call buttons picks a screen or window (on macOS
+the system's own picker) and a quality: 1080p 60 fps (up to 6 Mbit/s) or 720p 30 fps. Anyone
+sharing has a red **LIVE** mark in the channel; click it to watch, and again (or **Stop
+watching**) to stop. Only people watching receive the picture. Computer sound isn't captured yet.
+
+Trying it alone: a stand-in streamer joins the voice channel and shares a moving 1080p60 test
+picture with stereo sound (a low tone left, a high tone right, taking turns):
+
+```sh
+cargo run --release -p nerve-app --example streamer -- http://127.0.0.1:7878 stella password1 <invite code>
+```
+
+Measured with the real app engine and server on one Mac (tests in `crates/app/tests/voice.rs`,
+640×360 at 30 fps):
+
+| | |
+|---|---|
+| Pictures per second reaching the viewer | 30 of 30 |
+| Capture → shown on the viewer's screen | median 7 ms, 95% under 18 ms |
+| Clicking LIVE → first picture | 87–370 ms |
+| Starting to watch long after the stream began → first picture | 39–106 ms |
+| Stream sound | stereo kept: left and right arrive separately |
+
+`cargo run --release -p nerve-voice --example capture_check` lists what can be shared and
+captures the first screen for 3 s (Windows and Linux; CI runs it).
+
 ## API (v1, so far)
 
 All under `/api`. Send `Authorization: Bearer <token>` except where marked public.

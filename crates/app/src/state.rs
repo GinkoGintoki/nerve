@@ -111,7 +111,7 @@ impl Chat {
             .filter_map(|state| {
                 Some(InVoice {
                     user: self.users.get(&state.user_id)?,
-                    state: *state,
+                    state: state.clone(),
                     speaking: self.speaking.contains(&state.user_id),
                 })
             })

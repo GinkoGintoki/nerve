@@ -4756,6 +4756,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gpui",
  "gpui-component",
+ "image",
  "log",
  "nerve-proto",
  "nerve-server",

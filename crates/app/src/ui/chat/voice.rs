@@ -19,10 +19,12 @@ use nerve_app::voice::{Call, Ended, Switches, window_key, window_modifier};
 use nerve_proto::{Channel, ChannelId, ServerEvent, UserId};
 use nerve_voice::devices::SystemDevices;
 use nerve_voice::gate::TalkMode;
+use nerve_voice::stream::Quality;
 use nerve_voice::{Update, VoiceSettings, keys};
 
 use super::super::{Globals, avatar, palette};
 use super::ChatView;
+use super::stream::{SharePanel, Watching};
 
 /// Give up on a call after this many failed attempts in a row.
 const MAX_RETRIES: u32 = 5;
@@ -30,7 +32,7 @@ const MAX_RETRIES: u32 = 5;
 const METER_DB: std::ops::Range<f32> = -80.0..0.0;
 
 pub struct VoiceUi {
-    call: Option<Call>,
+    pub(super) call: Option<Call>,
     /// Counts calls, so late news about an old one is ignored.
     call_number: u64,
     /// In a call that broke off; join this channel again when possible.
@@ -42,6 +44,12 @@ pub struct VoiceUi {
     panel: Option<Panel>,
     /// Whose volume slider is open.
     volume: Option<(UserId, Entity<SliderState>)>,
+    /// Choosing what to share.
+    pub(super) share_panel: Option<SharePanel>,
+    pub(super) quality: Quality,
+    pub(super) watching: Option<Watching>,
+    /// The watched stream fills the screen.
+    pub(super) theater: bool,
 }
 
 struct Panel {
@@ -61,6 +69,10 @@ impl VoiceUi {
             settings: config::load_voice(&cx.global::<Globals>().config_dir),
             panel: None,
             volume: None,
+            share_panel: None,
+            quality: Quality::FULL_HD_60,
+            watching: None,
+            theater: false,
         }
     }
 
@@ -69,9 +81,12 @@ impl VoiceUi {
         self.call = None;
         self.rejoin = None;
         self.call_number += 1;
+        self.share_panel = None;
+        self.watching = None;
+        self.theater = false;
     }
 
-    fn channel(&self) -> Option<ChannelId> {
+    pub(super) fn channel(&self) -> Option<ChannelId> {
         self.call.as_ref().map(|c| c.channel).or(self.rejoin)
     }
 }
@@ -87,6 +102,7 @@ impl ChatView {
         {
             self.call_ended(ended, cx);
         }
+        self.check_watching(cx);
         change
     }
 
@@ -423,7 +439,7 @@ impl ChatView {
     fn render_in_voice(&self, person: &InVoice, cx: &mut Context<Self>) -> AnyElement {
         let id = person.user.id;
         let is_me = self.chat.me_id() == Some(id);
-        let mark = match person.state {
+        let mark = match &person.state {
             s if s.deafened => "deafened",
             s if s.muted => "muted",
             _ => "",
@@ -476,6 +492,7 @@ impl ChatView {
                             .truncate()
                             .child(person.user.display_name.clone()),
                     )
+                    .children(self.render_live_mark(person, cx))
                     .child(
                         div()
                             .flex_none()
@@ -586,7 +603,8 @@ impl ChatView {
                                 .tooltip("Push-to-talk, microphone level and filters")
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
                         ),
-                ),
+                )
+                .child(self.render_share_button(cx)),
         )
     }
 

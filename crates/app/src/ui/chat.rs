@@ -1,6 +1,7 @@
 //! The main screen: channels on the left, messages in the middle, members on
 //! the right.
 
+mod stream;
 mod voice;
 
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, list, px,
+    StatefulInteractiveElement, Styled, Window, div, list, px, relative,
 };
 use gpui_component::Sizable;
 use gpui_component::WindowExt;
@@ -622,6 +623,7 @@ impl ChatView {
                     .children(voice_channels),
             )
             .children(self.render_voice_settings(cx))
+            .children(self.render_share_panel(cx))
             .children(self.render_call(cx))
             .child(self.render_me(is_admin, cx))
     }
@@ -1026,6 +1028,17 @@ impl Render for ChatView {
             _ => "Several people are typing…".into(),
         };
 
+        let stream = self.render_stream(cx).map(|s| s.into_any_element());
+        if self.theater()
+            && let Some(stream) = stream
+        {
+            return self
+                .with_voice_keys(div(), cx)
+                .size_full()
+                .child(stream)
+                .into_any_element();
+        }
+
         let messages = list(
             self.list.clone(),
             cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)),
@@ -1052,6 +1065,9 @@ impl Render for ChatView {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(channel_name)),
             )
             .children(self.render_banner())
+            .when_some(stream, |d, stream| {
+                d.child(div().h(relative(0.62)).flex_none().child(stream))
+            })
             .child(div().flex_1().min_h_0().child(messages))
             .child(
                 div()
@@ -1082,6 +1098,7 @@ impl Render for ChatView {
             .child(self.render_sidebar(cx))
             .child(center)
             .child(self.render_members())
+            .into_any_element()
     }
 }
 

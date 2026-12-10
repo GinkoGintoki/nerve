@@ -63,6 +63,23 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Linux builds need clang >= 21 (`.github/install-linux-packages.sh`); Windows needs the static C
   runtime (`.cargo/config.toml`).
 
+## Screen sharing (same connection as voice; `crates/voice/src/stream.rs`)
+- Every media section has a `TrackKind` (Voice, Screen, ScreenSound). The offer names the client's
+  sending sections (`sending`) and, per receiving section, whose voice or stream it wants
+  (`tracks`). Watching is opt-in: only watchers get video. `VoiceState.stream` says who shares.
+- One video format end to end: H.264 constrained baseline (profile `42e0`, any level; macOS lists
+  `42e034` for receiving), packetization mode 1. The server asks the streamer for a full picture
+  (PLI) when someone starts watching and when a viewer asks, at most every 300 ms.
+- WebRTC's bandwidth estimate only uses the start bitrate when the connection starts, then grows
+  ~12% per 2 s: set it high at connection creation (6 Mbps), not when sharing starts.
+- Opus decoders take their channel count from our *own* description: receiving sections need
+  `stereo=1` or a stereo stream plays as mono (`stereo_receiving`).
+- Dev builds optimize all dependencies (`[profile.dev.package."*"]`): unoptimized str0m crypto is
+  too slow for media tests. Screen tests take the `MACHINE` lock exclusively.
+- Windows: this libwebrtc build has only software video encoders there. Plan: Media Foundation
+  hardware H.264 encoder fed through `NativeVideoSource::new_encoded` (passthrough encoder, which
+  also reports keyframe requests and target bitrate).
+
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.
 - `unsafe` is forbidden workspace-wide (crates that need FFI opt out explicitly).
