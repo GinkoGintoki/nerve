@@ -76,6 +76,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   `stereo=1` or a stereo stream plays as mono (`stereo_receiving`).
 - Dev builds optimize all dependencies (`[profile.dev.package."*"]`): unoptimized str0m crypto is
   too slow for media tests. Screen tests take the `MACHINE` lock exclusively.
+- Linux: libwebrtc's screen capture calls GIO (the desktop portal over D-Bus) but doesn't link it;
+  `crates/voice/build.rs` links gio/gobject/glib. Only programs that use capture fail without it,
+  and `cargo clippy` never links: run `cargo test --no-run` (CI's "Build tests") to catch it.
+- CI's Linux machine has ~9 GB free disk after the toolchain; test programs each carry all of
+  WebRTC, so CI builds them with line-table debug info only (with full debug info, the first PR #15
+  run lost its runner, most likely to a full disk).
 - Windows: this libwebrtc build has only software video encoders there. Plan: Media Foundation
   hardware H.264 encoder fed through `NativeVideoSource::new_encoded` (passthrough encoder, which
   also reports keyframe requests and target bitrate).
