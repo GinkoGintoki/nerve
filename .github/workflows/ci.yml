@@ -29,6 +29,10 @@ jobs:
   checks:
     name: Format, lints, tests (Linux)
     runs-on: ubuntu-22.04
+    env:
+      # Line numbers only: full debug info for every test program (each
+      # carries all of WebRTC) costs this small machine disk and memory.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux libraries
@@ -41,7 +45,20 @@ jobs:
       - run: cargo fmt --all --check
       # media-spike is a local test app (and needs macOS's ScreenCaptureKit).
       - run: cargo clippy --workspace --exclude media-spike --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude media-spike
+      # Building and running are separate steps, with a time limit and a
+      # memory watch: on PR #15 the machine stopped responding 54 minutes
+      # into this and took the log with it.
+      - name: Build tests
+        timeout-minutes: 40
+        run: |
+          .github/watch-machine.sh & trap "kill $!" EXIT
+          cargo test --workspace --exclude media-spike --no-run
+      - name: Run tests
+        timeout-minutes: 20
+        run: |
+          nproc; free -h; df -h /
+          .github/watch-machine.sh & trap "kill $!" EXIT
+          cargo test --workspace --exclude media-spike
 
   build:
     name: Build ${{ matrix.name }}
