@@ -85,10 +85,17 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Linux hardware H.264: webrtc-sys compiles in VAAPI (Intel/AMD) when libva's headers exist at
   build time, and NVENC when `$CUDA_HOME/include/cuda.h` does; both are loaded at run time, so the
   app still starts without them. Without either, Linux encodes with OpenH264.
-- OpenH264 in CI (2 cores) sent 14 full pictures in its first 21; VideoToolbox sends 1 in 49.
-  OpenH264 alone with WebRTC's settings makes 1 in 90 for any motion (scratch probe), so WebRTC
-  asked for them, likely from overload. Revisit with our own encoder; screen tests on 2 cores
-  expect 15 fps instead of 24 (`expected_fps`).
+- `NERVE_VIDEO_ENCODER=software` makes a sharer use libwebrtc's OpenH264 (to try the Windows/Linux
+  path on a Mac). Under CPU load that path can start a stream with a burst of full pictures (CI,
+  2 cores: 14 of the first 21, twice; Mac with 9 busy cores: 13 of 14 in 1 run of 4), then settles.
+  OpenH264 alone with WebRTC's settings never does (scratch probe, any motion or timing), and
+  WebRTC logs no key-frame request at info level. Our own encoder (part 3) should end this.
+  Screen tests on < 4 cores only check that the stream works (`expected_fps` = 10).
+- WebRTC logs reach `log` under target `libwebrtc`, info as Debug: `RUST_LOG=libwebrtc=debug`.
+  It reports a BUNDLE payload-type collision (Opus 111 with voice vs stereo settings); harmless
+  so far, but give the stereo Opus its own payload type if a libwebrtc update rejects it.
+- The macOS libwebrtc build has no FFmpeg H.264 decoder (VideoToolbox decodes); Linux CI decodes
+  fine. Windows decoding is unchecked until someone watches a stream there.
 - Windows: this libwebrtc build has only software video encoders there. Plan: Media Foundation
   hardware H.264 encoder fed through `NativeVideoSource::new_encoded` (passthrough encoder, which
   also reports keyframe requests and target bitrate).

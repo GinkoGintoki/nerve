@@ -432,6 +432,9 @@ impl Connection {
         let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
         let quality = share.quality;
         let sender = outgoing.picture.sender();
+        if std::env::var("NERVE_VIDEO_ENCODER").as_deref() == Ok("software") {
+            sender.set_video_encoder_backend(libwebrtc::rtp_sender::VideoEncoderBackend::Software);
+        }
         let mut params = sender.parameters();
         params.set_degradation_preference(DegradationPreference::Balanced);
         for encoding in &mut params.encodings {
