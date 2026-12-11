@@ -82,6 +82,13 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - CI's Linux machine has ~9 GB free disk after the toolchain; test programs each carry all of
   WebRTC, so CI builds them with line-table debug info only (with full debug info, the first PR #15
   run lost its runner, most likely to a full disk).
+- Linux hardware H.264: webrtc-sys compiles in VAAPI (Intel/AMD) when libva's headers exist at
+  build time, and NVENC when `$CUDA_HOME/include/cuda.h` does; both are loaded at run time, so the
+  app still starts without them. Without either, Linux encodes with OpenH264.
+- OpenH264 in CI (2 cores) sent 14 full pictures in its first 21; VideoToolbox sends 1 in 49.
+  OpenH264 alone with WebRTC's settings makes 1 in 90 for any motion (scratch probe), so WebRTC
+  asked for them, likely from overload. Revisit with our own encoder; screen tests on 2 cores
+  expect 15 fps instead of 24 (`expected_fps`).
 - Windows: this libwebrtc build has only software video encoders there. Plan: Media Foundation
   hardware H.264 encoder fed through `NativeVideoSource::new_encoded` (passthrough encoder, which
   also reports keyframe requests and target bitrate).
