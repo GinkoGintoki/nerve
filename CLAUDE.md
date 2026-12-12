@@ -31,6 +31,10 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Cargo.lock pins `libc` 0.2.189 and `mio` 1.2.4: gpui 0.2.2 pulls `xattr` 0.2.3 (via
   gpui_http_client → zed-async-tar), which doesn't compile on Linux with libc ≥ 0.2.190
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
+- Window tests (`ui/chat/tests.rs`) use GPUI's simulated window (dev-dependency feature
+  `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never forgets
+  elements that went away; use `shown()`. A watched stream replaces the text channel and members;
+  keys only reach the window while something focused is drawn (`stream_focus`).
 - The app logs warnings/errors to stderr (env_logger; `RUST_LOG=info` for more). GPUI reports GPU
   and windowing trouble only through this log.
 - Linux smoke test under Xvfb (CI): GPUI's X11 frame loop starts only after an X event wakes it (no
@@ -70,8 +74,14 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - One video format end to end: H.264 constrained baseline (profile `42e0`, any level; macOS lists
   `42e034` for receiving), packetization mode 1. The server asks the streamer for a full picture
   (PLI) when someone starts watching and when a viewer asks, at most every 300 ms.
-- WebRTC's bandwidth estimate only uses the start bitrate when the connection starts, then grows
-  ~12% per 2 s: set it high at connection creation (6 Mbps), not when sharing starts.
+- WebRTC's bandwidth estimate falls to ~0.85x of what was just sent on any overuse signal: with only
+  voice going out that's 50-90 kbps, and it then grows only 8%/s while a stream uses all it gets
+  (the owner's second share: 6 fps for 12 s, 30 s to recover; same on loopback). So every share
+  starts the estimate high (`set_bitrate` with a start does work at any time), and `room.rs` raises
+  the max bitrate whenever the stream gets too little, which makes WebRTC probe. Starting low and
+  only probing isn't enough: the encoder needs seconds to get over an oversized first picture.
+- The relay stamps packets when they *arrive* (`Datagram.at`), not when it handles them: the
+  streamer's WebRTC takes a queue in our server for a congested network.
 - Opus decoders take their channel count from our *own* description: receiving sections need
   `stereo=1` or a stereo stream plays as mono (`stereo_receiving`).
 - Dev builds optimize all dependencies (`[profile.dev.package."*"]`): unoptimized str0m crypto is
@@ -85,11 +95,17 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Linux hardware H.264: webrtc-sys compiles in VAAPI (Intel/AMD) when libva's headers exist at
   build time, and NVENC when `$CUDA_HOME/include/cuda.h` does; both are loaded at run time, so the
   app still starts without them. Without either, Linux encodes with OpenH264.
-- `NERVE_VIDEO_ENCODER=software` makes a sharer use libwebrtc's OpenH264 (to try the Windows/Linux
-  path on a Mac). Under CPU load that path can start a stream with a burst of full pictures (CI,
-  2 cores: 14 of the first 21, twice; Mac with 9 busy cores: 13 of 14 in 1 run of 4), then settles.
-  OpenH264 alone with WebRTC's settings never does (scratch probe, any motion or timing), and
-  WebRTC logs no key-frame request at info level. Our own encoder (part 3) should end this.
+- OpenH264 in WebRTC's screen mode (`is_screencast`) takes big movement for a new page: it sends a
+  full picture and skips the next ones (detailed movement at 720p30: 4 fps, 67 of 68 pictures full;
+  the "burst of full pictures" of PR #15). So software-encoded streams are marked as video and may
+  not be scaled (`MaintainFramerateAndResolution`; Balanced goes to 540p at 20 fps). Hardware
+  encoders keep screen mode: as video, VideoToolbox sent nothing for seconds. What's left: scene
+  detection still sends ~2 full pictures a second in extreme 720p30 movement, each a 60-130 ms
+  hitch, and still text looks worse than from VideoToolbox (27 vs 39 dB). WebRTC has no setting for
+  either; our own encoder (part 3) should end both.
+- `NERVE_VIDEO_ENCODER=software` makes a Mac share like Windows does. Run the voice tests both ways.
+- Measure streams with `cargo run --release -p nerve-app --example stream_check -- 720p30 film 10`:
+  frames per second, spacing, delay. `film` is the hard case; stripes hide encoder trouble.
   Screen tests on < 4 cores only check that the stream works (`expected_fps` = 10).
 - WebRTC logs reach `log` under target `libwebrtc`, info as Debug: `RUST_LOG=libwebrtc=debug`.
   It reports a BUNDLE payload-type collision (Opus 111 with voice vs stereo settings); harmless

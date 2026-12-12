@@ -13,6 +13,7 @@ pub mod gate;
 pub mod keys;
 pub mod mixer;
 mod processing;
+mod room;
 pub mod stream;
 
 use std::collections::HashMap;
@@ -178,6 +179,13 @@ impl Engine {
     /// Everyone else in the channel. Leads to an [`Update::Offer`] when needed.
     pub fn set_people(&self, people: Vec<UserId>) {
         let _ = self.commands.send(connection::Command::People(people));
+    }
+
+    /// For tests: make WebRTC believe the network takes only this much.
+    #[doc(hidden)]
+    pub fn pretend_network(&self, bits_per_second: u64) {
+        let command = connection::Command::PretendNetwork(bits_per_second);
+        let _ = self.commands.send(command);
     }
 
     /// Watch someone's shared screen (and hear its sound), or stop (`None`).

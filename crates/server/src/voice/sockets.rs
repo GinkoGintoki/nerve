@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -28,6 +28,9 @@ const MAX_PACKET: usize = 2048;
 pub struct Datagram {
     pub socket: Arc<UdpSocket>,
     pub from: SocketAddr,
+    /// When it arrived. The streamer's app judges from these times how much
+    /// the network takes, so waiting for the relay must not count.
+    pub at: Instant,
     pub data: Vec<u8>,
 }
 
@@ -124,6 +127,7 @@ async fn receive(socket: Arc<UdpSocket>, received: mpsc::Sender<Datagram>) {
                 let datagram = Datagram {
                     socket: socket.clone(),
                     from,
+                    at: Instant::now(),
                     data: buf[..len].to_vec(),
                 };
                 if received.send(datagram).await.is_err() {

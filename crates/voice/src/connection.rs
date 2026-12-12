@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use futures_util::{FutureExt, StreamExt};
@@ -22,7 +22,9 @@ use libwebrtc::native::packet_trailer;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::prelude::*;
 use libwebrtc::rtp_parameters::DegradationPreference;
+use libwebrtc::rtp_sender::VideoEncoderBackend;
 use libwebrtc::stats::RtcStats;
+use libwebrtc::video_codec::VideoCodec;
 use libwebrtc::video_frame::VideoFormatType;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
@@ -31,6 +33,7 @@ use nerve_proto::{OutgoingTrack, TrackKind, UserId, VoiceTrack};
 use tokio::sync::{mpsc, watch};
 
 use crate::devices::Playback;
+use crate::room::{self, Room};
 use crate::stream::{FrameSink, Picture, Quality, Share, SoundSink, wall_clock_us};
 use crate::{Controls, RATE, Update};
 
@@ -40,9 +43,6 @@ const VOICE_BITRATE: u64 = 64_000;
 /// Stereo Opus at this rate carries music and games well.
 const SCREEN_SOUND_BITRATE: u64 = 128_000;
 const STATS_EVERY: Duration = Duration::from_secs(2);
-/// The most one person's connection sends: the best screen quality plus its
-/// sound and the voice.
-const MAX_BITRATE: u64 = 10_000_000;
 /// The H.264 variant the server relays: constrained baseline (profile
 /// `42e0`, at any level), which every hardware encoder and decoder supports.
 const H264_PROFILE: &str = "42e0";
@@ -51,8 +51,14 @@ pub enum Command {
     People(Vec<UserId>),
     Watch(Option<UserId>),
     Share(Option<Share>),
-    Answer { id: u32, sdp: String, port: u16 },
+    Answer {
+        id: u32,
+        sdp: String,
+        port: u16,
+    },
     VolumesChanged,
+    /// For tests: believe the network takes only this much.
+    PretendNetwork(u64),
 }
 
 /// One incoming section.
@@ -70,6 +76,8 @@ struct Outgoing {
     sound: RtpTransceiver,
     frames: NativeVideoSource,
     samples: NativeAudioSource,
+    /// Encoded by the graphics card, not in software.
+    hardware: bool,
 }
 
 pub struct Connection {
@@ -93,6 +101,8 @@ pub struct Connection {
     last_offer: u32,
     /// An offer is waiting for its answer.
     waiting: bool,
+    /// Watches over the stream's share of the network, while sharing.
+    room: Option<Room>,
     /// Sections changed since the last offer.
     outdated: bool,
     found_server: bool,
@@ -129,15 +139,6 @@ impl Connection {
             )
             .map_err(|e| anyhow!("adding the microphone: {e:?}"))?;
         only_opus(&factory, &voice)?;
-        // The estimate of how much the network takes starts here when the
-        // connection does, and later only grows slowly: start high enough
-        // for a full-quality screen, even if only voice goes out at first.
-        pc.set_bitrate(BitrateSettings {
-            min_bitrate_bps: None,
-            start_bitrate_bps: Some(Quality::FULL_HD_60.max_bitrate),
-            max_bitrate_bps: Some(MAX_BITRATE),
-        })
-        .map_err(|e| anyhow!("bitrate: {e:?}"))?;
 
         let (state_tx, states) = mpsc::unbounded_channel();
         pc.on_connection_state_change(Some(Box::new(move |state| {
@@ -161,6 +162,7 @@ impl Connection {
             sections: Vec::new(),
             last_offer: 0,
             waiting: false,
+            room: None,
             outdated: false,
             found_server: false,
         })
@@ -173,6 +175,7 @@ impl Connection {
     /// Runs until the engine is dropped.
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut stats = tokio::time::interval(STATS_EVERY);
+        let mut room = tokio::time::interval(room::CHECK_EVERY);
         loop {
             let result = tokio::select! {
                 command = commands.recv() => match command {
@@ -185,6 +188,10 @@ impl Connection {
                 }
                 _ = stats.tick() => {
                     self.report_ping().await;
+                    Ok(())
+                }
+                _ = room.tick(), if self.room.is_some() => {
+                    self.check_room().await;
                     Ok(())
                 }
             };
@@ -233,6 +240,14 @@ impl Connection {
                 self.offer_if_needed().await
             }
             Command::Answer { .. } => Ok(()),
+            Command::PretendNetwork(bits_per_second) => self
+                .pc
+                .set_bitrate(BitrateSettings {
+                    min_bitrate_bps: None,
+                    start_bitrate_bps: Some(bits_per_second),
+                    max_bitrate_bps: None,
+                })
+                .map_err(|e| anyhow!("bitrate: {e:?}")),
             Command::VolumesChanged => {
                 let settings = self.controls.settings();
                 let mut mixer = self.playback.mixer.lock().unwrap();
@@ -369,13 +384,20 @@ impl Connection {
     /// The sections a screen goes out on; made once, kept while connected.
     fn add_outgoing(&mut self) -> anyhow::Result<()> {
         let quality = Quality::FULL_HD_60;
+        // The second argument says "this is a screen". The software encoder
+        // (OpenH264) then takes every big movement for a new page: it sends
+        // a full picture and skips the next ones to make up for it, so games
+        // and videos arrive at 4 pictures a second instead of 30. Graphics
+        // cards have no such mode, but WebRTC holds back the start of what
+        // isn't a screen.
+        let hardware = has_hardware_encoder(&self.factory);
         // Adapts to the size of the pictures it gets; this is a first guess.
         let frames = NativeVideoSource::new(
             VideoResolution {
                 width: 1920,
                 height: quality.max_height,
             },
-            true,
+            hardware,
         );
         let track = self.factory.create_video_track("screen", frames.clone());
         let picture = self
@@ -395,6 +417,9 @@ impl Connection {
             .map_err(|e| anyhow!("adding the screen: {e:?}"))?;
         only_h264(&self.factory, &picture, true)?;
         let sender = picture.sender();
+        if !hardware {
+            sender.set_video_encoder_backend(VideoEncoderBackend::Software);
+        }
         // Each frame carries its capture time, for measuring the delay.
         let trailer = packet_trailer::create_sender_handler(&self.factory, &sender);
         trailer.set_enabled(true);
@@ -424,6 +449,7 @@ impl Connection {
             sound,
             frames,
             samples,
+            hardware,
         });
         Ok(())
     }
@@ -432,11 +458,14 @@ impl Connection {
         let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
         let quality = share.quality;
         let sender = outgoing.picture.sender();
-        if std::env::var("NERVE_VIDEO_ENCODER").as_deref() == Ok("software") {
-            sender.set_video_encoder_backend(libwebrtc::rtp_sender::VideoEncoderBackend::Software);
-        }
         let mut params = sender.parameters();
-        params.set_degradation_preference(DegradationPreference::Balanced);
+        // Left to choose, WebRTC shrinks what the software encoder sends to
+        // 540p at 20 fps as soon as a lot moves.
+        params.set_degradation_preference(if outgoing.hardware {
+            DegradationPreference::Balanced
+        } else {
+            DegradationPreference::MaintainFramerateAndResolution
+        });
         for encoding in &mut params.encodings {
             encoding.max_bitrate = Some(quality.max_bitrate);
             encoding.max_framerate = Some(quality.fps as f64);
@@ -444,6 +473,18 @@ impl Connection {
         sender
             .set_parameters(params)
             .map_err(|e| anyhow!("picture quality: {e:?}"))?;
+
+        let needs = quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
+        // Assume the best at first: the encoder takes seconds to get over a
+        // first picture that was far too big for a low rate.
+        self.pc
+            .set_bitrate(BitrateSettings {
+                min_bitrate_bps: None,
+                start_bitrate_bps: Some(needs),
+                max_bitrate_bps: Some(needs * 2),
+            })
+            .map_err(|e| anyhow!("bitrate: {e:?}"))?;
+        self.room = Some(Room::new(needs, Instant::now()));
 
         let frames = FrameSink::new(outgoing.frames.clone(), quality, self.updates.clone());
         let screen = share.screen.start(frames)?;
@@ -456,7 +497,8 @@ impl Connection {
         Ok(())
     }
 
-    fn stop_sharing(&self) {
+    fn stop_sharing(&mut self) {
+        self.room = None;
         // Taken out first: the capture threads stop while being dropped.
         let running = std::mem::take(&mut *self.sharing.lock().unwrap());
         drop(running);
@@ -566,6 +608,34 @@ impl Connection {
         let _ = self.updates.send(update);
     }
 
+    /// Have WebRTC measure the network if the stream gets too little of it.
+    async fn check_room(&mut self) {
+        let (Some(room), Ok(stats)) = (&mut self.room, self.pc.get_stats().await) else {
+            return;
+        };
+        let estimate = stats.iter().find_map(|s| match s {
+            RtcStats::CandidatePair(p) if p.candidate_pair.nominated => {
+                Some(p.candidate_pair.available_outgoing_bitrate as u64)
+            }
+            _ => None,
+        });
+        let Some(limit) = estimate.and_then(|e| room.check(e, Instant::now())) else {
+            return;
+        };
+        log::debug!("the stream gets {estimate:?} bit/s; measuring up to {limit}");
+        // It measures when the limit goes up, so make sure it does.
+        for max in [limit, limit + 1] {
+            let result = self.pc.set_bitrate(BitrateSettings {
+                min_bitrate_bps: None,
+                start_bitrate_bps: None,
+                max_bitrate_bps: Some(max),
+            });
+            if let Err(err) = result {
+                log::warn!("measuring the network: {err:?}");
+            }
+        }
+    }
+
     async fn report_ping(&self) {
         let Ok(stats) = self.pc.get_stats().await else {
             return;
@@ -673,6 +743,15 @@ fn only_opus(factory: &PeerConnectionFactory, section: &RtpTransceiver) -> anyho
     section
         .set_codec_preferences(opus)
         .map_err(|e| anyhow!("choosing the Opus codec: {e:?}"))
+}
+
+/// Whether the graphics card can encode the shared picture, as WebRTC's own
+/// encoders go: on macOS always, on Windows never yet.
+fn has_hardware_encoder(factory: &PeerConnectionFactory) -> bool {
+    std::env::var("NERVE_VIDEO_ENCODER").as_deref() != Ok("software")
+        && factory
+            .video_encoder_codecs(VideoEncoderBackend::Hardware)
+            .contains(&VideoCodec::H264)
 }
 
 /// The one H.264 variant the server relays, plus resending lost packets.

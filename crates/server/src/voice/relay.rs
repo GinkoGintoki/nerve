@@ -174,7 +174,7 @@ impl Relay {
             return;
         };
         let input = Input::Receive(
-            Instant::now(),
+            datagram.at,
             Receive {
                 proto: Protocol::Udp,
                 source,

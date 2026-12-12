@@ -16,7 +16,7 @@ use nerve_server::{AppState, db::Db};
 use nerve_voice::devices::{AudioIo, Block, Playback};
 use nerve_voice::gate::TalkMode;
 use nerve_voice::stream::{
-    FrameSink, Pictures, Quality, ScreenSource, Share, SoundSink, SoundSource,
+    FrameSink, Picture, Pictures, Quality, ScreenSource, Share, SoundSink, SoundSource,
 };
 use nerve_voice::{FRAME, RATE, Update, VoiceSettings};
 use tokio::sync::mpsc;
@@ -300,15 +300,13 @@ impl Person {
 
     /// Share a moving test pattern, with stereo test tones if `sound`.
     fn share(&mut self, sound: bool) {
+        // Drawn first, so that takes no time away from the stream.
+        std::sync::LazyLock::force(&LANDSCAPE);
         let (call, _) = self.call.as_mut().unwrap();
         let share = Share {
             screen: Box::new(FakeScreen),
             sound: sound.then(|| Box::new(FakeSound) as Box<dyn SoundSource>),
-            quality: Quality {
-                max_height: SCREEN.1,
-                fps: SCREEN_FPS,
-                max_bitrate: 1_500_000,
-            },
+            quality: QUALITY,
         };
         let title = "Test pattern".into();
         call.share(Some((share, StreamInfo { title, sound })), &self.gateway);
@@ -554,9 +552,9 @@ fn quitting_mid_call_is_clean() {
 // ---------------------------------------------------------------------------
 // Screen sharing
 
-/// The fake screen's size, and how often it changes.
-const SCREEN: (u32, u32) = (640, 360);
-const SCREEN_FPS: u32 = 30;
+/// The fake screen's size, and how well it's shared.
+const SCREEN: (u32, u32) = (1280, 720);
+const QUALITY: Quality = Quality::HD_30;
 
 /// The pictures per second a viewer must get. Three people's whole apps and
 /// the server share one computer here: 10 cores give all 30 (hardware or
@@ -565,30 +563,49 @@ const SCREEN_FPS: u32 = 30;
 fn expected_fps() -> f32 {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     if cores >= 4 {
-        SCREEN_FPS as f32 * 0.8
+        QUALITY.fps as f32 * 0.8
     } else {
         10.0
     }
 }
 
-/// Stripes and a gradient moving sideways: real work for the encoder, cheap
-/// to make (each picture is a window into a wider one).
+/// A landscape with fine detail moving sideways, like a game: real work for
+/// the encoder (one set up for documents sends 4 pictures a second of this),
+/// cheap to make (each picture is a window into the landscape).
 struct FakeScreen;
+
+/// Two screens wide, the second like the first, so it can go round.
+static LANDSCAPE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let (w, h) = (SCREEN.0 as usize, SCREEN.1 as usize);
+    let mut world = Vec::with_capacity(w * 2 * h * 4);
+    for y in 0..h {
+        let row = world.len();
+        for x in 0..w {
+            let land = hills(x, y, 120) / 2 + hills(x, y, 27) / 3;
+            let grass = hills(x, y, 4) / 6;
+            world.extend([land + grass, land / 8 * 7 + grass, land / 2, 255]);
+        }
+        world.extend_from_within(row..);
+    }
+    world
+});
+
+/// Smooth, seemingly random brightness that changes over `size` pixels.
+fn hills(x: usize, y: usize, size: usize) -> u8 {
+    let corner = |x: usize, y: usize| {
+        let h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+        ((h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 24) as usize
+    };
+    let (cx, cy, fx, fy) = (x / size, y / size, x % size, y % size);
+    let mix = |a: usize, b: usize, f: usize| (a * (size - f) + b * f) / size;
+    let top = mix(corner(cx, cy), corner(cx + 1, cy), fx);
+    let bottom = mix(corner(cx, cy + 1), corner(cx + 1, cy + 1), fx);
+    mix(top, bottom, fy) as u8
+}
 
 impl ScreenSource for FakeScreen {
     fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
         let (w, h) = (SCREEN.0 as usize, SCREEN.1 as usize);
-        let wide = w * 2;
-        let mut world = vec![0u8; wide * h * 4];
-        for (i, px) in world.chunks_exact_mut(4).enumerate() {
-            let (x, y) = (i % wide, i / wide);
-            px.copy_from_slice(&[
-                (x * 3) as u8,
-                (y * 2) as u8,
-                ((x / 16 + y / 16) % 2 * 200) as u8,
-                255,
-            ]);
-        }
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Stop(stopped.clone());
         std::thread::spawn(move || {
@@ -598,13 +615,13 @@ impl ScreenSource for FakeScreen {
                 if stopped.load(Ordering::Relaxed) {
                     return;
                 }
-                let shift = (n as usize * 4) % w;
+                let shift = (n as usize * 24) % w;
                 for (row, out) in picture.chunks_exact_mut(w * 4).enumerate() {
-                    let from = (row * wide + shift) * 4;
-                    out.copy_from_slice(&world[from..from + w * 4]);
+                    let from = (row * w * 2 + shift) * 4;
+                    out.copy_from_slice(&LANDSCAPE[from..from + w * 4]);
                 }
                 sink.push_bgra(&picture, SCREEN.0 * 4, SCREEN.0, SCREEN.1);
-                let next = start + Duration::from_secs(n as u64 + 1) / SCREEN_FPS;
+                let next = start + Duration::from_secs(n as u64 + 1) / QUALITY.fps;
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
             }
         });
@@ -645,9 +662,9 @@ impl SoundSource for FakeSound {
 /// A picture that reached a viewer: when, its size, and its delay (µs).
 type Shown = (Instant, (u32, u32), Option<u64>);
 
-/// Every picture that reached a viewer.
+/// Every picture that reached a viewer, and the last one itself.
 #[derive(Clone, Default)]
-struct Seen(Arc<Mutex<Vec<Shown>>>);
+struct Seen(Arc<Mutex<Vec<Shown>>>, Arc<Mutex<Option<Arc<Picture>>>>);
 
 impl Seen {
     fn follow(mut pictures: Pictures) -> Seen {
@@ -659,10 +676,24 @@ impl Seen {
                 if let Some(p) = picture {
                     let entry = (Instant::now(), (p.width, p.height), p.delay_us);
                     log.0.lock().unwrap().push(entry);
+                    *log.1.lock().unwrap() = Some(p);
                 }
             }
         });
         seen
+    }
+
+    /// How much of the landscape's fine detail the last picture still has,
+    /// from 0 (a blur) to about 1.
+    fn detail(&self) -> f64 {
+        fn roughness(bgra: &[u8]) -> f64 {
+            let greens = bgra.chunks_exact(4).map(|px| px[1] as i32);
+            let steps = greens.clone().zip(greens.skip(1));
+            let total: i64 = steps.map(|(a, b)| (a - b).abs() as i64).sum();
+            total as f64 / bgra.len() as f64
+        }
+        let last = self.1.lock().unwrap().take().expect("a picture");
+        roughness(&last.take()) / roughness(&LANDSCAPE)
     }
 
     fn count(&self) -> usize {
@@ -804,4 +835,47 @@ async fn late_viewers_get_a_picture_quickly() {
     let first = seen.first().unwrap() - asked;
     println!("late viewer: first picture after {} ms", first.as_millis());
     assert!(first < MS(1000), "first picture took {first:?}");
+}
+
+/// WebRTC's idea of what the network takes sinks while only voice goes out;
+/// the next stream must not have to live with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_stream_starts_as_well_as_the_first() {
+    let _machine = MACHINE.write().await;
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "both connected", all).await;
+
+    let ana_id = ana.id();
+    let mut detail = Vec::new();
+    for round in ["first", "next"] {
+        // Seen on a real network; on this computer it only sinks sometimes.
+        if round == "next" {
+            ana.call.as_ref().unwrap().0.pretend_network(90_000);
+        }
+        ana.share(true);
+        let sees = |people: &[&mut Person]| people.iter().all(|p| p.sees_stream(ana_id));
+        run_until(&mut [&mut ana, &mut bob], "the stream", sees).await;
+        let seen = bob.watch(ana_id);
+        let pictured = |_: &[&mut Person]| seen.count() > 0;
+        run_until(&mut [&mut ana, &mut bob], "a picture", pictured).await;
+        let from = Instant::now();
+        run(&mut [&mut ana, &mut bob], MS(2000)).await;
+        let fps = seen.fps(from);
+        detail.push(seen.detail());
+        println!("{round} stream: {fps:.1} fps in its first 2 s, then detail {detail:.2?}");
+        assert!(fps >= expected_fps(), "{round} stream: only {fps} fps");
+
+        ana.stop_sharing();
+        bob.call.as_mut().unwrap().0.watch(None);
+        run(&mut [&mut ana, &mut bob], MS(4000)).await;
+    }
+    assert!(
+        detail[1] > detail[0] * 0.5,
+        "the next stream is blurry: {detail:.2?}"
+    );
 }

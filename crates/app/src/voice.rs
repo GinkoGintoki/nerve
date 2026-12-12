@@ -108,6 +108,12 @@ impl Call {
         gateway.send(ClientEvent::VoiceStream { stream: info });
     }
 
+    /// For tests: make WebRTC believe the network takes only this much.
+    #[doc(hidden)]
+    pub fn pretend_network(&self, bits_per_second: u64) {
+        self.engine.pretend_network(bits_per_second);
+    }
+
     /// Watch someone's shared screen, or stop (`None`).
     pub fn watch(&mut self, user: Option<UserId>) {
         self.watching = user;
