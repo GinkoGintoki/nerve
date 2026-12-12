@@ -12,9 +12,6 @@
 mod ui;
 
 fn main() -> anyhow::Result<()> {
-    // Warnings and errors (including GPUI's own, e.g. GPU trouble) go to the
-    // terminal; RUST_LOG=info or =debug shows more.
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     // Networking runs on a small Tokio runtime; the UI has its own executor.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -34,6 +31,8 @@ fn main() -> anyhow::Result<()> {
             .or_else(nerve_app::config::default_dir)
             .ok_or_else(|| anyhow::anyhow!("no config folder on this system"))?
     };
+    // Includes GPUI's own troubles, e.g. with the graphics card.
+    nerve_app::logging::start(&config_dir);
     ui::run(runtime.handle().clone(), config_dir, smoke);
     drop(runtime);
     Ok(())
