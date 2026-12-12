@@ -378,7 +378,7 @@ impl ChatView {
                     .xsmall()
                     .w_full()
                     .label(label)
-                    .selected(quality == q)
+                    .when(quality == q, |b| b.primary())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.voice.quality = q;
                         cx.notify();

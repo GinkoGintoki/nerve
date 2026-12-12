@@ -631,7 +631,7 @@ impl ChatView {
                 .xsmall()
                 .flex_1()
                 .label(label)
-                .selected(settings.mode == mode)
+                .when(settings.mode == mode, |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.change_settings(|s| s.mode = mode, cx);
                 }))

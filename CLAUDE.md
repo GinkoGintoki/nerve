@@ -45,7 +45,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   their databases. Use GitHub Actions for Linux, or ask first.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
-  (a 10-line Swift tool) and `screencapture -l<id>`. Never capture the whole screen.
+  (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
+  Never capture the whole screen. macOS doesn't draw hidden windows or a locked screen: the picture
+  then shows the window's first moment. A throwaway build with `WindowKind::PopUp`, `focus: false`
+  and fake sound devices can be looked at without disturbing the owner. Build it in its own folder
+  *and* target folder, without `--example` (that turns on GPUI's `test-support`).
+- Watching 1440p60 costs the app 34% of one core and 95 MB on an M1 Pro, drawn at 60 fps.
 
 ## Voice (crates/voice, crates/server/src/voice)
 - Server: str0m in RTP mode, ICE-lite, one UDP socket on the HTTP port number. Opus packets are
