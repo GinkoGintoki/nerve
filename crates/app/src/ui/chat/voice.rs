@@ -86,6 +86,12 @@ impl VoiceUi {
         self.theater = false;
     }
 
+    /// In this channel as far as the window knows, without a real call.
+    #[cfg(test)]
+    pub(super) fn pretend_in(&mut self, channel: ChannelId) {
+        self.rejoin = Some(channel);
+    }
+
     pub(super) fn channel(&self) -> Option<ChannelId> {
         self.call.as_ref().map(|c| c.channel).or(self.rejoin)
     }

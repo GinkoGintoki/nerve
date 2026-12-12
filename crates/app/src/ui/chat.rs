@@ -2,6 +2,8 @@
 //! the right.
 
 mod stream;
+#[cfg(test)]
+mod tests;
 mod voice;
 
 use std::time::{Duration, Instant};
@@ -9,9 +11,9 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
+    AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, list, px, relative,
+    StatefulInteractiveElement, Styled, Window, div, list, px,
 };
 use gpui_component::Sizable;
 use gpui_component::WindowExt;
@@ -66,6 +68,11 @@ pub struct ChatView {
     last_typing_sent: Option<Instant>,
     shown_typing: usize,
     voice: voice::VoiceUi,
+    /// Has the keyboard while a stream takes the composer's place, so the
+    /// push-to-talk key still works.
+    stream_focus: FocusHandle,
+    /// Whether the stream was showing when last drawn.
+    stream_shown: bool,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -113,6 +120,8 @@ impl ChatView {
             last_typing_sent: None,
             shown_typing: 0,
             voice: voice::VoiceUi::new(cx),
+            stream_focus: cx.focus_handle(),
+            stream_shown: false,
         };
         view.connect(cx);
 
@@ -508,9 +517,10 @@ impl ChatView {
         let is_admin = self.chat.me.as_ref().is_some_and(|me| me.role.is_admin());
         let channel_row = |channel: &nerve_proto::Channel, cx: &mut Context<Self>| {
             let id = channel.id;
-            let selected = self.current == Some(id);
+            let selected = self.current == Some(id) && !self.shows_stream();
             div()
                 .id(("channel", id as u64))
+                .debug_selector(|| format!("channel-{id}"))
                 .mx_2()
                 .px_2()
                 .py_1()
@@ -537,6 +547,7 @@ impl ChatView {
                 )
                 .child(channel.name.clone())
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.hide_stream(cx);
                     this.select(id, cx);
                     this.composer
                         .update(cx, |input, cx| input.focus(window, cx));
@@ -967,6 +978,7 @@ impl ChatView {
         };
         div()
             .id("members")
+            .debug_selector(|| "members".into())
             .w(px(220.))
             .flex_none()
             .h_full()
@@ -1028,13 +1040,29 @@ impl Render for ChatView {
             _ => "Several people are typing…".into(),
         };
 
-        let stream = self.render_stream(cx).map(|s| s.into_any_element());
-        if self.theater()
-            && let Some(stream) = stream
-        {
+        // A stream takes the place of the text channel and the member list.
+        let shows_stream = self.shows_stream();
+        if self.stream_shown != shows_stream {
+            self.stream_shown = shows_stream;
+            if shows_stream {
+                window.focus(&self.stream_focus);
+            } else {
+                self.composer
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+        if shows_stream && let Some(stream) = self.render_stream(cx) {
+            let stream = div()
+                .debug_selector(|| "stream".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(stream);
             return self
-                .with_voice_keys(div(), cx)
+                .with_voice_keys(div().track_focus(&self.stream_focus), cx)
                 .size_full()
+                .flex()
+                .when(!self.theater(), |d| d.child(self.render_sidebar(cx)))
                 .child(stream)
                 .into_any_element();
         }
@@ -1065,9 +1093,7 @@ impl Render for ChatView {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(channel_name)),
             )
             .children(self.render_banner())
-            .when_some(stream, |d, stream| {
-                d.child(div().h(relative(0.62)).flex_none().child(stream))
-            })
+            .children(self.render_hidden_stream(cx))
             .child(div().flex_1().min_h_0().child(messages))
             .child(
                 div()
@@ -1077,6 +1103,7 @@ impl Render for ChatView {
                     .flex_col()
                     .child(
                         div()
+                            .debug_selector(|| "composer".into())
                             .key_context("Composer")
                             .on_action(
                                 cx.listener(|this, _: &Send, window, cx| this.send(window, cx)),

@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, ImageSource, InteractiveElement,
+    AnyElement, AppContext, Context, Div, Entity, FontWeight, ImageSource, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Task, Window, div, img, px,
 };
@@ -15,7 +16,7 @@ use gpui_component::{Disableable, Selectable};
 use nerve_app::state::InVoice;
 use nerve_proto::{StreamInfo, UserId};
 use nerve_voice::desktop::{self, Capturable, DesktopScreen, Kind};
-use nerve_voice::stream::{Picture, Quality, ScreenSource, Share};
+use nerve_voice::stream::{Picture, Pictures, Quality, ScreenSource, Share};
 
 use super::super::palette;
 use super::ChatView;
@@ -30,6 +31,8 @@ pub struct SharePanel {
 pub struct Watching {
     pub user: UserId,
     pub view: Entity<StreamView>,
+    /// Reading a text channel meanwhile; the stream goes on out of sight.
+    hidden: bool,
     /// Hands each new picture to the view; stops when dropped.
     _feed: Task<()>,
 }
@@ -80,6 +83,18 @@ impl Render for StreamView {
         };
         div().size_full().bg(gpui::black()).child(picture)
     }
+}
+
+fn live_badge() -> Div {
+    div()
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(gpui::white())
+        .bg(palette::danger())
+        .child("LIVE")
 }
 
 /// The share choices, best first.
@@ -144,16 +159,32 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Start watching `user`, or stop if already watching them.
+    /// Start watching `user`, or stop if already watching them. A stream
+    /// hidden behind a text channel comes back instead.
     fn toggle_watch(&mut self, user: UserId, cx: &mut Context<Self>) {
         if self.voice.watching.as_ref().is_some_and(|w| w.user == user) {
-            return self.stop_watching(cx);
+            if self.shows_stream() {
+                self.stop_watching(cx);
+            } else {
+                self.show_stream(cx);
+            }
+            return;
         }
         let Some(call) = &mut self.voice.call else {
             return;
         };
         call.watch(Some(user));
-        let mut pictures = call.pictures();
+        let pictures = call.pictures();
+        self.open_stream(user, pictures, cx);
+    }
+
+    /// Put the stream on screen.
+    pub(super) fn open_stream(
+        &mut self,
+        user: UserId,
+        mut pictures: Pictures,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.new(|_| StreamView {
             frame: None,
             last_painted: None,
@@ -177,6 +208,7 @@ impl ChatView {
         self.voice.watching = Some(Watching {
             user,
             view,
+            hidden: false,
             _feed: feed,
         });
         cx.notify();
@@ -217,7 +249,76 @@ impl ChatView {
 
     /// Whether the stream fills the whole window.
     pub(super) fn theater(&self) -> bool {
-        self.voice.theater && self.voice.watching.is_some()
+        self.voice.theater && self.shows_stream()
+    }
+
+    /// Whether a stream is on screen, in place of the text channel.
+    pub(super) fn shows_stream(&self) -> bool {
+        self.voice.watching.as_ref().is_some_and(|w| !w.hidden)
+    }
+
+    /// Make room for a text channel, without leaving the stream.
+    pub(super) fn hide_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some(watching) = &mut self.voice.watching {
+            watching.hidden = true;
+            cx.notify();
+        }
+    }
+
+    fn show_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some(watching) = &mut self.voice.watching {
+            watching.hidden = false;
+            cx.notify();
+        }
+    }
+
+    /// The name of whoever is being watched.
+    fn watched_name(&self) -> Option<SharedString> {
+        let watching = self.voice.watching.as_ref()?;
+        let name = self.chat.user(watching.user)?.display_name.clone();
+        Some(name.into())
+    }
+
+    /// Above a text channel: the way back to the stream behind it.
+    pub(super) fn render_hidden_stream(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let hidden = self.voice.watching.is_some() && !self.shows_stream();
+        hidden.then(|| {
+            div()
+                .debug_selector(|| "hidden-stream".into())
+                .flex_none()
+                .px_4()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(palette::panel())
+                .border_b_1()
+                .border_color(palette::border())
+                .text_sm()
+                .text_color(palette::muted())
+                .child(live_badge())
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "You're watching {}",
+                    self.watched_name().unwrap_or_default()
+                )))
+                .child(
+                    Button::new("back-to-stream")
+                        .xsmall()
+                        .primary()
+                        .label("Back to stream")
+                        .on_click(cx.listener(|this, _, _, cx| this.show_stream(cx))),
+                )
+                .child(
+                    Button::new("stop-hidden-stream")
+                        .ghost()
+                        .xsmall()
+                        .label("Stop watching")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_watching(cx))),
+                )
+        })
     }
 
     /// "Share screen" / "Stop sharing", under the call buttons.
@@ -355,23 +456,14 @@ impl ChatView {
         let id = person.user.id;
         let watching = self.voice.watching.as_ref().is_some_and(|w| w.user == id);
         let is_me = self.chat.me_id() == Some(id);
-        let mark = div()
+        let mark = live_badge()
             .id(("live", id as u64))
-            .flex_none()
-            .px_1()
-            .rounded_sm()
-            .text_xs()
-            .font_weight(FontWeight::BOLD)
-            .text_color(gpui::white())
-            .bg(if watching {
-                palette::accent()
-            } else {
-                palette::danger()
-            })
-            .child("LIVE");
+            .debug_selector(|| format!("live-{id}"))
+            .when(watching, |d| d.bg(palette::accent()));
         let tip = match (is_me, watching) {
             (true, _) => format!("You share {}", stream.title),
-            (false, true) => "Stop watching".to_owned(),
+            (false, true) if self.shows_stream() => "Stop watching".to_owned(),
+            (false, true) => "Back to the stream".to_owned(),
             (false, false) => format!("Watch {}", stream.title),
         };
         let mark = mark.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
@@ -388,14 +480,9 @@ impl ChatView {
     }
 
     /// The stream being watched, with its title bar; `None` when not watching.
-    pub(super) fn render_stream(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_stream(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let watching = self.voice.watching.as_ref()?;
-        let name: SharedString = self
-            .chat
-            .user(watching.user)
-            .map(|u| u.display_name.clone())
-            .unwrap_or_default()
-            .into();
+        let name = self.watched_name().unwrap_or_default();
         let title = self.voice.channel().and_then(|channel| {
             let people = self.chat.in_voice(channel);
             let person = people.iter().find(|p| p.user.id == watching.user)?;
@@ -417,16 +504,7 @@ impl ChatView {
                         .items_center()
                         .gap_2()
                         .bg(palette::sidebar())
-                        .child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(gpui::white())
-                                .bg(palette::danger())
-                                .child("LIVE"),
-                        )
+                        .child(live_badge())
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
                         .child(
                             div()
