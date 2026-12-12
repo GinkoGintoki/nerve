@@ -148,7 +148,9 @@ pub fn record(
         if let Some(why) = lost.borrow_mut().take() {
             return Err(anyhow!("PipeWire: {why}"));
         }
-        for (from, to) in players.borrow().missing(stream.node_id()) {
+        // Looked up first: the loop below changes `players`.
+        let missing = players.borrow().missing(stream.node_id());
+        for (from, to) in missing {
             let link = core.create_object::<Link>(
                 "link-factory",
                 &properties! {
