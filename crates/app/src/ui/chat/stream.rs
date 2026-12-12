@@ -109,7 +109,9 @@ fn live_badge() -> Div {
 }
 
 /// The share choices, best first.
-const QUALITIES: [(Quality, &str); 2] = [
+const QUALITIES: [(Quality, &str); 4] = [
+    (Quality::QUAD_HD_60, "1440p 60 fps"),
+    (Quality::QUAD_HD_30, "1440p 30 fps"),
     (Quality::FULL_HD_60, "1080p 60 fps"),
     (Quality::HD_30, "720p 30 fps"),
 ];
@@ -369,22 +371,25 @@ impl ChatView {
     pub(super) fn render_share_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let panel = self.voice.share_panel.as_ref()?;
         let quality = self.voice.quality;
-        let qualities: Vec<_> = QUALITIES
-            .iter()
-            .enumerate()
-            .map(|(n, (q, label))| {
-                let q = *q;
+        let button = |n: usize, cx: &mut Context<Self>| {
+            let (q, label) = QUALITIES[n];
+            div().flex_1().debug_selector(|| label.into()).child(
                 Button::new(("quality", n))
                     .xsmall()
-                    .flex_1()
-                    .label(*label)
+                    .w_full()
+                    .label(label)
                     .selected(quality == q)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.voice.quality = q;
                         cx.notify();
-                    }))
-            })
-            .collect();
+                    })),
+            )
+        };
+        // Four in one row are too wide for the channel list.
+        let qualities = [[0, 1], [2, 3]].map(|row| {
+            let buttons = row.map(|n| button(n, cx));
+            div().flex().gap_1().children(buttons)
+        });
         let heading = |text: &'static str| {
             div()
                 .mt_1()
@@ -456,7 +461,7 @@ impl ChatView {
                 .border_b_1()
                 .border_color(palette::border())
                 .child(heading("QUALITY"))
-                .child(div().flex().gap_1().children(qualities))
+                .children(qualities)
                 .child(heading("SOUND"))
                 .child(
                     div()

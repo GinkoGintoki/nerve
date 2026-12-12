@@ -862,6 +862,55 @@ async fn late_viewers_get_a_picture_quickly() {
     assert!(first < MS(1000), "first picture took {first:?}");
 }
 
+/// A still page on a 4K screen.
+struct BigScreen;
+
+impl ScreenSource for BigScreen {
+    fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Stop(stopped.clone());
+        std::thread::spawn(move || {
+            let (w, h) = (3840, 2160);
+            let page = vec![200; w * h * 4];
+            while !stopped.load(Ordering::Relaxed) {
+                sink.push_bgra(&page, w as u32 * 4, w as u32, h as u32);
+                std::thread::sleep(MS(50));
+            }
+        });
+        Ok(Box::new(stop))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bigger_screen_arrives_in_the_chosen_size() {
+    let _machine = MACHINE.write().await;
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "both connected", all).await;
+
+    for (quality, size) in [
+        (Quality::QUAD_HD_60, (2560, 1440)),
+        (Quality::FULL_HD_60, (1920, 1080)),
+        (Quality::QUAD_HD_30, (2560, 1440)),
+    ] {
+        ana.share_this(Share {
+            screen: Box::new(BigScreen),
+            sound: None,
+            quality,
+        });
+        let seen = bob.watch(ana.id());
+        let arrived = |_: &[&mut Person]| seen.count() > 5 && seen.sizes().last() == Some(&size);
+        run_until(&mut [&mut ana, &mut bob], "the right size", arrived).await;
+        ana.stop_sharing();
+        bob.call.as_mut().unwrap().0.watch(None);
+        run(&mut [&mut ana, &mut bob], MS(300)).await;
+    }
+}
+
 /// WebRTC's idea of what the network takes sinks while only voice goes out;
 /// the next stream must not have to live with that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

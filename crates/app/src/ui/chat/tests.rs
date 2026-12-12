@@ -5,6 +5,7 @@ use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
 use gpui_component::Root;
 use nerve_app::client::Api;
 use nerve_proto::{Channel, ChannelKind, Role, ServerEvent, StreamInfo, User, VoiceState};
+use nerve_voice::stream::Quality;
 
 use super::super::Globals;
 use super::ChatView;
@@ -237,4 +238,27 @@ fn the_computers_sound_is_shared_unless_switched_off(cx: &mut TestAppContext) {
     assert!(!on(cx));
     click(cx, "share-sound");
     assert!(on(cx));
+}
+
+#[gpui::test]
+fn every_quality_can_be_chosen(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.update(cx, |view, cx| {
+        view.voice.share_panel = Some(SharePanel::with_nothing_to_share());
+        cx.notify();
+    });
+    let chosen = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.voice.quality);
+    assert_eq!(chosen(cx), Quality::FULL_HD_60);
+    for (label, quality) in [
+        ("1440p 60 fps", Quality::QUAD_HD_60),
+        ("1440p 30 fps", Quality::QUAD_HD_30),
+        ("720p 30 fps", Quality::HD_30),
+        ("1080p 60 fps", Quality::FULL_HD_60),
+    ] {
+        let place = cx.debug_bounds(label).expect(label);
+        assert!(f32::from(place.right()) <= 240. - 12., "{label}: {place:?}");
+        assert!(f32::from(place.size.width) >= 100., "{label}: {place:?}");
+        click(cx, label);
+        assert_eq!(chosen(cx), quality, "{label}");
+    }
 }

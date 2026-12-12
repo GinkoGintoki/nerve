@@ -6,9 +6,10 @@
 //! cargo run --release -p nerve-app --example stream_check -- 720p30 film 10
 //! ```
 //!
-//! What to send: `720p30` or `1080p60`. What it shows: `film` (fine detail
-//! that all moves, like a game or a video), `slide` (big stripes sliding,
-//! easy to compress) or `still` (a page with a blinking cursor).
+//! What to send: `720p30`, `1080p60`, `1440p30` or `1440p60`. What it shows:
+//! `film` (fine detail that all moves, like a game or a video), `slide` (big
+//! stripes sliding, easy to compress) or `still` (a page with a blinking
+//! cursor). The screen is 1920x1080, or 2560x1440 for 1440p.
 //! `RUST_LOG=nerve_voice=info` adds WebRTC's own numbers, and
 //! `NERVE_VIDEO_ENCODER=software` skips the graphics card.
 
@@ -27,7 +28,7 @@ use nerve_voice::{FRAME, RATE, Update, VoiceSettings};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// The shared screen's size.
-const SIZE: (usize, usize) = (1920, 1080);
+type Size = (usize, usize);
 
 /// No speakers, and a microphone that hears a faint hiss.
 struct Silence;
@@ -61,6 +62,7 @@ enum Motion {
 }
 
 struct Pictures {
+    size: Size,
     motion: Motion,
     fps: u32,
     back: Vec<u8>,
@@ -68,12 +70,13 @@ struct Pictures {
 }
 
 impl Pictures {
-    fn new(motion: Motion, fps: u32) -> Self {
+    fn new(size: Size, motion: Motion, fps: u32) -> Self {
         Self {
+            size,
             motion,
             fps,
-            back: world(motion, 1),
-            front: world(motion, 9),
+            back: world(size, motion, 1),
+            front: world(size, motion, 9),
         }
     }
 }
@@ -107,8 +110,8 @@ fn noise(x: usize, y: usize, cell: usize, seed: u32) -> f32 {
 }
 
 /// A picture twice as wide and high as the screen, to move around in.
-fn world(motion: Motion, seed: u32) -> Vec<u8> {
-    let (w, h) = (SIZE.0 * 2, SIZE.1 * 2);
+fn world(size: Size, motion: Motion, seed: u32) -> Vec<u8> {
+    let (w, h) = (size.0 * 2, size.1 * 2);
     let mut world = vec![255u8; w * h * 4];
     for (i, px) in world.chunks_exact_mut(4).enumerate() {
         let (x, y) = (i % w, i / w);
@@ -137,7 +140,7 @@ fn world(motion: Motion, seed: u32) -> Vec<u8> {
 
 impl ScreenSource for Pictures {
     fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
-        let (w, h) = SIZE;
+        let (w, h) = self.size;
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         std::thread::spawn(move || {
@@ -299,8 +302,7 @@ fn spread(mut ms: Vec<f64>) -> String {
 
 /// How close what arrived is to what was shared (PSNR of the green channel),
 /// away from the blinking cursor.
-fn likeness(world: &[u8], got: &[u8]) -> f64 {
-    let (w, h) = SIZE;
+fn likeness((w, h): Size, world: &[u8], got: &[u8]) -> f64 {
     let mut error = 0.0;
     let rows = 240..h;
     for row in rows.clone() {
@@ -318,9 +320,11 @@ async fn main() -> anyhow::Result<()> {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: usize, default: &'static str| args.get(n).map_or(default, |a| a.as_str());
-    let quality = match arg(0, "720p30") {
-        "1080p60" => Quality::FULL_HD_60,
-        "720p30" => Quality::HD_30,
+    let (quality, screen) = match arg(0, "720p30") {
+        "1440p60" => (Quality::QUAD_HD_60, (2560, 1440)),
+        "1440p30" => (Quality::QUAD_HD_30, (2560, 1440)),
+        "1080p60" => (Quality::FULL_HD_60, (1920, 1080)),
+        "720p30" => (Quality::HD_30, (1920, 1080)),
         other => anyhow::bail!("unknown quality {other}"),
     };
     let motion = match arg(1, "film") {
@@ -346,7 +350,7 @@ async fn main() -> anyhow::Result<()> {
     let bob = api.register(&code, "bob", None, "password1").await?;
     let fps = quality.fps;
     // Drawn first: it takes a while.
-    let pictures = Pictures::new(motion, fps);
+    let pictures = Pictures::new(screen, motion, fps);
     let mut bob = Person::new(api.with_token(bob.token)).await?;
     let mut ana = Person::new(ana).await?;
     run(&mut ana, &mut bob, Duration::from_secs(1)).await?;
@@ -399,10 +403,10 @@ async fn main() -> anyhow::Result<()> {
         spread(gaps),
         spread(delays),
     );
-    if motion == Motion::Still && (size.0 as usize, size.1 as usize) == SIZE {
+    if motion == Motion::Still && (size.0 as usize, size.1 as usize) == screen {
         println!(
             "text likeness {:.1} dB (above 35 looks sharp)",
-            likeness(&world(motion, 1), &last.lock().unwrap())
+            likeness(screen, &world(screen, motion, 1), &last.lock().unwrap())
         );
     }
     anyhow::ensure!(!seen.is_empty(), "no picture arrived");

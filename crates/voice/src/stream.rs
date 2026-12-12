@@ -40,6 +40,19 @@ impl Quality {
         fps: 60,
         max_bitrate: 6_000_000,
     };
+    /// 1440p: 1.8 times the pixels of [`Quality::FULL_HD_60`].
+    pub const QUAD_HD_60: Quality = Quality {
+        max_height: 1440,
+        fps: 60,
+        max_bitrate: 10_000_000,
+    };
+    /// For computers whose processor has to encode (all of Windows so far):
+    /// few manage 1440p at 60.
+    pub const QUAD_HD_30: Quality = Quality {
+        max_height: 1440,
+        fps: 30,
+        max_bitrate: 7_000_000,
+    };
 }
 
 /// A screen, window or test pattern. Started when sharing begins, stopped

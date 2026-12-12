@@ -42,7 +42,10 @@ const KEYFRAME_EVERY: Duration = Duration::from_millis(300);
 /// encoder and decoder supports. (Payload numbers as str0m's defaults.)
 const H264_PT: u8 = 108;
 const H264_RTX_PT: u8 = 109;
-const H264_PROFILE: u32 = 0x42e01f;
+/// Constrained baseline (`42e0`) at level 5.2, enough for 1440p60 (which needs
+/// 5.1). Encoders plan for the level they're told: at 3.1, meant for 720p,
+/// Apple's expected 7 pictures a second at 1440p.
+const H264_PROFILE: u32 = 0x42e034;
 
 pub enum Command {
     Offer {

@@ -87,9 +87,18 @@ Repeat the server numbers with a throwaway server and
 ## Screen sharing (in progress)
 
 In a voice channel, **Share screen** under the call buttons picks a screen or window (on macOS
-the system's own picker) and a quality: 1080p 60 fps (up to 6 Mbit/s) or 720p 30 fps. Anyone
-sharing has a red **LIVE** mark in the channel; click it to watch, and again (or **Stop
-watching**) to stop. Only people watching receive the picture. Computer sound isn't captured yet.
+the system's own picker), a quality, and whether the computer's sound goes along. Anyone sharing
+has a red **LIVE** mark in the channel; click it to watch, and again (or **Stop watching**) to
+stop. Only people watching receive the picture and its sound.
+
+| Quality | Up to, per viewer | |
+|---|---|---|
+| 1440p 60 fps | 10 Mbit/s | needs a graphics card that encodes; not used on Windows yet |
+| 1440p 30 fps | 7 Mbit/s | |
+| 1080p 60 fps | 6 Mbit/s | chosen at first |
+| 720p 30 fps | 2.5 Mbit/s | |
+
+Smaller screens and windows are sent as they are, never enlarged.
 
 Trying it alone: a stand-in streamer joins the voice channel and shares a moving 1080p60 test
 picture with stereo sound (a low tone left, a high tone right, taking turns):

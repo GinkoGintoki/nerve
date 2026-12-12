@@ -74,6 +74,10 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - One video format end to end: H.264 constrained baseline (profile `42e0`, any level; macOS lists
   `42e034` for receiving), packetization mode 1. The server asks the streamer for a full picture
   (PLI) when someone starts watching and when a viewer asks, at most every 300 ms.
+- The server's answer names H.264 level 5.2 (`H264_PROFILE` in relay.rs). Encoders plan for that
+  level: with 3.1, VideoToolbox was told to expect 13 fps at 1080p and 7 at 1440p.
+- 1440p60 is too much for OpenH264 (37 fps with `film` on an M1 Pro, 60 when little moves), so
+  there's 1440p30 too (28.5 fps). VideoToolbox does 1440p60 at 60 fps, 43 ms delay (1080p: 21).
 - WebRTC's bandwidth estimate falls to ~0.85x of what was just sent on any overuse signal: with only
   voice going out that's 50-90 kbps, and it then grows only 8%/s while a stream uses all it gets
   (the owner's second share: 6 fps for 12 s, 30 s to recover; same on loopback). So every share
