@@ -16,6 +16,7 @@ device_query = "4.0.1"
 futures-util = "0.3.34"
 libwebrtc = "0.4.2"
 log = "0.4.35"
+nerve-capture = { version = "0.1.0", path = "../capture" }
 nerve-proto = { version = "0.1.0", path = "../proto" }
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }

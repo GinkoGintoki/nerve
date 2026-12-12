@@ -11,12 +11,14 @@ use gpui::{
 };
 use gpui_component::Sizable;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Selectable};
 use nerve_app::state::InVoice;
 use nerve_proto::{StreamInfo, UserId};
-use nerve_voice::desktop::{self, Capturable, DesktopScreen, Kind};
-use nerve_voice::stream::{Picture, Pictures, Quality, ScreenSource, Share};
+use nerve_voice::desktop::{self, Capturable, Kind};
+use nerve_voice::stream::{Picture, Pictures, Quality, Share};
 
 use super::super::palette;
 use super::ChatView;
@@ -27,10 +29,19 @@ pub struct SharePanel {
     sources: Vec<Capturable>,
 }
 
+#[cfg(test)]
+impl SharePanel {
+    pub(super) fn with_nothing_to_share() -> Self {
+        let sources = Vec::new();
+        Self { sources }
+    }
+}
+
 /// Watching someone's screen.
 pub struct Watching {
     pub user: UserId,
     pub view: Entity<StreamView>,
+    volume: Entity<SliderState>,
     /// Reading a text channel meanwhile; the stream goes on out of sight.
     hidden: bool,
     /// Hands each new picture to the view; stops when dropped.
@@ -103,6 +114,12 @@ const QUALITIES: [(Quality, &str); 2] = [
     (Quality::HD_30, "720p 30 fps"),
 ];
 
+const SOUND_HINT: &str = if desktop::SYSTEM_PICKER {
+    "Everything you hear, without the people in the call. With a window: only that program."
+} else {
+    "Everything you hear, without the people in the call."
+};
+
 impl ChatView {
     fn sharing(&self) -> bool {
         self.voice
@@ -126,26 +143,20 @@ impl ChatView {
         let (Some(call), Some(gateway)) = (&mut self.voice.call, &self.gateway) else {
             return;
         };
-        let quality = self.voice.quality;
-        let (screen, title): (Box<dyn ScreenSource>, String) = match what {
-            Some(what) => {
-                let title = what.title.clone();
-                (Box::new(DesktopScreen::new(what, quality.fps)), title)
-            }
-            None => (
-                Box::new(DesktopScreen::picker(quality.fps)),
-                "Screen".into(),
-            ),
+        let (quality, with_sound) = (self.voice.quality, self.voice.share_sound);
+        let title = what.as_ref().map_or("Screen", |w| &w.title);
+        let info = StreamInfo {
+            title: title.chars().take(StreamInfo::MAX_TITLE).collect(),
+            sound: with_sound,
         };
-        let title = title.chars().take(StreamInfo::MAX_TITLE).collect();
+        let (screen, sound) = match what {
+            Some(what) => desktop::capture(what, quality, with_sound),
+            None => desktop::pick(quality, with_sound),
+        };
         let share = Share {
             screen,
-            sound: None,
+            sound,
             quality,
-        };
-        let info = StreamInfo {
-            title,
-            sound: false,
         };
         call.share(Some((share, info)), gateway);
         self.voice.share_panel = None;
@@ -205,9 +216,19 @@ impl ChatView {
                 }
             }
         });
+        let now = self.voice.settings.stream_volume * 100.0;
+        let volume = cx.new(|_| SliderState::new().max(200.).step(5.).default_value(now));
+        cx.subscribe(&volume, |this, _, event, cx| {
+            let SliderEvent::Change(SliderValue::Single(percent)) = *event else {
+                return;
+            };
+            this.change_settings(|s| s.stream_volume = percent / 100.0, cx);
+        })
+        .detach();
         self.voice.watching = Some(Watching {
             user,
             view,
+            volume,
             hidden: false,
             _feed: feed,
         });
@@ -436,13 +457,37 @@ impl ChatView {
                 .border_color(palette::border())
                 .child(heading("QUALITY"))
                 .child(div().flex().gap_1().children(qualities))
-                .child(choices)
+                .child(heading("SOUND"))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(palette::faint())
-                        .child("Computer sound isn't shared yet."),
-                ),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_sm()
+                        .child("Computer sound")
+                        .child(
+                            div().debug_selector(|| "share-sound".into()).child(
+                                Switch::new("share-sound")
+                                    .small()
+                                    .checked(self.voice.share_sound)
+                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                        this.voice.share_sound = *on;
+                                        cx.notify();
+                                    })),
+                            ),
+                        ),
+                )
+                .when(self.voice.share_sound, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "sound-hint".into())
+                            .text_xs()
+                            .text_color(palette::faint())
+                            .whitespace_normal()
+                            .child(SOUND_HINT),
+                    )
+                })
+                .child(choices),
         )
     }
 
@@ -483,11 +528,30 @@ impl ChatView {
     pub(super) fn render_stream(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let watching = self.voice.watching.as_ref()?;
         let name = self.watched_name().unwrap_or_default();
-        let title = self.voice.channel().and_then(|channel| {
+        let stream = self.voice.channel().and_then(|channel| {
             let people = self.chat.in_voice(channel);
             let person = people.iter().find(|p| p.user.id == watching.user)?;
-            Some(person.state.stream.as_ref()?.title.clone())
+            person.state.stream.clone()
         });
+        let (title, sound) = stream.map(|s| (s.title, s.sound)).unzip();
+        let percent = self.voice.settings.stream_volume * 100.0;
+        let sound = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(palette::muted())
+            .map(|d| match sound {
+                Some(true) => d
+                    .debug_selector(|| "stream-volume".into())
+                    .child("Volume")
+                    .child(div().w(px(100.)).child(Slider::new(&watching.volume)))
+                    .child(div().w(px(36.)).child(format!("{percent:.0} %"))),
+                _ => d
+                    .debug_selector(|| "stream-silent".into())
+                    .child("No sound"),
+            });
         let theater = self.theater();
         Some(
             div()
@@ -515,6 +579,7 @@ impl ChatView {
                                 .text_color(palette::muted())
                                 .children(title),
                         )
+                        .child(sound)
                         .child(
                             Button::new("theater")
                                 .ghost()

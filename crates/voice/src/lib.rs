@@ -45,6 +45,8 @@ pub struct VoiceSettings {
     pub auto_gain: bool,
     /// Per-person volume; 1.0 unless listed.
     pub volumes: HashMap<UserId, f32>,
+    /// How loud the watched stream's sound is, whoever's it is.
+    pub stream_volume: f32,
 }
 
 impl Default for VoiceSettings {
@@ -61,6 +63,7 @@ impl Default for VoiceSettings {
             noise_suppression: true,
             auto_gain: true,
             volumes: HashMap::new(),
+            stream_volume: 1.0,
         }
     }
 }
@@ -85,6 +88,9 @@ pub enum Update {
     Level(f32),
     /// Something the user should know, e.g. no microphone.
     Problem(String),
+    /// The screen is shared, but without the sound that was asked for; tell
+    /// the others with a `voice_stream` and show why.
+    ShareSilent(String),
     /// Sharing stopped by itself (e.g. the shared window closed); tell the
     /// others with a `voice_stream` and show this.
     ShareEnded(String),

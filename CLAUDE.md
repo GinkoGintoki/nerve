@@ -111,10 +111,30 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   It reports a BUNDLE payload-type collision (Opus 111 with voice vs stereo settings); harmless
   so far, but give the stereo Opus its own payload type if a libwebrtc update rejects it.
 - The macOS libwebrtc build has no FFmpeg H.264 decoder (VideoToolbox decodes); Linux CI decodes
-  fine. Windows decoding is unchecked until someone watches a stream there.
+  fine, and the owner watched a Mac's 1080p60 stream on Windows.
 - Windows: this libwebrtc build has only software video encoders there. Plan: Media Foundation
   hardware H.264 encoder fed through `NativeVideoSource::new_encoded` (passthrough encoder, which
   also reports keyframe requests and target bitrate).
+
+## Computer sound (crates/capture: all system interfaces that WebRTC's capturer lacks)
+- Rule: viewers hear everything the sharer hears, except Nerve itself (or they'd hear themselves).
+  If sound fails, the picture is still shared and `StreamInfo.sound` is corrected (`ShareSilent`).
+- Windows: WASAPI process loopback excluding our process *tree*, so a browser started by clicking a
+  link in Nerve would be silent too. Needs Windows 10 2004.
+- Linux: an unconnected PipeWire stream, linked by hand to every `Stream/Output/Audio` node that
+  isn't ours and has no `node.link-group` (effects pass on other programs' sound). The `pipewire`
+  crate needs headers newer than Ubuntu 22.04's, hence ubuntu-24.04 in CI (glibc 2.39).
+- macOS: one ScreenCaptureKit stream gives picture and sound (`mac.rs`), already scaled to 1080p;
+  the system picker spares the "screen recording" permission. A window comes with its program's
+  sound only. A still screen delivers no pictures, so the last one is repeated for new viewers.
+- Sound that stops must be filled with silence (`Blocks`): gaps make viewers' jitter buffers grow.
+- `sound_check` plays a tone itself and records another process's. CI runs it on every push on Linux
+  (`.github/check-linux-sound.sh`, pretended speaker) and, with the `build` label, on Windows
+  (virtual sound card, in a job of its own) and macOS.
+- To type-check nerve-capture for Windows on a Mac:
+  `cargo clippy -p nerve-capture --all-targets --target x86_64-pc-windows-msvc`.
+- Sound arrives ~40 ms after its picture (`picture_and_sound_arrive_together`), without the sound
+  cards' and capture's own delay.
 
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.

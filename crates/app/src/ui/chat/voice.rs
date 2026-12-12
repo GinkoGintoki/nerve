@@ -39,7 +39,7 @@ pub struct VoiceUi {
     rejoin: Option<ChannelId>,
     retries: u32,
     switches: Switches,
-    settings: VoiceSettings,
+    pub(super) settings: VoiceSettings,
     /// The settings panel, while open.
     panel: Option<Panel>,
     /// Whose volume slider is open.
@@ -47,6 +47,8 @@ pub struct VoiceUi {
     /// Choosing what to share.
     pub(super) share_panel: Option<SharePanel>,
     pub(super) quality: Quality,
+    /// Share the computer's sound along with the screen.
+    pub(super) share_sound: bool,
     pub(super) watching: Option<Watching>,
     /// The watched stream fills the screen.
     pub(super) theater: bool,
@@ -71,6 +73,7 @@ impl VoiceUi {
             volume: None,
             share_panel: None,
             quality: Quality::FULL_HD_60,
+            share_sound: true,
             watching: None,
             theater: false,
         }
@@ -245,7 +248,11 @@ impl ChatView {
 
     // ── Settings ────────────────────────────────────────────────────────
 
-    fn change_settings(&mut self, change: impl FnOnce(&mut VoiceSettings), cx: &mut Context<Self>) {
+    pub(super) fn change_settings(
+        &mut self,
+        change: impl FnOnce(&mut VoiceSettings),
+        cx: &mut Context<Self>,
+    ) {
         change(&mut self.voice.settings);
         if let Some(call) = &self.voice.call {
             call.set_settings(self.voice.settings.clone());

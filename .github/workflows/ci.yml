@@ -28,7 +28,7 @@ env:
 jobs:
   checks:
     name: Format, lints, tests (Linux)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       # Line numbers only: full debug info for every test program (each
       # carries all of WebRTC) costs this small machine disk and memory.
@@ -59,6 +59,43 @@ jobs:
           nproc; free -h; df -h /
           .github/watch-machine.sh & trap "kill $!" EXIT
           cargo test --workspace --exclude media-spike
+      - name: Computer sound check
+        timeout-minutes: 5
+        run: |
+          cargo build -p nerve-capture --example sound_check
+          .github/check-linux-sound.sh target/debug/examples/sound_check
+
+  # Records another program's sound, but not its own, on a real Windows. A
+  # job of its own because the virtual sound card comes from a third party
+  # (pinned): nothing it touches ends up in the downloads.
+  sound-windows:
+    name: Computer sound check (Windows)
+    if: >-
+      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.pull_request.labels.*.name, 'build')
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build
+        run: cargo build -p nerve-capture --example sound_check
+      - name: Install a virtual sound card
+        uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a
+      - name: Check
+        shell: bash
+        env:
+          RUST_LOG: info
+        run: |
+          check=./target/debug/examples/sound_check.exe
+          $check play 440 20 & sleep 2
+          $check check 440
 
   build:
     name: Build ${{ matrix.name }}
@@ -71,7 +108,7 @@ jobs:
       matrix:
         include:
           - { name: windows-x64, os: windows-2022, exe: ".exe" }
-          - { name: linux-x64, os: ubuntu-22.04, exe: "" }
+          - { name: linux-x64, os: ubuntu-24.04, exe: "" }
           - { name: macos-arm64, os: macos-latest, exe: "" }
     runs-on: ${{ matrix.os }}
     steps:
@@ -101,6 +138,20 @@ jobs:
         if: runner.os == 'Windows'
         continue-on-error: true
         run: cargo run --release -p nerve-voice --example capture_check
+
+      # Picture and sound come together on macOS. Informational: GitHub's
+      # machines may lack the permission or a sound device.
+      - name: Screen and sound check (macOS)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          RUST_LOG: info
+        run: |
+          cargo build --release -p nerve-capture --example sound_check
+          check=./target/release/examples/sound_check
+          $check play 440 20 & sleep 2
+          $check check 440
 
       # Smoke test: start the real app, let it draw its window, screenshot
       # the (otherwise empty) CI desktop, and require a clean exit.

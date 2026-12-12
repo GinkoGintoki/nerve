@@ -1,9 +1,9 @@
-//! The computer's screens and windows, captured with WebRTC's own capturer:
-//! ScreenCaptureKit on macOS, Windows Graphics Capture or DXGI on Windows,
-//! PipeWire or X11 on Linux.
+//! The computer's screens and windows, and what it plays.
 //!
-//! On macOS the system's own picker chooses what to share, so [`list`] is
-//! empty there and [`DesktopScreen::picker`] is used instead.
+//! Windows and Linux: pictures come from WebRTC's own capturer (Windows
+//! Graphics Capture or DXGI, PipeWire or X11), sound from nerve-capture.
+//! macOS: both come from nerve-capture, and the system's own picker chooses
+//! what to share, so [`list`] is empty there.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -11,11 +11,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use libwebrtc::desktop_capturer::{
-    CaptureError, CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
-    DesktopFrame,
+    CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame,
 };
 
-use crate::stream::{FrameSink, ScreenSource};
+use crate::stream::{FrameSink, Quality, ScreenSource, SoundSink, SoundSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -41,8 +40,6 @@ fn options(kind: Kind) -> DesktopCapturerOptions {
     };
     let mut options = DesktopCapturerOptions::new(source);
     options.set_include_cursor(true);
-    #[cfg(target_os = "macos")]
-    options.set_sck_system_picker(true);
     options
 }
 
@@ -73,25 +70,103 @@ pub fn list() -> Vec<Capturable> {
     all
 }
 
-/// Captures one screen or window at a steady rate.
-pub struct DesktopScreen {
-    /// `None`: let the system picker choose.
-    what: Option<Capturable>,
-    fps: u32,
+/// A picture and, if asked for, its sound.
+pub type Captured = (Box<dyn ScreenSource>, Option<Box<dyn SoundSource>>);
+
+/// Capture `what`, and everything the computer plays except Nerve.
+pub fn capture(what: Capturable, quality: Quality, sound: bool) -> Captured {
+    let fps = quality.fps;
+    let sound = sound.then(|| Box::new(ComputerSound) as Box<dyn SoundSource>);
+    (Box::new(DesktopScreen { what, fps }), sound)
 }
 
-impl DesktopScreen {
-    pub fn new(what: Capturable, fps: u32) -> Self {
-        Self {
-            what: Some(what),
-            fps,
+/// Capture what the person picks in the system's picker, with the sound that
+/// belongs to it: a window comes with its program's sound only.
+#[cfg(target_os = "macos")]
+pub fn pick(quality: Quality, sound: bool) -> Captured {
+    picked::sources(quality, sound)
+}
+
+/// Other systems have no picker of their own; see [`list`].
+#[cfg(not(target_os = "macos"))]
+pub fn pick(_quality: Quality, _sound: bool) -> Captured {
+    unreachable!("only with SYSTEM_PICKER")
+}
+
+/// Everything the computer plays, except Nerve.
+struct ComputerSound;
+
+impl SoundSource for ComputerSound {
+    fn start(self: Box<Self>, sink: SoundSink) -> anyhow::Result<Box<dyn Send>> {
+        let recording = nerve_capture::sound::record(move |block| sink.push(block))?;
+        Ok(Box::new(recording))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod picked {
+    use std::sync::{Arc, Mutex};
+
+    use nerve_capture::mac::{self, Options, Output};
+
+    use super::Captured;
+    use crate::stream::{FrameSink, Quality, ScreenSource, SoundSink, SoundSource};
+
+    /// Picture and sound arrive together, but are asked for one by one: the
+    /// screen starts first, and its sound goes here once there's a taker.
+    type SoundTaker = Arc<Mutex<Option<SoundSink>>>;
+
+    struct Screen {
+        options: Options,
+        sound: SoundTaker,
+    }
+
+    struct Sound(SoundTaker);
+
+    pub fn sources(quality: Quality, sound: bool) -> Captured {
+        let taker = SoundTaker::default();
+        let options = Options {
+            max_height: quality.max_height,
+            fps: quality.fps,
+            sound,
+        };
+        let screen = Screen {
+            options,
+            sound: taker.clone(),
+        };
+        let sound = sound.then(|| Box::new(Sound(taker)) as Box<dyn SoundSource>);
+        (Box::new(screen), sound)
+    }
+
+    impl ScreenSource for Screen {
+        fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
+            let Screen { options, sound } = *self;
+            let ended = sink.clone();
+            let output = Output {
+                on_picture: Box::new(move |p| sink.push_bgra(p.bgra, p.stride, p.width, p.height)),
+                on_sound: Box::new(move |block| {
+                    if let Some(sink) = &*sound.lock().unwrap() {
+                        sink.push(block);
+                    }
+                }),
+                on_end: Box::new(move |why| ended.ended(why)),
+            };
+            Ok(Box::new(mac::pick(options, output)?))
         }
     }
 
-    /// Whatever the person picks in the system's picker (macOS).
-    pub fn picker(fps: u32) -> Self {
-        Self { what: None, fps }
+    impl SoundSource for Sound {
+        fn start(self: Box<Self>, sink: SoundSink) -> anyhow::Result<Box<dyn Send>> {
+            *self.0.lock().unwrap() = Some(sink);
+            Ok(Box::new(()))
+        }
     }
+}
+
+/// Captures one screen or window at a steady rate.
+struct DesktopScreen {
+    what: Capturable,
+    fps: u32,
 }
 
 struct Stop(Arc<AtomicBool>);
@@ -110,7 +185,7 @@ impl ScreenSource for DesktopScreen {
         // A capturer stays on the thread that made it.
         std::thread::Builder::new()
             .name("nerve-screen".into())
-            .spawn(move || capture(*self, sink, stop, started))
+            .spawn(move || send_frames(*self, sink, stop, started))
             .context("starting screen capture")?;
         result
             .recv_timeout(Duration::from_secs(5))
@@ -119,7 +194,7 @@ impl ScreenSource for DesktopScreen {
     }
 }
 
-fn capture(
+fn send_frames(
     screen: DesktopScreen,
     sink: FrameSink,
     stopped: Arc<AtomicBool>,
@@ -146,31 +221,22 @@ fn run(
     mut on_frame: impl FnMut(&DesktopFrame) + Send + 'static,
     on_end: impl FnOnce() + Send + 'static,
 ) {
-    let kind = screen.what.as_ref().map_or(Kind::Screen, |w| w.kind);
-    let Some(mut capturer) = DesktopCapturer::new(options(kind)) else {
+    let what = &screen.what;
+    let Some(mut capturer) = DesktopCapturer::new(options(what.kind)) else {
         let _ = started.send(Err(anyhow!("this computer can't capture its screen")));
         return;
     };
-    let source: Option<CaptureSource> = match &screen.what {
-        None => None,
-        Some(what) => match capturer
-            .get_source_list()
-            .into_iter()
-            .find(|s| s.id() == what.id)
-        {
-            Some(source) => Some(source),
-            None => {
-                let _ = started.send(Err(anyhow!("“{}” is gone", what.title)));
-                return;
-            }
-        },
+    let sources = capturer.get_source_list();
+    let Some(source) = sources.into_iter().find(|s| s.id() == what.id) else {
+        let _ = started.send(Err(anyhow!("“{}” is gone", what.title)));
+        return;
     };
     let stop = stopped.clone();
     let mut on_end = Some(on_end);
-    capturer.start_capture(source, move |result| match result {
+    capturer.start_capture(Some(source), move |result| match result {
         Ok(frame) => on_frame(&frame),
         Err(CaptureError::Temporary) => {}
-        // A closed window, a cancelled picker, or no permission.
+        // A closed window, or no permission.
         Err(CaptureError::Permanent) => {
             if !stop.swap(true, Ordering::Relaxed)
                 && let Some(on_end) = on_end.take()
@@ -206,7 +272,7 @@ pub fn measure(what: Capturable, fps: u32, time: Duration) -> anyhow::Result<Mea
     let measured = Arc::new(std::sync::Mutex::new(Measured::default()));
     let stopped = Arc::new(AtomicBool::new(false));
     let (started, result) = mpsc::channel();
-    let screen = DesktopScreen::new(what, fps);
+    let screen = DesktopScreen { what, fps };
     let (log, stop) = (measured.clone(), stopped.clone());
     let worker = std::thread::spawn(move || {
         let on_frame = move |frame: &DesktopFrame| {

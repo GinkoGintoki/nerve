@@ -35,7 +35,7 @@ use tokio::sync::{mpsc, watch};
 use crate::devices::Playback;
 use crate::room::{self, Room};
 use crate::stream::{FrameSink, Picture, Quality, Share, SoundSink, wall_clock_us};
-use crate::{Controls, RATE, Update};
+use crate::{Controls, RATE, Update, VoiceSettings};
 
 /// Discord's default quality. Opus at this rate is close to transparent for
 /// one voice.
@@ -252,10 +252,8 @@ impl Connection {
                 let settings = self.controls.settings();
                 let mut mixer = self.playback.mixer.lock().unwrap();
                 for section in &self.sections {
-                    if let (Some(user), Some(slot), TrackKind::Voice) =
-                        (section.user, section.slot, section.kind)
-                    {
-                        mixer.set_volume(slot, volume(&settings.volumes, user));
+                    if let (Some(user), Some(slot)) = (section.user, section.slot) {
+                        mixer.set_volume(slot, volume(&settings, section.kind, user));
                     }
                 }
                 Ok(())
@@ -291,7 +289,7 @@ impl Connection {
             let section = &mut self.sections[index];
             section.user = Some(user);
             if let Some(slot) = section.slot {
-                let volume = volume(&settings.volumes, user);
+                let volume = volume(&settings, TrackKind::Voice, user);
                 self.playback.mixer.lock().unwrap().reset_slot(slot, volume);
             }
             changed = true;
@@ -312,7 +310,8 @@ impl Connection {
             let section = &mut self.sections[index];
             section.user = self.watching;
             if let Some(slot) = section.slot {
-                self.playback.mixer.lock().unwrap().reset_slot(slot, 1.0);
+                let volume = self.controls.settings().stream_volume;
+                self.playback.mixer.lock().unwrap().reset_slot(slot, volume);
             }
         }
         Ok(())
@@ -492,7 +491,15 @@ impl Connection {
         sharing.push(screen);
         if let Some(sound) = share.sound {
             let samples = SoundSink::new(outgoing.samples.clone());
-            sharing.push(sound.start(samples)?);
+            match sound.start(samples) {
+                Ok(sound) => sharing.push(sound),
+                // Better a silent stream than none.
+                Err(err) => {
+                    let why = format!("Your screen is shared without sound: {err:#}");
+                    log::warn!("{why}");
+                    let _ = self.updates.send(Update::ShareSilent(why));
+                }
+            }
         }
         Ok(())
     }
@@ -797,8 +804,11 @@ fn is_relayed_h264(format: &str) -> bool {
             .is_some_and(|id| id.len() == 6 && id[..4].eq_ignore_ascii_case(H264_PROFILE))
 }
 
-fn volume(volumes: &std::collections::HashMap<UserId, f32>, user: UserId) -> f32 {
-    volumes.get(&user).copied().unwrap_or(1.0)
+fn volume(settings: &VoiceSettings, kind: TrackKind, user: UserId) -> f32 {
+    match kind {
+        TrackKind::Voice => settings.volumes.get(&user).copied().unwrap_or(1.0),
+        TrackKind::Screen | TrackKind::ScreenSound => settings.stream_volume,
+    }
 }
 
 /// The server's own idea of its address is a placeholder; we know better.

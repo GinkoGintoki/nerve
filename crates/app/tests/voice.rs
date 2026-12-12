@@ -211,6 +211,10 @@ struct Person {
     chat: Chat,
     devices: FakeDevices,
     call: Option<(Call, mpsc::UnboundedReceiver<Update>)>,
+    /// What the app would show as a problem. Only a test that expects one
+    /// may have it.
+    told: Vec<String>,
+    expects_problem: bool,
 }
 
 impl Person {
@@ -227,6 +231,8 @@ impl Person {
             chat: Chat::default(),
             devices: FakeDevices::new(tone_hz),
             call: None,
+            told: Vec::new(),
+            expects_problem: false,
         };
         while person.chat.me.is_none() {
             person.step().await;
@@ -277,7 +283,8 @@ impl Person {
             update = engine => {
                 let (call, _) = self.call.as_mut().unwrap();
                 let hint = call.update(update.unwrap(), &self.gateway).expect("works");
-                assert_eq!(hint, None);
+                assert!(hint.is_none() || self.expects_problem, "{hint:?}");
+                self.told.extend(hint);
             }
         }
     }
@@ -302,12 +309,16 @@ impl Person {
     fn share(&mut self, sound: bool) {
         // Drawn first, so that takes no time away from the stream.
         std::sync::LazyLock::force(&LANDSCAPE);
-        let (call, _) = self.call.as_mut().unwrap();
-        let share = Share {
+        self.share_this(Share {
             screen: Box::new(FakeScreen),
             sound: sound.then(|| Box::new(FakeSound) as Box<dyn SoundSource>),
             quality: QUALITY,
-        };
+        });
+    }
+
+    fn share_this(&mut self, share: Share) {
+        let (call, _) = self.call.as_mut().unwrap();
+        let sound = share.sound.is_some();
         let title = "Test pattern".into();
         call.share(Some((share, StreamInfo { title, sound })), &self.gateway);
     }
@@ -794,6 +805,20 @@ async fn a_shared_screen_reaches_exactly_its_viewers() {
         "Ana doesn't hear her own screen"
     );
 
+    // Bob turns the stream down, just for himself, and up again.
+    for (volume, expected) in [(0.0, 0.0..=0.0), (1.0, 0.9..=1.0)] {
+        let settings = VoiceSettings {
+            stream_volume: volume,
+            ..plain()
+        };
+        bob.call.as_ref().unwrap().0.set_settings(settings);
+        run(&mut [&mut ana, &mut bob, &mut cat], MS(400)).await;
+        let from = Instant::now();
+        run(&mut [&mut ana, &mut bob, &mut cat], MS(400)).await;
+        let heard = bob.devices.heard(TONES[0], from);
+        assert!(expected.contains(&heard), "volume {volume}: heard {heard}");
+    }
+
     // Ana stops: everyone sees it, and Bob's pictures and sound stop.
     ana.stop_sharing();
     let stopped = |people: &[&mut Person]| people.iter().all(|p| !p.sees_stream(ana_id));
@@ -877,5 +902,198 @@ async fn the_next_stream_starts_as_well_as_the_first() {
     assert!(
         detail[1] > detail[0] * 0.5,
         "the next stream is blurry: {detail:.2?}"
+    );
+}
+
+/// Sound that can't be recorded (an old Windows, say) must not cost the
+/// stream: the picture goes out, and everyone learns that it's silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_its_sound_a_screen_is_still_shared() {
+    struct Broken;
+    impl SoundSource for Broken {
+        fn start(self: Box<Self>, _: SoundSink) -> anyhow::Result<Box<dyn Send>> {
+            anyhow::bail!("no such thing here")
+        }
+    }
+
+    let _machine = MACHINE.write().await;
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[0]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "both connected", all).await;
+
+    ana.expects_problem = true;
+    ana.share_this(Share {
+        screen: Box::new(FakeScreen),
+        sound: Some(Box::new(Broken)),
+        quality: QUALITY,
+    });
+    let ana_id = ana.id();
+    let silent = |people: &[&mut Person]| {
+        people.iter().all(|p| {
+            let people = p.chat.in_voice(p.voice_channel());
+            let ana = people.iter().find(|p| p.user.id == ana_id).unwrap();
+            ana.state.stream.as_ref().is_some_and(|s| !s.sound)
+        })
+    };
+    run_until(&mut [&mut ana, &mut bob], "marked as silent", silent).await;
+    let why = "Your screen is shared without sound: no such thing here";
+    assert_eq!(ana.told, [why]);
+
+    let seen = bob.watch(ana_id);
+    let pictured = |_: &[&mut Person]| seen.count() > 5;
+    run_until(&mut [&mut ana, &mut bob], "pictures", pictured).await;
+}
+
+/// Like a clapperboard: the picture turns white and a tone starts at the
+/// same moment, a fifth of every second. Notes when it handed them over.
+#[derive(Clone)]
+struct Clapper {
+    start: Instant,
+    white: Arc<Mutex<Vec<Instant>>>,
+    tone: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Clapper {
+    const QUALITY: Quality = Quality {
+        fps: 60,
+        ..Quality::HD_30
+    };
+
+    fn closed(&self) -> bool {
+        self.start.elapsed().as_millis() % 1000 < 200
+    }
+
+    /// Call `each` on time, with whether the clapper is closed, until the
+    /// returned guard goes; note in `log` when it closes.
+    fn run(
+        &self,
+        interval: Duration,
+        log: Arc<Mutex<Vec<Instant>>>,
+        mut each: impl FnMut(bool) + Send + 'static,
+    ) -> Box<dyn Send> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Stop(stopped.clone());
+        let clapper = self.clone();
+        std::thread::spawn(move || {
+            let (start, mut was) = (Instant::now(), true);
+            for n in 1u32.. {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let closed = clapper.closed();
+                if closed && !was {
+                    log.lock().unwrap().push(Instant::now());
+                }
+                was = closed;
+                each(closed);
+                let next = start + interval * n;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        });
+        Box::new(stop)
+    }
+}
+
+impl ScreenSource for Clapper {
+    fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
+        let interval = Duration::from_secs(1) / Self::QUALITY.fps;
+        let pictures = [0u8, 255].map(|c| vec![c; (SCREEN.0 * SCREEN.1 * 4) as usize]);
+        Ok(self.run(interval, self.white.clone(), move |closed| {
+            sink.push_bgra(&pictures[closed as usize], SCREEN.0 * 4, SCREEN.0, SCREEN.1)
+        }))
+    }
+}
+
+impl SoundSource for Clapper {
+    fn start(self: Box<Self>, sink: SoundSink) -> anyhow::Result<Box<dyn Send>> {
+        let mut n = 0;
+        Ok(self.run(MS(10), self.tone.clone(), move |closed| {
+            let volume = if closed { 12_000.0 } else { 0.0 };
+            let frame: Vec<i16> = (n..n + FRAME)
+                .flat_map(|i| {
+                    let t = i as f32 / RATE as f32;
+                    [((t * TONES[0] * std::f32::consts::TAU).sin() * volume) as i16; 2]
+                })
+                .collect();
+            n += FRAME;
+            sink.push(&frame);
+        }))
+    }
+}
+
+/// Lips and voice: how much later than its picture does a sound arrive?
+/// People notice from about 125 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn picture_and_sound_arrive_together() {
+    let _machine = MACHINE.write().await;
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[1]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[2]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "both connected", all).await;
+
+    let clapper = Clapper {
+        start: Instant::now(),
+        white: Arc::default(),
+        tone: Arc::default(),
+    };
+    ana.share_this(Share {
+        screen: Box::new(clapper.clone()),
+        sound: Some(Box::new(clapper.clone())),
+        quality: Clapper::QUALITY,
+    });
+    let ana_id = ana.id();
+    let sees = |people: &[&mut Person]| people.iter().all(|p| p.sees_stream(ana_id));
+    run_until(&mut [&mut ana, &mut bob], "the stream", sees).await;
+    let (call, _) = bob.call.as_mut().unwrap();
+    call.watch(Some(ana_id));
+    let mut pictures = call.pictures();
+    let seen_white = Arc::new(Mutex::new(Vec::new()));
+    let log = seen_white.clone();
+    tokio::spawn(async move {
+        let mut was = true;
+        while pictures.changed().await.is_ok() {
+            if let Some(picture) = pictures.borrow_and_update().clone() {
+                let white = picture.take().get(1).is_some_and(|green| *green > 128);
+                if white && !was {
+                    log.lock().unwrap().push(Instant::now());
+                }
+                was = white;
+            }
+        }
+    });
+    run(&mut [&mut ana, &mut bob], MS(2500)).await;
+    let from = Instant::now();
+    run(&mut [&mut ana, &mut bob], MS(6000)).await;
+
+    // From handing it over to seeing and hearing it, in ms, for each clap.
+    let delays = |sent: &Mutex<Vec<Instant>>, arrived: &dyn Fn(Instant) -> Option<Instant>| {
+        let sent = sent.lock().unwrap();
+        let mut ms: Vec<_> = sent
+            .iter()
+            .filter(|at| **at >= from)
+            .filter_map(|at| Some((arrived(*at)? - *at).as_millis() as i64))
+            .filter(|ms| *ms < 900)
+            .collect();
+        ms.sort_unstable();
+        ms
+    };
+    let seen = delays(&clapper.white, &|at| {
+        let seen = seen_white.lock().unwrap();
+        seen.iter().find(|seen| **seen >= at).copied()
+    });
+    let heard = delays(&clapper.tone, &|at| bob.devices.first_heard(TONES[0], at));
+    println!("picture after {seen:?} ms, sound after {heard:?} ms");
+    assert!(seen.len() >= 4 && heard.len() >= 4, "claps got lost");
+    let apart = heard[heard.len() / 2] - seen[seen.len() / 2];
+    assert!(
+        (-40..=120).contains(&apart),
+        "sound {apart} ms after its picture"
     );
 }

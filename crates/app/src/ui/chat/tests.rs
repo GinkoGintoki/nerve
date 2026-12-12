@@ -8,6 +8,7 @@ use nerve_proto::{Channel, ChannelKind, Role, ServerEvent, StreamInfo, User, Voi
 
 use super::super::Globals;
 use super::ChatView;
+use super::stream::SharePanel;
 
 const ME: i64 = 1;
 const STELLA: i64 = 2;
@@ -41,7 +42,7 @@ fn in_voice(user_id: i64, stream: Option<&str>) -> VoiceState {
         deafened: false,
         stream: stream.map(|title| StreamInfo {
             title: title.into(),
-            sound: false,
+            sound: true,
         }),
     }
 }
@@ -200,4 +201,40 @@ fn the_keyboard_follows_the_stream_and_comes_back(cx: &mut TestAppContext) {
         .view
         .read_with(cx, |view, cx| view.composer.read(cx).value().to_string());
     assert_eq!(typed, "hi");
+}
+
+/// A silent stream says so, instead of leaving viewers to search for the
+/// reason in their own settings.
+#[gpui::test]
+fn viewers_get_a_volume_or_learn_that_there_is_no_sound(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    assert!(shown(cx, "stream-volume") && !shown(cx, "stream-silent"));
+
+    window.update(cx, |view, cx| {
+        let mut state = in_voice(STELLA, Some("Screen 1"));
+        state.stream.as_mut().unwrap().sound = false;
+        view.apply_event(ServerEvent::VoiceState { state }, cx);
+    });
+    assert!(shown(cx, "stream-silent") && !shown(cx, "stream-volume"));
+}
+
+#[gpui::test]
+fn the_computers_sound_is_shared_unless_switched_off(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.update(cx, |view, cx| {
+        view.voice.share_panel = Some(SharePanel::with_nothing_to_share());
+        cx.notify();
+    });
+    let on = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.voice.share_sound);
+    assert!(on(cx));
+    // It all fits into the channel list, 240 wide.
+    for part in ["share-sound", "sound-hint"] {
+        let place = cx.debug_bounds(part).expect(part);
+        assert!(f32::from(place.right()) <= 240. - 12., "{part}: {place:?}");
+    }
+    click(cx, "share-sound");
+    assert!(!on(cx));
+    click(cx, "share-sound");
+    assert!(on(cx));
 }

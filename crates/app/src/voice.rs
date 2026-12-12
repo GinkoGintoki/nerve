@@ -154,6 +154,14 @@ impl Call {
             Update::Ping { ms } => self.ping_ms = Some(ms),
             Update::Level(db) => self.level_db = db,
             Update::Problem(text) => return Ok(Some(text)),
+            Update::ShareSilent(text) => {
+                if let Some(info) = &mut self.sharing {
+                    info.sound = false;
+                    let stream = Some(info.clone());
+                    gateway.send(ClientEvent::VoiceStream { stream });
+                }
+                return Ok(Some(text));
+            }
             Update::ShareEnded(text) => {
                 self.share(None, gateway);
                 return Ok(Some(text));
