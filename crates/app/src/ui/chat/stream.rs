@@ -18,7 +18,7 @@ use gpui_component::{Disableable, Selectable};
 use nerve_app::state::InVoice;
 use nerve_proto::{StreamInfo, UserId};
 use nerve_voice::desktop::{self, Capturable, Kind};
-use nerve_voice::stream::{Picture, Pictures, Quality, Share};
+use nerve_voice::stream::{Picture, Pictures, Quality, Sending, Share};
 
 use super::super::palette;
 use super::ChatView;
@@ -116,6 +116,16 @@ const QUALITIES: [(Quality, &str); 4] = [
     (Quality::HD_30, "720p 30 fps"),
 ];
 
+/// "1440p · 60 fps · graphics card": what your viewers get, and what makes it.
+fn describe(sending: &Sending) -> String {
+    let by = if sending.on_graphics_card {
+        "graphics card"
+    } else {
+        "processor"
+    };
+    format!("{}p · {} fps · {by}", sending.height, sending.fps)
+}
+
 const SOUND_HINT: &str = if desktop::SYSTEM_PICKER {
     "Everything you hear, without the people in the call. With a window: only that program."
 } else {
@@ -159,6 +169,7 @@ impl ChatView {
             screen,
             sound,
             quality,
+            encoders: None,
         };
         call.share(Some((share, info)), gateway);
         self.voice.share_panel = None;
@@ -347,12 +358,27 @@ impl ChatView {
     /// "Share screen" / "Stop sharing", under the call buttons.
     pub(super) fn render_share_button(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.sharing() {
-            Button::new("stop-share")
-                .xsmall()
-                .danger()
-                .w_full()
-                .label("Stop sharing")
-                .on_click(cx.listener(|this, _, _, cx| this.stop_share(cx)))
+            let sending = self.voice.call.as_ref().and_then(|c| c.sending.as_ref());
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(sending.map(|sending| {
+                    div()
+                        .debug_selector(|| "sending".into())
+                        .text_xs()
+                        .text_color(palette::muted())
+                        .truncate()
+                        .child(describe(sending))
+                }))
+                .child(
+                    Button::new("stop-share")
+                        .xsmall()
+                        .danger()
+                        .w_full()
+                        .label("Stop sharing")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_share(cx))),
+                )
                 .into_any_element()
         } else {
             let connected = self.voice.call.as_ref().is_some_and(|c| c.connected);
@@ -608,5 +634,23 @@ impl ChatView {
                 )
                 .child(div().flex_1().min_h_0().child(watching.view.clone())),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharers_see_what_their_viewers_get() {
+        let mut sending = Sending {
+            width: 2560,
+            height: 1440,
+            fps: 59,
+            on_graphics_card: true,
+        };
+        assert_eq!(describe(&sending), "1440p · 59 fps · graphics card");
+        sending.on_graphics_card = false;
+        assert_eq!(describe(&sending), "1440p · 59 fps · processor");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nerve-capture"
-description = "What the computer plays and shows, where WebRTC can't record it"
+description = "Recording and encoding what the computer plays and shows, where WebRTC can't"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,14 @@ log = "0.4.35"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28.0"
+windows = { version = "0.62.2", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = { version = "12.0.0", features = ["macos_14_0"] }

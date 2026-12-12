@@ -35,8 +35,8 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never forgets
   elements that went away; use `shown()`. A watched stream replaces the text channel and members;
   keys only reach the window while something focused is drawn (`stream_focus`).
-- The app logs warnings/errors to stderr (env_logger; `RUST_LOG=info` for more). GPUI reports GPU
-  and windowing trouble only through this log.
+- The app logs to stderr and `nerve.log` in its config folder (`logging.rs`; `RUST_LOG` changes
+  how much). GPUI reports GPU and windowing trouble only through this log.
 - Linux smoke test under Xvfb (CI): GPUI's X11 frame loop starts only after an X event wakes it (no
   window manager there), and the Composite extension makes its window screenshot black. CI runs
   Xvfb with `-extension Composite` and nudges the mouse with xdotool.
@@ -121,9 +121,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   so far, but give the stereo Opus its own payload type if a libwebrtc update rejects it.
 - The macOS libwebrtc build has no FFmpeg H.264 decoder (VideoToolbox decodes); Linux CI decodes
   fine, and the owner watched a Mac's 1080p60 stream on Windows.
-- Windows: this libwebrtc build has only software video encoders there. Plan: Media Foundation
-  hardware H.264 encoder fed through `NativeVideoSource::new_encoded` (passthrough encoder, which
-  also reports keyframe requests and target bitrate).
+- Windows: this libwebrtc build has only software video encoders there. `nerve_capture::encoder`
+  drives the graphics card through Media Foundation, and `crates/voice/src/encoder.rs` hands the
+  finished pictures to WebRTC (`NativeVideoSource::new_encoded`, backend `PreEncoded`) and passes
+  back its wishes (full picture, bitrate). If there's no such encoder, or it breaks mid-stream,
+  `Connection::switch_outgoing` gives the section a raw source again: new track *and* encoder
+  backend, never `Auto` (WebRTC then keeps the pass-through and drops everything).
+- `NERVE_VIDEO_ENCODER=windows` takes Windows' own encoder (processor) through that whole path:
+  that's how CI, which has no graphics card, can run it. It does *not* cover the event-driven part
+  of `encoder/windows.rs`, which only graphics cards use. Tests on all systems use a pretended card
+  that plays `crates/app/tests/clip.h264` (`Share.encoders`).
+- `mfplat.dll` is loaded by hand: European "N" editions of Windows lack it, and the app wouldn't
+  start there if it were linked (CI looks for it in nerve.exe).
+- The line over "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`).
+  Ask the owner for that line, and for `nerve.log` (next to `session.json`; `logging.rs`).
 
 ## Computer sound (crates/capture: all system interfaces that WebRTC's capturer lacks)
 - Rule: viewers hear everything the sharer hears, except Nerve itself (or they'd hear themselves).

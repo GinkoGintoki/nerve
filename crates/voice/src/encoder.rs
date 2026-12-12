@@ -1,0 +1,325 @@
+//! Encoding the shared picture outside of WebRTC.
+//!
+//! On Windows WebRTC only knows how to encode on the processor. There
+//! [`nerve_capture::encoder`] has the graphics card do it, and WebRTC just
+//! sends the finished pictures. [`Own`] sits between the two: it passes on
+//! WebRTC's wishes (a full picture, another bitrate) and opens the encoder
+//! again when the shared window changes its size.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use libwebrtc::native::yuv_helper;
+use libwebrtc::video_frame::{
+    EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame, FrameMetadata, I420Buffer, VideoBuffer,
+};
+use libwebrtc::video_source::VideoResolution;
+use libwebrtc::video_source::native::NativeVideoSource;
+pub use nerve_capture::encoder::{Encoded, Event, Fill, Format, OnEvent};
+use nerve_capture::encoder::{Encoder, Kind, find};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::stream::{Quality, wall_clock_us};
+
+/// While a window is being resized, every picture has another size. Opening
+/// the encoder takes too long to do it each time, so wait for the last one.
+const SETTLED: Duration = Duration::from_millis(250);
+/// WebRTC adjusts the bitrate many times a second, mostly by very little.
+const WORTH_CHANGING: f64 = 0.05;
+
+/// A kind of encoder that can be opened. The real ones are found by
+/// themselves; tests bring a pretended one.
+pub trait Encoders: Send + Sync {
+    /// For the log.
+    fn name(&self) -> &str;
+    fn on_graphics_card(&self) -> bool;
+    fn open(&self, format: Format, on_event: OnEvent) -> anyhow::Result<Box<dyn Encode>>;
+}
+
+/// An open encoder, until dropped.
+pub trait Encode: Send {
+    /// Encode a picture, as a full one if a viewer needs it.
+    fn encode(&self, picture: Fill, time_us: i64, full: bool);
+    fn set_bitrate(&self, bitrate: u32);
+}
+
+/// An encoder of this computer, outside WebRTC.
+struct System {
+    kind: Kind,
+    name: String,
+}
+
+impl Encoders for System {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn on_graphics_card(&self) -> bool {
+        self.kind == Kind::GraphicsCard
+    }
+
+    fn open(&self, format: Format, on_event: OnEvent) -> anyhow::Result<Box<dyn Encode>> {
+        let encoder = Encoder::open(self.kind, &self.name, format, on_event)?;
+        Ok(Box::new(encoder))
+    }
+}
+
+impl Encode for Encoder {
+    fn encode(&self, picture: Fill, time_us: i64, full: bool) {
+        Encoder::encode(self, picture, time_us, full);
+    }
+
+    fn set_bitrate(&self, bitrate: u32) {
+        Encoder::set_bitrate(self, bitrate);
+    }
+}
+
+/// What was found for a quality, so that only the first share has to look.
+static FOUND: Mutex<Vec<(Quality, Option<String>)>> = Mutex::new(Vec::new());
+
+/// The encoder to use instead of WebRTC's, if there is one that works.
+/// `webrtc_can`: WebRTC itself reaches the graphics card. Takes a moment.
+pub(crate) fn choose(webrtc_can: bool, quality: Quality) -> Option<Arc<dyn Encoders>> {
+    let kind = match std::env::var("NERVE_VIDEO_ENCODER").as_deref() {
+        Ok("software") => return None,
+        // For checks: Windows' own encoder, which needs no graphics card.
+        Ok("windows") => Kind::Processor,
+        _ if webrtc_can => return None,
+        _ => Kind::GraphicsCard,
+    };
+    let mut found = FOUND.lock().unwrap();
+    let known = found.iter().find(|f| f.0 == quality).map(|f| f.1.clone());
+    let name = known.unwrap_or_else(|| {
+        // The usual shape; a window's own size is tried when it's opened.
+        let format = Format {
+            width: (quality.max_height * 16 / 9) & !1,
+            height: quality.max_height,
+            fps: quality.fps,
+            bitrate: quality.max_bitrate as u32,
+        };
+        let name = match find(kind, format) {
+            Ok(name) => {
+                log::info!("{quality:?} will be encoded by {name}");
+                Some(name)
+            }
+            Err(err) => {
+                log::info!("{quality:?} will be encoded by the processor: {err:#}");
+                None
+            }
+        };
+        found.push((quality, name.clone()));
+        name
+    });
+    Some(Arc::new(System { kind, name: name? }))
+}
+
+/// It failed while in use. Maybe only this once (a window of an odd size, a
+/// driver being updated), so the next share tries it out again.
+pub(crate) fn forget(quality: Quality) {
+    FOUND.lock().unwrap().retain(|f| f.0 != quality);
+}
+
+/// Encodes one shared screen and hands the result to WebRTC.
+pub(crate) struct Own {
+    encoders: Arc<dyn Encoders>,
+    /// Leads to WebRTC's sending section.
+    finished: NativeVideoSource,
+    fps: u32,
+    bitrate: u32,
+    open: Option<(Format, Box<dyn Encode>)>,
+    /// Goes up with each opened encoder: pictures that an older one still
+    /// had in the works don't fit the new one's.
+    current: Arc<Mutex<u32>>,
+    /// Pictures started to come in this size, and when.
+    resized: Option<((u32, u32), Instant)>,
+    /// When the stream's clock started.
+    started_us: u64,
+    /// Told once why nothing can be encoded any more.
+    broken: UnboundedSender<String>,
+    is_broken: bool,
+}
+
+impl Own {
+    pub fn new(
+        encoders: Arc<dyn Encoders>,
+        finished: NativeVideoSource,
+        quality: Quality,
+        broken: UnboundedSender<String>,
+    ) -> Self {
+        Self {
+            encoders,
+            finished,
+            fps: quality.fps,
+            bitrate: quality.max_bitrate as u32,
+            open: None,
+            current: Arc::default(),
+            resized: None,
+            started_us: wall_clock_us(),
+            broken,
+            is_broken: false,
+        }
+    }
+
+    /// `time_us` counts from when the stream started.
+    pub fn push(&mut self, picture: I420Buffer, time_us: i64) {
+        if self.is_broken || !self.fits((picture.width(), picture.height())) {
+            return;
+        }
+        let Some((_, encoder)) = &self.open else {
+            return;
+        };
+        if let Some(wish) = self.finished.take_rate_control_request() {
+            let wish = wish.target_bitrate_bps as u32;
+            let change = (wish as f64 / self.bitrate as f64 - 1.0).abs();
+            // Nothing at all means: the stream is paused.
+            if wish > 0 && change > WORTH_CHANGING {
+                self.bitrate = wish;
+                encoder.set_bitrate(wish);
+            }
+        }
+        let full = self.finished.take_keyframe_request();
+        let fill = Box::new(move |out: &mut [u8]| to_nv12(&picture, out));
+        encoder.encode(fill, time_us, full);
+    }
+
+    /// Whether the encoder takes pictures of this size, after opening it
+    /// again if need be.
+    fn fits(&mut self, size: (u32, u32)) -> bool {
+        let opened = self.open.as_ref().map(|(f, _)| (f.width, f.height));
+        if opened == Some(size) {
+            self.resized = None;
+            return true;
+        }
+        if opened.is_some() {
+            match self.resized {
+                Some((seen, since)) if seen == size => {
+                    if since.elapsed() < SETTLED {
+                        return false;
+                    }
+                }
+                _ => {
+                    self.resized = Some((size, Instant::now()));
+                    return false;
+                }
+            }
+        }
+        self.resized = None;
+        if let Err(err) = self.reopen(size) {
+            self.is_broken = true;
+            let _ = self.broken.send(format!("{err:#}"));
+            return false;
+        }
+        true
+    }
+
+    fn reopen(&mut self, (width, height): (u32, u32)) -> anyhow::Result<()> {
+        // First: some graphics cards encode only a few streams at a time.
+        self.open = None;
+        let mine = {
+            let mut current = self.current.lock().unwrap();
+            *current += 1;
+            *current
+        };
+        let format = Format {
+            width,
+            height,
+            fps: self.fps,
+            bitrate: self.bitrate,
+        };
+        let current = self.current.clone();
+        let (finished, broken) = (self.finished.clone(), self.broken.clone());
+        let started_us = self.started_us;
+        let on_event = move |event| {
+            // Held while sending, so that no newer encoder comes in between.
+            let current = current.lock().unwrap();
+            if *current != mine {
+                return;
+            }
+            match event {
+                Event::Picture(picture) => send(&finished, &picture, (width, height), started_us),
+                Event::Failed(why) => drop(broken.send(why)),
+            }
+        };
+        let encoder = self.encoders.open(format, Box::new(on_event))?;
+        log::info!("{} encodes {format:?}", self.encoders.name());
+        self.open = Some((format, encoder));
+        Ok(())
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        *self.current.lock().unwrap() += 1;
+    }
+}
+
+fn send(to: &NativeVideoSource, picture: &Encoded, (width, height): (u32, u32), started_us: u64) {
+    to.capture_encoded_frame(&EncodedVideoFrame {
+        codec: EncodedVideoCodec::H264,
+        payload: &picture.data,
+        timestamp_us: picture.time_us,
+        frame_type: if picture.full {
+            EncodedFrameType::Key
+        } else {
+            EncodedFrameType::Delta
+        },
+        resolution: VideoResolution { width, height },
+        // Travels with the frame, so viewers can measure the delay.
+        frame_metadata: Some(FrameMetadata {
+            user_timestamp: Some(started_us.saturating_add_signed(picture.time_us)),
+            frame_id: None,
+            user_data: None,
+        }),
+    });
+}
+
+/// Into the format that graphics cards take: the same, but with both colors
+/// side by side.
+fn to_nv12(picture: &I420Buffer, out: &mut [u8]) {
+    let (width, height) = (picture.width(), picture.height());
+    let (y, u, v) = picture.data();
+    let (sy, su, sv) = picture.strides();
+    let (out_y, out_uv) = out.split_at_mut((width * height) as usize);
+    yuv_helper::i420_to_nv12(
+        y,
+        sy,
+        u,
+        su,
+        v,
+        sv,
+        out_y,
+        width,
+        out_uv,
+        width,
+        width as i32,
+        height as i32,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors_end_up_where_graphics_cards_expect_them() {
+        // Wider inside than the picture, as WebRTC's buffers may be.
+        let mut picture = I420Buffer::with_strides(6, 4, 16, 8, 8);
+        let (y, u, v) = picture.data_mut();
+        for (plane, stride, start) in [(y, 16, 0), (u, 8, 100), (v, 8, 200)] {
+            for (n, value) in plane.iter_mut().enumerate() {
+                *value = start + (n / stride * 10 + n % stride) as u8;
+            }
+        }
+        let mut out = [0; 6 * 4 * 3 / 2];
+        to_nv12(&picture, &mut out);
+        let expected = [
+            [0, 1, 2, 3, 4, 5],
+            [10, 11, 12, 13, 14, 15],
+            [20, 21, 22, 23, 24, 25],
+            [30, 31, 32, 33, 34, 35],
+            [100, 200, 101, 201, 102, 202],
+            [110, 210, 111, 211, 112, 212],
+        ];
+        assert_eq!(out, *expected.as_flattened());
+    }
+}

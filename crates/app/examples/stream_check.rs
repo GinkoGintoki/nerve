@@ -339,8 +339,15 @@ async fn main() -> anyhow::Result<()> {
     let invite = nerve_server::owner_invite_if_needed(&db)
         .await?
         .expect("a new server");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?.to_string();
+    // On Windows WebRTC only reaches a server on the same computer at its
+    // network address.
+    let listen = if cfg!(windows) {
+        "0.0.0.0:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let address = format!("127.0.0.1:{}", listener.local_addr()?.port());
     let forever = std::future::pending::<()>();
     tokio::spawn(nerve_server::serve(listener, AppState::new(db), forever));
     let api = Api::new(&address)?;
@@ -359,6 +366,7 @@ async fn main() -> anyhow::Result<()> {
         screen: Box::new(pictures),
         sound: None,
         quality,
+        encoders: None,
     };
     let info = StreamInfo {
         title: "Test".into(),

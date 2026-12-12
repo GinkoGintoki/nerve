@@ -1,8 +1,12 @@
 //! What the computer plays and shows, where WebRTC's own capture falls short:
 //! it records no sound at all, and on macOS the picture and its sound come
-//! from one place.
+//! from one place. Also encodes pictures on Windows' graphics cards, which
+//! WebRTC doesn't do.
 
 mod blocks;
+pub mod encoder;
+#[cfg(any(windows, test))]
+mod h264;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

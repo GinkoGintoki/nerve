@@ -9,6 +9,7 @@
 //! person to join is heard on their section, and sharing again uses the same
 //! outgoing sections.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use futures_util::{FutureExt, StreamExt};
 use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_stream::native::NativeAudioStream;
-use libwebrtc::native::packet_trailer;
+use libwebrtc::native::packet_trailer::{self, PacketTrailerHandler};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::prelude::*;
 use libwebrtc::rtp_parameters::DegradationPreference;
@@ -33,8 +34,9 @@ use nerve_proto::{OutgoingTrack, TrackKind, UserId, VoiceTrack};
 use tokio::sync::{mpsc, watch};
 
 use crate::devices::Playback;
+use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
-use crate::stream::{FrameSink, Picture, Quality, Share, SoundSink, wall_clock_us};
+use crate::stream::{FrameSink, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us};
 use crate::{Controls, RATE, Update, VoiceSettings};
 
 /// Discord's default quality. Opus at this rate is close to transparent for
@@ -74,10 +76,21 @@ struct Section {
 struct Outgoing {
     picture: RtpTransceiver,
     sound: RtpTransceiver,
+    /// Where pictures go in: raw ones, or encoded ones if `finished`.
     frames: NativeVideoSource,
+    finished: bool,
+    /// Writes into each picture when it was captured.
+    trailer: PacketTrailerHandler,
     samples: NativeAudioSource,
-    /// Encoded by the graphics card, not in software.
-    hardware: bool,
+}
+
+/// What is needed to carry on when an encoder of ours breaks.
+struct Encoding {
+    way: Arc<Mutex<Way>>,
+    quality: Quality,
+    /// Why ours broke, when it did.
+    broken: mpsc::UnboundedReceiver<String>,
+    on_graphics_card: bool,
 }
 
 pub struct Connection {
@@ -87,6 +100,9 @@ pub struct Connection {
     voice: RtpTransceiver,
     microphone: NativeAudioSource,
     outgoing: Option<Outgoing>,
+    /// WebRTC's own encoder for screens is the graphics card's.
+    hardware: bool,
+    encoding: Option<Encoding>,
     /// Screen and sound capture while sharing; dropping them stops it.
     sharing: Mutex<Vec<Box<dyn Send>>>,
     watching: Option<UserId>,
@@ -119,6 +135,7 @@ impl Connection {
         // Show each picture as soon as it's decoded: for a live stream, low
         // delay beats perfectly even pacing.
         let factory = PeerConnectionFactory::with_zero_playout_delay();
+        let hardware = has_hardware_encoder(&factory);
         let pc = factory
             .create_peer_connection(RtcConfiguration::default())
             .map_err(|e| anyhow!("creating the voice connection: {e:?}"))?;
@@ -151,6 +168,8 @@ impl Connection {
             voice,
             microphone,
             outgoing: None,
+            hardware,
+            encoding: None,
             sharing: Mutex::default(),
             watching: None,
             pictures,
@@ -177,6 +196,12 @@ impl Connection {
         let mut stats = tokio::time::interval(STATS_EVERY);
         let mut room = tokio::time::interval(room::CHECK_EVERY);
         loop {
+            let broken = async {
+                match &mut self.encoding {
+                    Some(encoding) => encoding.broken.recv().await,
+                    None => None,
+                }
+            };
             let result = tokio::select! {
                 command = commands.recv() => match command {
                     Some(command) => self.command(command).await,
@@ -186,6 +211,7 @@ impl Connection {
                     self.state_changed(state);
                     Ok(())
                 }
+                Some(why) = broken => self.encoder_broke(&why),
                 _ = stats.tick() => {
                     self.report_ping().await;
                     Ok(())
@@ -222,11 +248,21 @@ impl Connection {
             Command::Share(share) => {
                 self.stop_sharing();
                 if let Some(share) = share {
+                    let (webrtc_can, quality) = (self.hardware, share.quality);
+                    let own = match share.encoders.clone() {
+                        Some(given) => Some(given),
+                        // Tries them out, which takes a moment.
+                        None => tokio::task::spawn_blocking(move || {
+                            encoder::choose(webrtc_can, quality)
+                        })
+                        .await
+                        .unwrap_or(None),
+                    };
                     if self.outgoing.is_none() {
-                        self.add_outgoing()?;
+                        self.add_outgoing(own.is_some())?;
                         self.outdated = true;
                     }
-                    if let Err(err) = self.start_sharing(share) {
+                    if let Err(err) = self.start_sharing(share, own) {
                         self.stop_sharing();
                         let message = format!("Sharing didn't start: {err:#}");
                         let _ = self.updates.send(Update::Problem(message));
@@ -380,24 +416,39 @@ impl Connection {
         Ok(self.sections.len() - 1)
     }
 
-    /// The sections a screen goes out on; made once, kept while connected.
-    fn add_outgoing(&mut self) -> anyhow::Result<()> {
-        let quality = Quality::FULL_HD_60;
+    /// Where WebRTC takes the shared pictures from: raw ones, or `finished`
+    /// ones that our own encoder made.
+    fn picture_source(&self, finished: bool) -> NativeVideoSource {
+        // Adapts to the size of the pictures it gets; this is a first guess.
+        let size = VideoResolution {
+            width: 1920,
+            height: 1080,
+        };
+        if finished {
+            return NativeVideoSource::new_encoded(size);
+        }
         // The second argument says "this is a screen". The software encoder
         // (OpenH264) then takes every big movement for a new page: it sends
         // a full picture and skips the next ones to make up for it, so games
         // and videos arrive at 4 pictures a second instead of 30. Graphics
         // cards have no such mode, but WebRTC holds back the start of what
         // isn't a screen.
-        let hardware = has_hardware_encoder(&self.factory);
-        // Adapts to the size of the pictures it gets; this is a first guess.
-        let frames = NativeVideoSource::new(
-            VideoResolution {
-                width: 1920,
-                height: quality.max_height,
-            },
-            hardware,
-        );
+        NativeVideoSource::new(size, self.hardware)
+    }
+
+    /// What WebRTC does with the pictures of that source.
+    fn encoder_backend(&self, finished: bool) -> VideoEncoderBackend {
+        match (finished, self.hardware) {
+            (true, _) => VideoEncoderBackend::PreEncoded,
+            (false, true) => VideoEncoderBackend::Hardware,
+            (false, false) => VideoEncoderBackend::Software,
+        }
+    }
+
+    /// The sections a screen goes out on; made once, kept while connected.
+    fn add_outgoing(&mut self, finished: bool) -> anyhow::Result<()> {
+        let quality = Quality::FULL_HD_60;
+        let frames = self.picture_source(finished);
         let track = self.factory.create_video_track("screen", frames.clone());
         let picture = self
             .pc
@@ -416,13 +467,14 @@ impl Connection {
             .map_err(|e| anyhow!("adding the screen: {e:?}"))?;
         only_h264(&self.factory, &picture, true)?;
         let sender = picture.sender();
-        if !hardware {
-            sender.set_video_encoder_backend(VideoEncoderBackend::Software);
+        // WebRTC picks the graphics card by itself if it can.
+        if finished || !self.hardware {
+            sender.set_video_encoder_backend(self.encoder_backend(finished));
         }
         // Each frame carries its capture time, for measuring the delay.
         let trailer = packet_trailer::create_sender_handler(&self.factory, &sender);
         trailer.set_enabled(true);
-        frames.set_packet_trailer_handler(trailer);
+        frames.set_packet_trailer_handler(trailer.clone());
 
         let samples = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 2, 0);
         let track = self
@@ -447,31 +499,60 @@ impl Connection {
             picture,
             sound,
             frames,
+            finished,
+            trailer,
             samples,
-            hardware,
         });
         Ok(())
     }
 
-    fn start_sharing(&mut self, share: Share) -> anyhow::Result<()> {
+    /// Have WebRTC send `finished` pictures from now on, or encode raw ones.
+    fn switch_outgoing(&mut self, finished: bool) -> anyhow::Result<NativeVideoSource> {
         let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
-        let quality = share.quality;
-        let sender = outgoing.picture.sender();
-        let mut params = sender.parameters();
-        // Left to choose, WebRTC shrinks what the software encoder sends to
-        // 540p at 20 fps as soon as a lot moves.
-        params.set_degradation_preference(if outgoing.hardware {
-            DegradationPreference::Balanced
-        } else {
-            DegradationPreference::MaintainFramerateAndResolution
-        });
-        for encoding in &mut params.encodings {
-            encoding.max_bitrate = Some(quality.max_bitrate);
-            encoding.max_framerate = Some(quality.fps as f64);
+        if outgoing.finished == finished {
+            return Ok(outgoing.frames.clone());
         }
+        let frames = self.picture_source(finished);
+        frames.set_packet_trailer_handler(outgoing.trailer.clone());
+        let track = self.factory.create_video_track("screen", frames.clone());
+        let sender = outgoing.picture.sender();
         sender
-            .set_parameters(params)
-            .map_err(|e| anyhow!("picture quality: {e:?}"))?;
+            .set_track(Some(MediaStreamTrack::Video(track)))
+            .map_err(|e| anyhow!("changing the encoder: {e:?}"))?;
+        sender.set_video_encoder_backend(self.encoder_backend(finished));
+        if let Some(outgoing) = &mut self.outgoing {
+            (outgoing.frames, outgoing.finished) = (frames.clone(), finished);
+        }
+        Ok(frames)
+    }
+
+    /// Our encoder gave up while sharing: WebRTC's takes over.
+    fn encoder_broke(&mut self, why: &str) -> anyhow::Result<()> {
+        log::warn!("the encoder broke, WebRTC's takes over: {why}");
+        let Some(encoding) = &self.encoding else {
+            return Ok(());
+        };
+        let (way, quality) = (encoding.way.clone(), encoding.quality);
+        encoder::forget(quality);
+        *way.lock().unwrap() = Way::Closed;
+        let frames = self.switch_outgoing(false)?;
+        self.adapt_to(quality, false)?;
+        *way.lock().unwrap() = Way::WebRtc(frames);
+        if let Some(encoding) = &mut self.encoding {
+            encoding.on_graphics_card = self.hardware;
+        }
+        Ok(())
+    }
+
+    fn start_sharing(
+        &mut self,
+        share: Share,
+        own: Option<Arc<dyn Encoders>>,
+    ) -> anyhow::Result<()> {
+        let quality = share.quality;
+        let finished = own.is_some();
+        let frames = self.switch_outgoing(finished)?;
+        self.adapt_to(quality, finished)?;
 
         let needs = quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
         // Assume the best at first: the encoder takes seconds to get over a
@@ -485,8 +566,21 @@ impl Connection {
             .map_err(|e| anyhow!("bitrate: {e:?}"))?;
         self.room = Some(Room::new(needs, Instant::now()));
 
-        let frames = FrameSink::new(outgoing.frames.clone(), quality, self.updates.clone());
-        let screen = share.screen.start(frames)?;
+        let (tell_broken, broken) = mpsc::unbounded_channel();
+        let on_graphics_card = own.as_ref().map_or(self.hardware, |o| o.on_graphics_card());
+        let way = Arc::new(Mutex::new(match own {
+            Some(encoders) => Way::Own(Own::new(encoders, frames, quality, tell_broken)),
+            None => Way::WebRtc(frames),
+        }));
+        let sink = FrameSink::new(way.clone(), quality, self.updates.clone());
+        self.encoding = Some(Encoding {
+            way,
+            quality,
+            broken,
+            on_graphics_card,
+        });
+        let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
+        let screen = share.screen.start(sink)?;
         let mut sharing = self.sharing.lock().unwrap();
         sharing.push(screen);
         if let Some(sound) = share.sound {
@@ -504,11 +598,37 @@ impl Connection {
         Ok(())
     }
 
+    /// The most that WebRTC may send, and what to give up first when the
+    /// network or the encoder can't take it.
+    fn adapt_to(&self, quality: Quality, finished: bool) -> anyhow::Result<()> {
+        let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
+        let sender = outgoing.picture.sender();
+        let mut params = sender.parameters();
+        // Left to choose, WebRTC shrinks what the software encoder sends to
+        // 540p at 20 fps as soon as a lot moves.
+        params.set_degradation_preference(if self.hardware && !finished {
+            DegradationPreference::Balanced
+        } else {
+            DegradationPreference::MaintainFramerateAndResolution
+        });
+        for encoding in &mut params.encodings {
+            encoding.max_bitrate = Some(quality.max_bitrate);
+            encoding.max_framerate = Some(quality.fps as f64);
+        }
+        sender
+            .set_parameters(params)
+            .map_err(|e| anyhow!("picture quality: {e:?}"))?;
+        Ok(())
+    }
+
     fn stop_sharing(&mut self) {
         self.room = None;
         // Taken out first: the capture threads stop while being dropped.
         let running = std::mem::take(&mut *self.sharing.lock().unwrap());
         drop(running);
+        if let Some(encoding) = self.encoding.take() {
+            *encoding.way.lock().unwrap() = Way::Closed;
+        }
     }
 
     async fn offer_if_needed(&mut self) -> anyhow::Result<()> {
@@ -581,15 +701,22 @@ impl Connection {
         if self.found_server {
             return Ok(());
         }
-        let addresses: Vec<_> = tokio::net::lookup_host((self.host.as_str(), port))
+        let mut addresses: Vec<_> = tokio::net::lookup_host((self.host.as_str(), port))
             .await
             .with_context(|| format!("finding {}", self.host))?
+            .map(|address| address.ip())
             .collect();
+        // WebRTC sends from this computer's network address, and Windows
+        // delivers nothing from there to 127.0.0.1. A server here that
+        // listens on every address also hears us at the network one.
+        if cfg!(windows) && addresses.iter().any(|ip| ip.is_loopback()) {
+            addresses.extend(network_address());
+        }
         for (n, address) in addresses.iter().enumerate() {
             let line = format!(
                 "candidate:{n} 1 udp {} {} {port} typ host",
                 2_130_706_431 - n,
-                address.ip()
+                address
             );
             let candidate = IceCandidate::parse("0", 0, &line)
                 .map_err(|e| anyhow!("server address {address}: {e:?}"))?;
@@ -659,20 +786,30 @@ impl Connection {
         }
         for s in &stats {
             match s {
-                RtcStats::OutboundRtp(o) if o.stream.kind == "video" => log::info!(
-                    "screen sent: {}x{} {:.0} fps, {} frames ({} full), target {:.0} kbps, \
+                RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
+                    if let Some(encoding) = &self.encoding {
+                        let _ = self.updates.send(Update::ShareSending(Sending {
+                            width: o.outbound.frame_width,
+                            height: o.outbound.frame_height,
+                            fps: o.outbound.frames_per_second.round() as u32,
+                            on_graphics_card: encoding.on_graphics_card,
+                        }));
+                    }
+                    log::info!(
+                        "screen sent: {}x{} {:.0} fps, {} frames ({} full), target {:.0} kbps, \
                      limited by {:?}, encoder {}, {} lost-packet and {} full-picture requests",
-                    o.outbound.frame_width,
-                    o.outbound.frame_height,
-                    o.outbound.frames_per_second,
-                    o.outbound.frames_encoded,
-                    o.outbound.key_frames_encoded,
-                    o.outbound.target_bitrate / 1000.0,
-                    o.outbound.quality_limitation_reason,
-                    o.outbound.encoder_implementation,
-                    o.outbound.nack_count,
-                    o.outbound.pli_count,
-                ),
+                        o.outbound.frame_width,
+                        o.outbound.frame_height,
+                        o.outbound.frames_per_second,
+                        o.outbound.frames_encoded,
+                        o.outbound.key_frames_encoded,
+                        o.outbound.target_bitrate / 1000.0,
+                        o.outbound.quality_limitation_reason,
+                        o.outbound.encoder_implementation,
+                        o.outbound.nack_count,
+                        o.outbound.pli_count,
+                    )
+                }
                 RtcStats::InboundRtp(i) if i.stream.kind == "video" => log::info!(
                     "screen received: {}x{} {:.0} fps, {} decoded ({} full), {} dropped, \
                      {} freezes, {} packets lost, {} lost-packet and {} full-picture requests",
@@ -750,6 +887,15 @@ fn only_opus(factory: &PeerConnectionFactory, section: &RtpTransceiver) -> anyho
     section
         .set_codec_preferences(opus)
         .map_err(|e| anyhow!("choosing the Opus codec: {e:?}"))
+}
+
+/// Where other computers on the same network find this one.
+fn network_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // Sends nothing, only picks the way out (the address is a documentation
+    // example).
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 /// Whether the graphics card can encode the shared picture, as WebRTC's own

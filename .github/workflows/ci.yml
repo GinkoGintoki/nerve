@@ -136,6 +136,21 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo run --release -p nerve-voice --example capture_check
 
+      # There's no graphics card, so this is Windows' own encoder, through the
+      # same code. The program is a download of its own: on a friend's PC it
+      # tells what the graphics card can do.
+      - name: Encoder check (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: |
+          cargo build --release -p nerve-capture --example encoder_check
+          .\target\release\examples\encoder_check.exe processor
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: nerve-encoder-check-windows-x64
+          path: target/release/examples/encoder_check.exe
+
       # Picture and sound come together on macOS. launchd starts the other
       # program: to macOS, whatever this shell starts is all one program, and
       # leaving out our own sound would leave out both.
@@ -201,6 +216,11 @@ jobs:
         run: |
           mkdir -p dist/app dist/server
           if [ "$RUNNER_OS" = Windows ]; then
+            # Not there on some European Windows ("N" editions), where the
+            # app then wouldn't start at all: it must only be loaded by hand.
+            if grep -aqi "mfplat\.dll" target/release/nerve.exe; then
+              echo "nerve.exe needs mfplat.dll to start"; exit 1
+            fi
             cp target/release/nerve.exe dist/app/
             cp target/release/nerve-server.exe dist/server/
           else

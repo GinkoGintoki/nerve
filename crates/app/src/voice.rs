@@ -2,7 +2,7 @@
 
 use nerve_proto::{ChannelId, ClientEvent, ServerEvent, StreamInfo, UserId, VoiceEnd};
 use nerve_voice::devices::AudioIo;
-use nerve_voice::stream::{Pictures, Share};
+use nerve_voice::stream::{Pictures, Sending, Share};
 use nerve_voice::{Engine, Update, VoiceSettings};
 use tokio::sync::mpsc;
 
@@ -49,6 +49,8 @@ pub struct Call {
     pub level_db: f32,
     /// What I share, if anything.
     pub sharing: Option<StreamInfo>,
+    /// How that goes out, once it does.
+    pub sending: Option<Sending>,
     /// Whose shared screen I watch.
     pub watching: Option<UserId>,
 }
@@ -82,6 +84,7 @@ impl Call {
             ping_ms: None,
             level_db: -100.0,
             sharing: None,
+            sending: None,
             watching: None,
         };
         Ok((call, updates))
@@ -105,6 +108,7 @@ impl Call {
         let (share, info) = share.unzip();
         self.engine.share(share);
         self.sharing = info.clone();
+        self.sending = None;
         gateway.send(ClientEvent::VoiceStream { stream: info });
     }
 
@@ -161,6 +165,11 @@ impl Call {
                     gateway.send(ClientEvent::VoiceStream { stream });
                 }
                 return Ok(Some(text));
+            }
+            Update::ShareSending(sending) => {
+                if self.sharing.is_some() && sending.fps > 0 {
+                    self.sending = Some(sending);
+                }
             }
             Update::ShareEnded(text) => {
                 self.share(None, gateway);

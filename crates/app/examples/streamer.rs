@@ -185,8 +185,7 @@ async fn main() -> anyhow::Result<()> {
                         let share = Share {
                             screen: Box::new(TestPicture),
                             sound: Some(Box::new(TestSound)),
-                            quality: QUALITY,
-                        };
+                            quality: QUALITY, encoders: None, };
                         let info = StreamInfo { title: "Test picture".into(), sound: true };
                         joined.share(Some((share, info)), &gateway);
                         call = Some((joined, updates));

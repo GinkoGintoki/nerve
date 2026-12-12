@@ -4,7 +4,7 @@
 //! Sources run on their own threads and hand frames to a sink; the connection
 //! encodes and sends them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures_util::FutureExt;
@@ -16,6 +16,7 @@ use libwebrtc::video_source::native::NativeVideoSource;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::encoder::{Encoders, Own};
 use crate::{RATE, Update};
 
 /// How a screen is sent.
@@ -46,8 +47,7 @@ impl Quality {
         fps: 60,
         max_bitrate: 10_000_000,
     };
-    /// For computers whose processor has to encode (all of Windows so far):
-    /// few manage 1440p at 60.
+    /// For computers whose processor has to encode: few manage 1440p at 60.
     pub const QUAD_HD_30: Quality = Quality {
         max_height: 1440,
         fps: 30,
@@ -71,12 +71,32 @@ pub struct Share {
     pub screen: Box<dyn ScreenSource>,
     pub sound: Option<Box<dyn SoundSource>>,
     pub quality: Quality,
+    /// For tests: encode with this instead of the best that this computer has.
+    pub encoders: Option<Arc<dyn Encoders>>,
+}
+
+/// How the shared screen goes out at the moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sending {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// The graphics card encodes, not the processor.
+    pub on_graphics_card: bool,
+}
+
+/// Who encodes the captured pictures.
+pub(crate) enum Way {
+    WebRtc(NativeVideoSource),
+    Own(Own),
+    /// Changing from one to the other, or not sharing: pictures are dropped.
+    Closed,
 }
 
 /// Takes captured pictures to the encoder.
 #[derive(Clone)]
 pub struct FrameSink {
-    source: NativeVideoSource,
+    way: Arc<Mutex<Way>>,
     max_height: u32,
     started: Instant,
     updates: UnboundedSender<Update>,
@@ -84,12 +104,12 @@ pub struct FrameSink {
 
 impl FrameSink {
     pub(crate) fn new(
-        source: NativeVideoSource,
+        way: Arc<Mutex<Way>>,
         quality: Quality,
         updates: UnboundedSender<Update>,
     ) -> Self {
         Self {
-            source,
+            way,
             max_height: quality.max_height,
             started: Instant::now(),
             updates,
@@ -137,9 +157,15 @@ impl FrameSink {
         } else {
             picture
         };
-        self.source.capture_frame(&VideoFrame {
+        let time_us = self.started.elapsed().as_micros() as i64;
+        let source = match &mut *self.way.lock().unwrap() {
+            Way::WebRtc(source) => source.clone(),
+            Way::Own(encoder) => return encoder.push(picture, time_us),
+            Way::Closed => return,
+        };
+        source.capture_frame(&VideoFrame {
             rotation: VideoRotation::VideoRotation0,
-            timestamp_us: self.started.elapsed().as_micros() as i64,
+            timestamp_us: time_us,
             // Travels with the frame, so viewers can measure the delay.
             frame_metadata: Some(FrameMetadata {
                 user_timestamp: Some(wall_clock_us()),
@@ -182,7 +208,7 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     /// 4 bytes per pixel, B, G, R, A, rows without gaps; see [`Picture::take`].
-    bgra: std::sync::Mutex<Vec<u8>>,
+    bgra: Mutex<Vec<u8>>,
     /// Microseconds from capture on the streamer's computer to here, if its
     /// clock and ours agree (they do in tests on one computer).
     pub delay_us: Option<u64>,

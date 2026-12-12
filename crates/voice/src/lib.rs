@@ -9,6 +9,7 @@
 mod connection;
 pub mod desktop;
 pub mod devices;
+pub mod encoder;
 pub mod gate;
 pub mod keys;
 pub mod mixer;
@@ -91,6 +92,8 @@ pub enum Update {
     /// The screen is shared, but without the sound that was asked for; tell
     /// the others with a `voice_stream` and show why.
     ShareSilent(String),
+    /// How the shared screen goes out, every other second.
+    ShareSending(stream::Sending),
     /// Sharing stopped by itself (e.g. the shared window closed); tell the
     /// others with a `voice_stream` and show this.
     ShareEnded(String),
