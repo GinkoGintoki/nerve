@@ -126,32 +126,31 @@ jobs:
         run: cargo build --release -p nerve-app -p nerve-server
 
       # Lists what can be shared and captures the first screen for 3 s
-      # (macOS shows its own picker instead, so there's nothing to check).
-      # Informational for now: read its output in the log.
+      # (macOS has its own check below).
       - name: Screen capture check (Linux)
         if: runner.os == 'Linux'
-        continue-on-error: true
         run: >-
           xvfb-run -a -s "-screen 0 1400x900x24"
           cargo run --release -p nerve-voice --example capture_check
       - name: Screen capture check (Windows)
         if: runner.os == 'Windows'
-        continue-on-error: true
         run: cargo run --release -p nerve-voice --example capture_check
 
-      # Picture and sound come together on macOS. Informational: GitHub's
-      # machines may lack the permission or a sound device.
+      # Picture and sound come together on macOS. launchd starts the other
+      # program: to macOS, whatever this shell starts is all one program, and
+      # leaving out our own sound would leave out both.
       - name: Screen and sound check (macOS)
         if: runner.os == 'macOS'
-        continue-on-error: true
         timeout-minutes: 5
         env:
           RUST_LOG: info
         run: |
           cargo build --release -p nerve-capture --example sound_check
-          check=./target/release/examples/sound_check
-          $check play 440 20 & sleep 2
-          $check check 440
+          check=$PWD/target/release/examples/sound_check
+          launchctl submit -l nerve.other-program -- "$check" play 440 60
+          sleep 2
+          "$check" check 440
+          launchctl remove nerve.other-program
 
       # Smoke test: start the real app, let it draw its window, screenshot
       # the (otherwise empty) CI desktop, and require a clean exit.

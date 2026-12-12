@@ -131,6 +131,9 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - `sound_check` plays a tone itself and records another process's. CI runs it on every push on Linux
   (`.github/check-linux-sound.sh`, pretended speaker) and, with the `build` label, on Windows
   (virtual sound card, in a job of its own) and macOS.
+- macOS counts everything started by the same parent ("responsible process") as our own sound:
+  with Nerve started from a terminal, whatever else that terminal's program plays is left out.
+  Started from Finder, only Nerve is. CI's check starts its other program with `launchctl submit`.
 - To type-check nerve-capture for Windows on a Mac:
   `cargo clippy -p nerve-capture --all-targets --target x86_64-pc-windows-msvc`.
 - Sound arrives ~40 ms after its picture (`picture_and_sound_arrive_together`), without the sound

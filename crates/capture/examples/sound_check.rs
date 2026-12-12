@@ -7,8 +7,9 @@
 //! cargo run -p nerve-capture --example sound_check -- check 440
 //! ```
 //!
-//! CI does this on all three systems. On macOS it also captures the first
-//! screen (there, picture and sound come together), which needs the "screen
+//! On macOS the other program must not come from the same shell either: use
+//! `launchctl submit` as CI does (`ci.yml`). There it also captures the first
+//! screen (picture and sound come together), which needs the "screen
 //! recording" permission.
 
 use std::f32::consts::TAU;
