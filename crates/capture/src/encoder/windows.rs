@@ -29,6 +29,12 @@ use crate::h264;
 
 /// An encoder that has taken pictures but gives none for this long is stuck.
 const STUCK: Duration = Duration::from_secs(2);
+/// How much may come out at once, as time at the bitrate the encoder is
+/// opened with: after that it must pay back. NVIDIA's choice is seconds: an
+/// RTX 5070 Ti sent 23 Mbit/s instead of 10 for seconds at 1440p60. With this
+/// it keeps within a few percent, and full pictures (a fifth of a second)
+/// still fit; with half of it they get blurry.
+const BUFFER: Duration = Duration::from_millis(250);
 
 // ── The library ─────────────────────────────────────────────────────────
 
@@ -186,6 +192,7 @@ pub fn names(kind: Kind) -> anyhow::Result<Vec<String>> {
 
 struct Open {
     library: &'static Library,
+    kind: Kind,
     format: Format,
     activate: IMFActivate,
     encoder: IMFTransform,
@@ -215,6 +222,7 @@ impl Open {
         let encoder: IMFTransform = unsafe { activate.ActivateObject()? };
         let mut open = Self {
             library,
+            kind,
             format,
             activate,
             controls: encoder.cast().ok(),
@@ -282,6 +290,16 @@ impl Open {
             &CODECAPI_AVEncCommonMeanBitRate,
             bitrate.into(),
         );
+        // Can't be changed later. Not for Windows' own encoder: with a small
+        // buffer it goes to the worst quality and stays there.
+        if self.kind == Kind::GraphicsCard {
+            let bytes = (bitrate as f64 * BUFFER.as_secs_f64() / 8.0) as u32;
+            set(
+                "a small buffer",
+                &CODECAPI_AVEncCommonBufferSize,
+                bytes.into(),
+            );
+        }
         set("low delay", &CODECAPI_AVLowLatencyMode, true.into());
         set(
             "no reordering",

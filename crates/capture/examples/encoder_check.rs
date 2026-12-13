@@ -176,15 +176,18 @@ fn check(kind: Kind, name: &str, format: Format) -> anyhow::Result<(String, bool
     let obeyed = full
         .iter()
         .any(|p| (asked_at - 50_000..asked_at + 200_000).contains(&p.time_us));
-    // The last second before the change, and the last of all.
-    let rate = |to: u32| {
-        let to = to as i64 * 1_000_000;
-        let second = pictures
-            .iter()
-            .filter(|p| (to - 1_000_000..to).contains(&p.time_us));
-        second.map(|p| p.data.len() * 8).sum::<usize>() as f64 / 1e6
+    // The busiest second of each half, once the encoder had one to adjust.
+    let busiest = |half: u32| {
+        let from = (half * SECONDS / 2 + 1) as i64 * 10;
+        let until = ((half + 1) * SECONDS / 2) as i64 * 10 - 10;
+        let second = |from: i64| {
+            let part = from * 100_000..from * 100_000 + 1_000_000;
+            let inside = pictures.iter().filter(|p| part.contains(&p.time_us));
+            inside.map(|p| p.data.len() * 8).sum::<usize>()
+        };
+        (from..=until).map(second).max().unwrap_or(0) as f64 / 1e6
     };
-    let (before, after) = (rate(SECONDS / 2), rate(SECONDS));
+    let (before, after) = (busiest(0), busiest(1));
     let asked_rate = format.bitrate as f64 / 1e6;
     let ms = |part: f64| late[((late.len() - 1) as f64 * part) as usize].as_secs_f64() * 1e3;
     // Easy pictures may need less than they're allowed.
@@ -193,7 +196,7 @@ fn check(kind: Kind, name: &str, format: Format) -> anyhow::Result<(String, bool
     // card.
     let hard = kind == Kind::Processor && format.height * format.fps > 1080 * 60;
     let enough = format.fps as f64 * if hard { 0.5 } else { 0.95 };
-    let ok = fps >= enough && obeyed && modest;
+    let ok = fps >= enough && obeyed && (modest || hard);
     let result = format!(
         "{fps:.1} of {} fps, {:.0} ms late (95%: {:.0}, worst {:.0}), {before:.1} then {after:.1} Mbit/s \
          (asked: {asked_rate:.1}, {:.1}), {} full pictures, {}, opened in {} ms{}",

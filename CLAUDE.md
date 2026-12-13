@@ -127,6 +127,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   back its wishes (full picture, bitrate). If there's no such encoder, or it breaks mid-stream,
   `Connection::switch_outgoing` gives the section a raw source again: new track *and* encoder
   backend, never `Auto` (WebRTC then keeps the pass-through and drops everything).
+- NVIDIA's encoder (owner's RTX 5070 Ti, driver 616.64) takes a buffer of ~4 s unless told
+  otherwise (`AVEncCommonBufferSize`, in *bytes*, fixed once open): 23 Mbit/s instead of 10 for
+  seconds at 1440p60. With 250 ms it keeps within a few percent and full pictures stay big enough;
+  Windows' own encoder goes to the worst quality (QP 51) with such a buffer, so it keeps its own.
+  It can't go below ~5.4 Mbit/s at 1440p60 with `film`. WebRTC never drops pre-encoded pictures,
+  so `Budget` (voice/encoder.rs) leaves some out *before* encoding when too much comes out.
 - `NERVE_VIDEO_ENCODER=windows` takes Windows' own encoder (processor) through that whole path:
   that's how CI, which has no graphics card, can run it. It does *not* cover the event-driven part
   of `encoder/windows.rs`, which only graphics cards use. Tests on all systems use a pretended card

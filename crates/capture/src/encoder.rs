@@ -51,7 +51,8 @@ pub struct Format {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Bits per second.
+    /// Bits per second. Open with the most that will be wanted, and lower
+    /// it afterwards: it also decides how big a single picture may get.
     pub bitrate: u32,
 }
 

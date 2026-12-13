@@ -6,6 +6,7 @@
 //! WebRTC's wishes (a full picture, another bitrate) and opens the encoder
 //! again when the shared window changes its size.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,12 @@ use crate::stream::{Quality, wall_clock_us};
 const SETTLED: Duration = Duration::from_millis(250);
 /// WebRTC adjusts the bitrate many times a second, mostly by very little.
 const WORTH_CHANGING: f64 = 0.05;
+/// Seconds that the stream may run ahead of its bitrate before pictures are
+/// left out. A full picture takes about a fifth.
+const AHEAD: f64 = 0.5;
+/// Good encoders are a few percent over for long, too. That's no reason to
+/// leave out a picture every second: it would be seen, and WebRTC copes.
+const TOLERATED: f64 = 1.1;
 
 /// A kind of encoder that can be opened. The real ones are found by
 /// themselves; tests bring a pretended one.
@@ -125,7 +132,10 @@ pub(crate) struct Own {
     /// Leads to WebRTC's sending section.
     finished: NativeVideoSource,
     fps: u32,
+    max_bitrate: u32,
+    /// What WebRTC wants now.
     bitrate: u32,
+    budget: Budget,
     open: Option<(Format, Box<dyn Encode>)>,
     /// Goes up with each opened encoder: pictures that an older one still
     /// had in the works don't fit the new one's.
@@ -150,7 +160,9 @@ impl Own {
             encoders,
             finished,
             fps: quality.fps,
+            max_bitrate: quality.max_bitrate as u32,
             bitrate: quality.max_bitrate as u32,
+            budget: Budget::default(),
             open: None,
             current: Arc::default(),
             resized: None,
@@ -176,6 +188,9 @@ impl Own {
                 self.bitrate = wish;
                 encoder.set_bitrate(wish);
             }
+        }
+        if !self.budget.allows_another(self.bitrate, time_us) {
+            return;
         }
         let full = self.finished.take_keyframe_request();
         let fill = Box::new(move |out: &mut [u8]| to_nv12(&picture, out));
@@ -224,9 +239,10 @@ impl Own {
             width,
             height,
             fps: self.fps,
-            bitrate: self.bitrate,
+            bitrate: self.max_bitrate,
         };
         let current = self.current.clone();
+        let sent = self.budget.sent.clone();
         let (finished, broken) = (self.finished.clone(), self.broken.clone());
         let started_us = self.started_us;
         let on_event = move |event| {
@@ -236,20 +252,64 @@ impl Own {
                 return;
             }
             match event {
-                Event::Picture(picture) => send(&finished, &picture, (width, height), started_us),
+                Event::Picture(picture) => {
+                    let bits = picture.data.len() as u64 * 8;
+                    sent.fetch_add(bits, Ordering::Relaxed);
+                    send(&finished, &picture, (width, height), started_us);
+                }
                 Event::Failed(why) => drop(broken.send(why)),
             }
         };
         let encoder = self.encoders.open(format, Box::new(on_event))?;
+        if self.bitrate != self.max_bitrate {
+            encoder.set_bitrate(self.bitrate);
+        }
         log::info!("{} encodes {format:?}", self.encoders.name());
         self.open = Some((format, encoder));
         Ok(())
     }
 }
 
+/// Leaves out pictures when the encoder sends more than it should: with
+/// enough movement, every encoder has a size below which it can't go (an RTX
+/// 5070 Ti: 5.4 Mbit/s at 1440p60), and not every driver obeys. Otherwise
+/// viewers would see the stream later and later. It must happen before
+/// encoding, because each picture builds on the one before; WebRTC, which
+/// does this for its own encoders, can't do it here.
+#[derive(Default)]
+struct Budget {
+    /// Bits that came out of the encoder and aren't in `ahead` yet.
+    sent: Arc<AtomicU64>,
+    /// Bits sent that the bitrate hasn't covered yet.
+    ahead: f64,
+    /// Of the last picture that was offered.
+    time_us: i64,
+    offered: u32,
+    left_out: u32,
+}
+
+impl Budget {
+    fn allows_another(&mut self, bitrate: u32, time_us: i64) -> bool {
+        let passed = (time_us - self.time_us).max(0) as f64 / 1e6;
+        self.time_us = time_us;
+        self.ahead += self.sent.swap(0, Ordering::Relaxed) as f64;
+        self.ahead = (self.ahead - bitrate as f64 * TOLERATED * passed).max(0.0);
+        let allowed = self.ahead <= bitrate as f64 * AHEAD;
+        self.offered += 1;
+        self.left_out += !allowed as u32;
+        allowed
+    }
+}
+
 impl Drop for Own {
     fn drop(&mut self) {
         *self.current.lock().unwrap() += 1;
+        let Budget {
+            offered, left_out, ..
+        } = self.budget;
+        if left_out > 0 {
+            log::info!("{left_out} of {offered} pictures were left out to keep the bitrate");
+        }
     }
 }
 
@@ -299,6 +359,97 @@ fn to_nv12(picture: &I420Buffer, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pictures of 60 a second that go to the encoder in 10 s when each takes
+    /// `bits`, and every 100th, a full one, `full` bits.
+    fn encoded(bitrate: u32, bits: u64, full: u64) -> (u32, f64) {
+        let mut budget = Budget::default();
+        let (mut count, mut total) = (0, 0);
+        for n in 0..600 {
+            if budget.allows_another(bitrate, n * 1_000_000 / 60) {
+                let bits = if count % 100 == 0 { full } else { bits };
+                budget.sent.fetch_add(bits, Ordering::Relaxed);
+                count += 1;
+                total += bits;
+            }
+        }
+        (count, total as f64 / 10.0 / bitrate as f64)
+    }
+
+    #[test]
+    fn pictures_are_left_out_only_when_the_encoder_sends_too_much() {
+        // 10 Mbit/s with full pictures of 150 KB, and 5% more than asked.
+        let (count, part) = encoded(10_000_000, 165_000, 1_200_000);
+        assert_eq!(count, 600);
+        assert!(part > 1.04, "{part} of the bitrate");
+        // The least an RTX 5070 Ti manages, on a network that takes 3 Mbit/s.
+        let (count, part) = encoded(3_000_000, 90_000, 150_000);
+        assert!((330..400).contains(&count), "{count} pictures");
+        assert!(part < 1.2, "{part} of the bitrate");
+        // A driver that doesn't obey at all.
+        let (count, part) = encoded(1_000_000, 200_000, 1_200_000);
+        assert!((20..60).contains(&count), "{count} pictures");
+        assert!(part < 1.3, "{part} of the bitrate");
+    }
+
+    /// Notes what it's told, and makes pictures of 100 KB whatever that is.
+    #[derive(Clone, Default)]
+    struct Stubborn(Arc<Mutex<(Vec<u32>, u32)>>);
+
+    struct OpenStubborn(Stubborn, Mutex<OnEvent>);
+
+    impl Encoders for Stubborn {
+        fn name(&self) -> &str {
+            "Stubborn"
+        }
+
+        fn on_graphics_card(&self) -> bool {
+            true
+        }
+
+        fn open(&self, format: Format, on_event: OnEvent) -> anyhow::Result<Box<dyn Encode>> {
+            self.0.lock().unwrap().0.push(format.bitrate);
+            Ok(Box::new(OpenStubborn(self.clone(), Mutex::new(on_event))))
+        }
+    }
+
+    impl Encode for OpenStubborn {
+        fn encode(&self, _: Fill, time_us: i64, full: bool) {
+            self.0.0.lock().unwrap().1 += 1;
+            let data = vec![0; 100_000];
+            self.1.lock().unwrap()(Event::Picture(Encoded {
+                data,
+                full,
+                time_us,
+            }));
+        }
+
+        fn set_bitrate(&self, bitrate: u32) {
+            self.0.0.lock().unwrap().0.push(bitrate);
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_sends_too_much_gets_fewer_pictures() {
+        let card = Stubborn::default();
+        let finished = NativeVideoSource::new_encoded(VideoResolution {
+            width: 64,
+            height: 64,
+        });
+        let (broken, _) = tokio::sync::mpsc::unbounded_channel();
+        let quality = Quality::HD_30;
+        let mut own = Own::new(Arc::new(card.clone()), finished, quality, broken);
+        // As if WebRTC had lowered it before the window was resized.
+        own.bitrate = 2_000_000;
+        for n in 0..300 {
+            own.push(I420Buffer::new(64, 64), n * 1_000_000 / 30);
+        }
+        let (told, pictures) = card.0.lock().unwrap().clone();
+        // Opened for the most it may ever send: that sets its buffer's size.
+        assert_eq!(told, [quality.max_bitrate as u32, 2_000_000]);
+        // 10 s at 2 Mbit/s are 25 such pictures; a little more is tolerated.
+        assert!((25..=31).contains(&pictures), "{pictures} pictures");
+    }
 
     #[test]
     fn colors_end_up_where_graphics_cards_expect_them() {
