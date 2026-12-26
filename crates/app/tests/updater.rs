@@ -43,6 +43,8 @@ impl Place {
             state,
             api: api.with_token(token),
         };
+        // May be started, as any app: the new one takes that over.
+        std::fs::copy(NEW, place.program()).unwrap();
         std::fs::write(place.program(), "the old one").unwrap();
         place
     }
