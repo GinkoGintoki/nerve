@@ -8,6 +8,7 @@ mod sidebar;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod update;
 mod voice;
 
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ use nerve_app::client::{Api, Gateway, GatewayUpdate, PAGE_SIZE, Page, new_nonce}
 use nerve_app::config::SavedSession;
 use nerve_app::state::{Change, Chat, continues, splice_between};
 use nerve_proto::{
-    ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, User, UserId,
+    ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, ServerEvent, User, UserId,
 };
 
 use super::art::{avatar, fade};
@@ -117,6 +118,7 @@ pub struct ChatView {
     /// The panel that a press of the mouse just closed. If that press was on
     /// the panel's own button, the click must not open it again.
     clicked_away: Option<(Panel, Instant)>,
+    update: update::UpdateUi,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -168,6 +170,7 @@ impl ChatView {
             composer_shown: true,
             people_open: false,
             clicked_away: None,
+            update: update::UpdateUi::default(),
         };
         view.connect(cx);
 
@@ -187,6 +190,7 @@ impl ChatView {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.look_for_update_if_due(cx);
                     let typing = this.typing_names().len();
                     if typing != this.shown_typing
                         || matches!(this.connection, Connection::Lost { .. })
@@ -242,9 +246,13 @@ impl ChatView {
                 });
                 return;
             }
+            GatewayUpdate::Event(event) if matches!(*event, ServerEvent::AppReleased { .. }) => {
+                self.look_for_update_soon();
+            }
             GatewayUpdate::Event(event) => match self.apply_event(*event, cx) {
                 Change::Everything => {
                     self.connection = Connection::Online;
+                    self.look_for_update_soon();
                     self.voice_gateway_back(cx);
                     let keep = self.current.filter(|id| {
                         self.chat

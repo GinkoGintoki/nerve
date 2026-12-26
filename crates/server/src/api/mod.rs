@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use nerve_proto::{PROTOCOL_VERSION, ServerInfo};
 use serde::de::DeserializeOwned;
 
-use crate::{AppState, gateway};
+use crate::{AppState, gateway, updates};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -51,6 +51,8 @@ pub fn routes() -> Router<AppState> {
             "/messages/{id}",
             patch(chat::edit_message).delete(chat::delete_message),
         )
+        .route("/updates/latest", get(updates::latest))
+        .route("/updates/{version}/{platform}", get(updates::file))
         .fallback(not_found)
 }
 
@@ -61,7 +63,7 @@ async fn health() -> &'static str {
 async fn info(State(state): State<AppState>) -> Result<Json<ServerInfo>, Error> {
     Ok(Json(ServerInfo {
         name: state.server_name().await?,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: nerve_update::VERSION.into(),
         protocol: PROTOCOL_VERSION,
     }))
 }

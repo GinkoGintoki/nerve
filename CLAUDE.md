@@ -60,6 +60,9 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   their work containers and nearly full; on 2026-12-02 our builds filled the disk and crashed
   their databases. Use GitHub Actions for Linux, or ask first.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
+  The server talks to GitHub with `ureq` instead: Cargo would turn reqwest's TLS on for the app too
+  when both are built together, and reqwest then panics unless told whose encryption to use.
+  ureq stays at 3.5 while Cargo.lock has rustls 0.23.46.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
   Never capture the whole screen. macOS doesn't draw hidden windows or a locked screen: the picture
@@ -67,6 +70,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   and fake sound devices can be looked at without disturbing the owner. Build it in its own folder
   *and* target folder, without `--example` (that turns on GPUI's `test-support`).
 - Watching 1440p60 costs the app 34% of one core and 95 MB on an M1 Pro, drawn at 60 fps.
+
+## Releases and updates (crates/update, server `updates.rs`, app `updater.rs`)
+- The version comes from the release, not from Cargo.toml: `release.yml` sets `NERVE_VERSION` while
+  building. Without it (`nerve_update::RELEASE` is `None`) an app never replaces itself.
+- `crates/update/public-key.txt` belongs to the GitHub secret `NERVE_UPDATE_KEY`. Never change it:
+  apps out there would refuse every later release.
+- Breaking the wire format? Raise `PROTOCOL_VERSION`: a server hands out only apps that speak its
+  own. Leave `/api/updates/…` and `SignedRelease` as they are, so that older apps can still update.
+- The new version is asked `--version` before it takes over: it must answer that without a window,
+  a config folder or a network, or no app will ever update to it.
+- Running programs can be renamed on every system, not overwritten; the old file goes away 20 s
+  after the next start. GPUI's own `restart` isn't used: on macOS it opens a plain program in
+  Terminal. The new process waits for the end of its standard input, which the old one holds.
+- The Release button only shows up on GitHub once `release.yml` is on `main`.
 
 ## Voice (crates/voice, crates/server/src/voice)
 - Server: str0m in RTP mode, ICE-lite, one UDP socket on the HTTP port number. Opus packets are

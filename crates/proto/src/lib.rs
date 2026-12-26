@@ -40,6 +40,17 @@ pub struct ServerInfo {
     pub protocol: u32,
 }
 
+/// The newest app that the server hands out, at `GET /api/updates/latest`. The
+/// file for one kind of computer is at `GET /api/updates/{version}/{platform}`.
+/// `nerve-update` signs and reads it. Keep this as it is: apps from before a
+/// new [`PROTOCOL_VERSION`] get theirs this way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRelease {
+    /// JSON, kept as text because that's what was signed.
+    pub release: String,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -426,6 +437,10 @@ pub enum ServerEvent {
     /// The server ended this connection's voice session.
     VoiceEnded {
         reason: VoiceEnd,
+    },
+    /// A new version of the app can be fetched, see [`SignedRelease`].
+    AppReleased {
+        version: String,
     },
 }
 

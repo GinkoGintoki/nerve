@@ -7,6 +7,7 @@ pub mod db;
 pub mod gateway;
 pub mod hub;
 pub mod store;
+pub mod updates;
 pub mod voice;
 
 use std::future::Future;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub hub: Arc<hub::Hub>,
     pub voice: Arc<voice::Voice>,
     pub login_throttle: Arc<auth::LoginThrottle>,
+    pub updates: Arc<updates::Updates>,
 }
 
 impl AppState {
@@ -32,7 +34,13 @@ impl AppState {
             voice: Arc::new(voice::Voice::new(hub.clone())),
             hub,
             login_throttle: Arc::default(),
+            updates: Arc::new(updates::Updates::none()),
         }
+    }
+
+    pub fn with_updates(mut self, updates: updates::Updates) -> Self {
+        self.updates = Arc::new(updates);
+        self
     }
 
     pub async fn server_name(&self) -> anyhow::Result<String> {

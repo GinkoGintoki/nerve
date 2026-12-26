@@ -6,7 +6,9 @@ use std::sync::LazyLock;
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use nerve_app::client::Api;
+use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
+use nerve_update::Version;
 use nerve_voice::stream::Quality;
 
 use super::super::Globals;
@@ -73,6 +75,7 @@ impl Window {
             cx.set_global(Globals {
                 runtime: RUNTIME.handle().clone(),
                 config_dir: config.path().to_owned(),
+                updater: None,
             });
         });
         // Nothing listens there: the window stays offline, with the state below.
@@ -254,6 +257,33 @@ fn the_channels_return_when_the_stream_ends(cx: &mut TestAppContext) {
     });
     assert!(shown(cx, "composer") && shown(cx, "scene"));
     assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
+}
+
+#[gpui::test]
+fn a_new_version_is_offered_above_your_name(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(!shown(cx, "update"));
+
+    let version = || Version::new(0, 10, 12);
+    window.update(cx, |view, _| {
+        view.update.found = Some(Update::Installed(version()));
+    });
+    assert!(shown(cx, "update") && shown(cx, "restart"));
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        let (notice, button) = (place(cx, "update"), place(cx, "restart"));
+        assert!(f32::from(notice.right()) <= sidebar::WIDTH, "{notice:?}");
+        assert!(notice.contains(&button.origin) && button.right() < notice.right());
+        assert!(notice.bottom() < place(cx, "sign-out").top(), "{notice:?}");
+    }
+
+    // Nothing to start if it couldn't be installed.
+    window.update(cx, |view, _| {
+        let why = "access denied".into();
+        let version = version();
+        view.update.found = Some(Update::Refused { version, why });
+    });
+    assert!(shown(cx, "update") && !shown(cx, "restart"));
 }
 
 /// The window's own keys (push-to-talk where it can't be read system-wide)

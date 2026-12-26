@@ -152,6 +152,7 @@ impl ChatView {
                             }),
                     ),
             )
+            .children(self.render_update(cx))
             .child(self.render_me(cx))
     }
 
@@ -309,9 +310,13 @@ impl ChatView {
             Connection::Connecting { .. } => Some("connecting…"),
             Connection::Lost { .. } => Some("offline"),
         };
+        let version = match nerve_update::RELEASE {
+            Some(version) => format!("Nerve {version}"),
+            None => "Nerve, not from a release".into(),
+        };
         row.child(avatar(me.id, 38.))
             .child(
-                div()
+                tip_on(div().id("me"), version)
                     .flex_1()
                     .min_w_0()
                     .line_height(px(19.))

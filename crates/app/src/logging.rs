@@ -24,7 +24,7 @@ pub fn start(dir: &Path) {
     }
     logger.init();
     let (version, os, arch) = (
-        env!("CARGO_PKG_VERSION"),
+        nerve_update::VERSION,
         std::env::consts::OS,
         std::env::consts::ARCH,
     );

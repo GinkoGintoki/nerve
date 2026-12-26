@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use nerve_proto::{
     ApiError, AuthResponse, Channel, ChannelId, ChannelKind, ClientEvent, CreateChannelRequest,
     CreateInviteRequest, CreateMessageRequest, Invite, InvitePreview, LoginRequest, Message,
-    MessageId, RegisterRequest, ServerEvent, ServerInfo, User, close_code,
+    MessageId, RegisterRequest, ServerEvent, ServerInfo, SignedRelease, User, close_code,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -316,6 +316,52 @@ impl Api {
         };
         self.call(reqwest::Method::POST, "/channels", Some(&body))
             .await
+    }
+
+    /// The newest app the server hands out, if any.
+    pub async fn latest_release(&self) -> Result<Option<SignedRelease>, ClientError> {
+        let latest = self.call(reqwest::Method::GET, "/updates/latest", None::<&()>);
+        match latest.await {
+            Ok(release) => Ok(Some(release)),
+            // It has none, or is itself from before there were any.
+            Err(ClientError::Api { status: 404, .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The packed app of that release for one kind of computer, which has
+    /// `size` bytes. As slow as the server likes, but never without end.
+    pub async fn release_file(
+        &self,
+        version: &str,
+        platform: &str,
+        size: u64,
+    ) -> Result<Vec<u8>, ClientError> {
+        const STALLED: Duration = Duration::from_secs(60);
+        let network = |e: reqwest::Error| ClientError::Network(short_error(&e));
+        let url = format!("{}/api/updates/{version}/{platform}", self.base);
+        let mut request = self.http.get(url).timeout(Duration::from_secs(2 * 3600));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let mut reply = request.send().await.map_err(network)?;
+        if !reply.status().is_success() {
+            let status = reply.status();
+            return Err(ClientError::Network(format!("HTTP {status}")));
+        }
+        let mut content = Vec::new();
+        loop {
+            let piece = tokio::time::timeout(STALLED, reply.chunk())
+                .await
+                .map_err(|_| ClientError::Network("the download stalled".into()))?;
+            let Some(piece) = piece.map_err(network)? else {
+                return Ok(content);
+            };
+            content.extend_from_slice(&piece);
+            if content.len() as u64 > size {
+                return Err(ClientError::Network("more than was announced".into()));
+            }
+        }
     }
 }
 

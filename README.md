@@ -12,6 +12,7 @@ and 1080p60 screen sharing with sound. One small Rust server, one native desktop
 | `crates/proto` | Types shared by server and app: every API body and live event |
 | `crates/server` | `nerve-server`: HTTP API + live events + voice relay (str0m), SQLite storage |
 | `crates/app` | `nerve`: the desktop app (GPUI + gpui-component) |
+| `crates/update` | Signed releases, and how the app replaces itself with a new one |
 | `crates/voice` | Microphone, speakers, push-to-talk and the voice connection (libwebrtc) |
 | `crates/media-spike` | Test app that proved 1080p60 screen share + system sound |
 
@@ -27,6 +28,8 @@ Sign up with it first; that account becomes the owner and can create invites for
 Everything the server stores lives in `--data-dir` (`nerve.db` plus uploads), so backing
 up that folder backs up the whole server. Logging is controlled by `NERVE_LOG`
 (e.g. `NERVE_LOG=debug`).
+
+To hand out new versions of the app, see [Releases and updates](#releases-and-updates).
 
 **Open the same port number twice in firewalls and routers: TCP for the app, UDP for voice.**
 
@@ -148,17 +151,45 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 | `GET/POST /channels` · `PATCH/DELETE /channels/{id}` | list; admins manage |
 | `GET/POST /channels/{id}/messages` | history (`before`/`after`/`limit`) and send |
 | `PATCH/DELETE /messages/{id}` | author edits; author or admin deletes |
+| `GET /updates/latest` · `GET /updates/{version}/{platform}` | members: the newest app, signed |
 | `GET /gateway` | WebSocket: `identify`, then `ready` + live events; voice signaling |
 
 Wire types live in [`crates/proto`](crates/proto/src/lib.rs).
 
-## Downloads (GitHub builds)
+## Releases and updates
 
-GitHub builds the app (`nerve`) and the server (`nerve-server`) for Windows (x64),
-Linux (x64) and macOS (Apple Silicon). Start a build from **Actions → CI → Run workflow**,
-by adding the label **build** to a pull request, or by pushing a tag like `v0.1.0`.
-The files appear at the bottom of the finished run under **Artifacts**. Each build also
-starts the app once on that system and saves a screenshot (`smoke-screenshot-…`).
+**Making a release:** on GitHub, **Actions → Release → Run workflow**. Leave the version empty
+for the next one, or type one like `0.3.0`. GitHub runs all checks, builds the app (`nerve`) and
+the server (`nerve-server`) for Windows (x64), Linux (x64) and macOS (Apple Silicon), starts the
+app once on each system, and signs the result. If anything fails, there is no release.
+The files are then under **Releases**.
+
+**How it gets to everyone:** friends can't see this private repository, so the Nerve server
+hands out new versions.
+
+1. On GitHub, create a [fine-grained token](https://github.com/settings/personal-access-tokens/new)
+   for this repository only, with the permission **Contents: Read-only**.
+2. Start the server with it in the environment variable `NERVE_GITHUB_TOKEN`. It looks for a new
+   release every 10 minutes. (Without a token: copy `update.json` and the `nerve-….gz` files of a
+   release into the folder `updates` in the data directory.)
+3. Running apps download the new version in the background and show **Nerve 0.3.0 is ready ·
+   Restart** above your name. Whoever doesn't click gets it with the next start.
+
+The first version that can do this has to be installed by hand, once. So does the server, always:
+when a release needs a newer server, the server says so in its log and hands out nothing until
+then. All downloads together take at most 16 Mbit/s of the server's connection (`--update-mbit`).
+
+An app accepts only what was signed with the key that GitHub keeps as the secret
+`NERVE_UPDATE_KEY`, whoever sends it, and tries whether it starts before replacing itself. If that
+key is lost, everyone has to install the next version by hand, so keep a copy in a safe place.
+A tag like `v0.3.0-test.1` makes a test release that no server hands out.
+
+## Builds for trying out
+
+Start a build from **Actions → CI → Run workflow** or by adding the label **build** to a pull
+request. The files appear at the bottom of the finished run under **Artifacts**. Each build also
+starts the app once on that system and saves a screenshot (`smoke-screenshot-…`). These builds
+don't update themselves.
 
 Every pull request gets the cheaper checks only (format, lints, tests on Linux), because
 the repository is private and Actions minutes are limited (macOS minutes count 10×).
@@ -173,6 +204,7 @@ The builds aren't signed yet, so the first start shows a warning:
 ```sh
 cargo test                                  # all tests
 cargo clippy --all-targets -- -D warnings   # lints
+.github/check-next-version.sh                # how a release picks its version
 
 # load check: start a fresh server, then with the owner invite from its log:
 cargo run --release -p nerve-server --example load -- http://127.0.0.1:8080 <invite> 30 5000

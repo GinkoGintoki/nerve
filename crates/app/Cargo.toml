@@ -6,9 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+default-run = "nerve"
+
 [[bin]]
 name = "nerve"
 path = "src/main.rs"
+
+# Only for tests/updater.rs.
+[[bin]]
+name = "stand-in"
+path = "tests/support/stand_in.rs"
+test = false
 
 [lints]
 workspace = true
@@ -25,6 +33,7 @@ gpui-component = "0.5.1"
 image = { version = "0.25.10", default-features = false }
 log = "0.4.35"
 nerve-proto = { version = "0.1.0", path = "../proto" }
+nerve-update = { version = "0.1.0", path = "../update" }
 nerve-voice = { version = "0.1.0", path = "../voice" }
 # TLS (https/wss) comes with the deployment milestone; plain http for now.
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
