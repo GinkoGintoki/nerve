@@ -33,6 +33,10 @@ const AHEAD: f64 = 0.5;
 /// Good encoders are a few percent over for long, too. That's no reason to
 /// leave out a picture every second: it would be seen, and WebRTC copes.
 const TOLERATED: f64 = 1.1;
+/// Seconds without a picture at most, because WebRTC tells its wishes only
+/// when it's handed one: that it wants more again, or that somebody came to
+/// watch and needs a full picture.
+const LONGEST_GAP: f64 = 0.5;
 
 /// A kind of encoder that can be opened. The real ones are found by
 /// themselves; tests bring a pretended one.
@@ -282,6 +286,8 @@ struct Budget {
     sent: Arc<AtomicU64>,
     /// Bits sent that the bitrate hasn't covered yet.
     ahead: f64,
+    /// That `ahead` was counted with.
+    bitrate: u32,
     /// Of the last picture that was offered.
     time_us: i64,
     offered: u32,
@@ -293,8 +299,17 @@ impl Budget {
         let passed = (time_us - self.time_us).max(0) as f64 / 1e6;
         self.time_us = time_us;
         self.ahead += self.sent.swap(0, Ordering::Relaxed) as f64;
-        self.ahead = (self.ahead - bitrate as f64 * TOLERATED * passed).max(0.0);
-        let allowed = self.ahead <= bitrate as f64 * AHEAD;
+        // What was sent before was right for the bitrate of then. Right after
+        // a full picture WebRTC often wants next to nothing (30 kbit/s) until
+        // the network has taken it: covering it with that would take seconds.
+        if bitrate < self.bitrate {
+            self.ahead *= bitrate as f64 / self.bitrate as f64;
+        }
+        self.bitrate = bitrate;
+        let (bitrate, covered) = (bitrate as f64, bitrate as f64 * TOLERATED);
+        self.ahead = self.ahead.min(bitrate * AHEAD + covered * LONGEST_GAP);
+        self.ahead = (self.ahead - covered * passed).max(0.0);
+        let allowed = self.ahead <= bitrate * AHEAD;
         self.offered += 1;
         self.left_out += !allowed as u32;
         allowed
@@ -390,6 +405,26 @@ mod tests {
         let (count, part) = encoded(1_000_000, 200_000, 1_200_000);
         assert!((20..60).contains(&count), "{count} pictures");
         assert!(part < 1.3, "{part} of the bitrate");
+    }
+
+    #[test]
+    fn a_sudden_low_bitrate_doesnt_stop_the_pictures() {
+        let mut budget = Budget::default();
+        assert!(budget.allows_another(2_000_000, 0));
+        // Two full pictures, and then WebRTC wants next to nothing.
+        budget.sent.fetch_add(600_000, Ordering::Relaxed);
+        let mut allowed = vec![];
+        for time_us in (1..=300).map(|n| n * 1_000_000 / 30) {
+            if budget.allows_another(30_000, time_us) {
+                // Far too much for that.
+                budget.sent.fetch_add(100_000, Ordering::Relaxed);
+                allowed.push(time_us);
+            }
+        }
+        assert_eq!(allowed[0], 33_333);
+        let longest = allowed.windows(2).map(|two| two[1] - two[0]).max();
+        assert!(longest < Some(600_000), "none for {longest:?} µs");
+        assert!(allowed.len() < 25, "{} pictures", allowed.len());
     }
 
     /// Notes what it's told, and makes pictures of 100 KB whatever that is.
