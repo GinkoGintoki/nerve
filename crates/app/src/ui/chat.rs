@@ -3,11 +3,13 @@
 //! takes the whole window, with the messages next to it.
 
 mod people;
+mod profile;
 mod scene;
 mod sidebar;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod update;
 mod voice;
 
 use std::time::{Duration, Instant};
@@ -27,10 +29,10 @@ use nerve_app::client::{Api, Gateway, GatewayUpdate, PAGE_SIZE, Page, new_nonce}
 use nerve_app::config::SavedSession;
 use nerve_app::state::{Change, Chat, continues, splice_between};
 use nerve_proto::{
-    ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, User, UserId,
+    ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, ServerEvent, User, UserId,
 };
 
-use super::art::{avatar, fade};
+use super::art::{self, avatar, fade};
 use super::widgets::{Look, remark, round_button};
 use super::{frame, on_tokio, palette, save_session, saved_session};
 use people::name_color;
@@ -68,6 +70,8 @@ enum Panel {
     People,
     /// How loud this person is for you.
     Volume(UserId),
+    /// Your own picture.
+    Profile,
 }
 
 /// Where a panel goes, from the edges of the window.
@@ -96,6 +100,8 @@ pub struct ChatView {
     chat: Chat,
     connection: Connection,
     server_name: SharedString,
+    /// The remembered name, shown until the server has answered.
+    remembered: SharedString,
     current: Option<ChannelId>,
     rows: Vec<Row>,
     list: ListState,
@@ -112,11 +118,15 @@ pub struct ChatView {
     stream_focus: FocusHandle,
     /// Whether the composer was there when last drawn.
     composer_shown: bool,
+    /// The user works in this window, not in another program.
+    in_front: bool,
     /// The list of everyone is open.
     people_open: bool,
     /// The panel that a press of the mouse just closed. If that press was on
     /// the panel's own button, the click must not open it again.
     clicked_away: Option<(Panel, Instant)>,
+    update: update::UpdateUi,
+    profile: profile::ProfileUi,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -154,6 +164,9 @@ impl ChatView {
             },
             connection: Connection::Connecting { attempt: 1 },
             server_name: "Nerve".into(),
+            remembered: saved_session(cx)
+                .map_or_else(String::new, |s| s.username)
+                .into(),
             current: None,
             rows: Vec::new(),
             list,
@@ -166,10 +179,18 @@ impl ChatView {
             voice: voice::VoiceUi::new(cx),
             stream_focus: cx.focus_handle(),
             composer_shown: true,
+            in_front: window.is_window_active(),
             people_open: false,
             clicked_away: None,
+            update: update::UpdateUi::default(),
+            profile: profile::ProfileUi::default(),
         };
+        art::forget_photos();
         view.connect(cx);
+        cx.observe_window_activation(window, |this, window, _| {
+            this.in_front = window.is_window_active();
+        })
+        .detach();
 
         let info = on_tokio(cx, async move { api.info().await });
         cx.spawn(async move |this, cx| {
@@ -187,6 +208,7 @@ impl ChatView {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.look_for_update_if_due(cx);
                     let typing = this.typing_names().len();
                     if typing != this.shown_typing
                         || matches!(this.connection, Connection::Lost { .. })
@@ -252,9 +274,13 @@ impl ChatView {
                 });
                 return;
             }
+            GatewayUpdate::Event(event) if matches!(*event, ServerEvent::AppReleased { .. }) => {
+                self.look_for_update_soon();
+            }
             GatewayUpdate::Event(event) => match self.apply_event(*event, cx) {
                 Change::Everything => {
                     self.connection = Connection::Online;
+                    self.look_for_update_soon();
                     self.voice_gateway_back(cx);
                     let keep = self.current.filter(|id| {
                         self.chat
@@ -564,6 +590,7 @@ impl ChatView {
             Panel::Share => self.voice.share_panel.is_some(),
             Panel::People => self.people_open,
             Panel::Volume(id) => self.voice.volume.as_ref().is_some_and(|(u, _)| *u == id),
+            Panel::Profile => self.profile.open,
         }
     }
 
@@ -574,6 +601,7 @@ impl ChatView {
             self.voice.share_panel.take().is_some(),
             self.voice.volume.take().is_some(),
             std::mem::take(&mut self.people_open),
+            std::mem::take(&mut self.profile.open),
         ];
         open.contains(&true)
     }
@@ -590,6 +618,7 @@ impl ChatView {
                 Panel::Share => self.open_share_panel(),
                 Panel::People => self.people_open = true,
                 Panel::Volume(user) => self.open_volume(user, cx),
+                Panel::Profile => self.profile.open = true,
             }
         }
         cx.notify();
@@ -905,7 +934,14 @@ impl ChatView {
             Connection::Lost { reason, retry_at } => {
                 let secs = retry_at.saturating_duration_since(Instant::now()).as_secs() + 1;
                 // The reason can be long, and be cut off.
-                format!("Connection lost. Retrying in {secs} s… ({reason})")
+                if self.chat.me.is_some() {
+                    format!("Connection lost. Retrying in {secs} s… ({reason})")
+                } else {
+                    // Since the start: maybe it's the wrong server.
+                    let base = self.api.base();
+                    let server = base.split_once("://").map_or(base, |(_, rest)| rest);
+                    format!("Can't reach {server}. Retrying in {secs} s… ({reason})")
+                }
             }
         };
         Some(
@@ -1012,7 +1048,14 @@ impl ChatView {
                 .gap(px(10.))
                 .child(title)
                 .child(div().flex_1().min_w_0().child(typing))
-                .child(self.render_people_button(cx));
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(self.render_bell(cx))
+                        .child(self.render_people_button(cx)),
+                );
             (header, None)
         };
 
@@ -1188,6 +1231,7 @@ impl Render for ChatView {
             );
         root.child(page)
             .children(self.render_panels(place, window, cx))
+            .children(self.render_profile(cx))
             .when(self.people_open, |d| {
                 d.child(self.render_people(people, cx))
             })

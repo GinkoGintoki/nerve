@@ -12,7 +12,7 @@ use nerve_proto::{Channel, ChannelKind};
 use super::super::art::{avatar, icon};
 use super::super::widgets::{Look, round_button, small_heading, tip_on};
 use super::super::{frame, palette};
-use super::{ChatView, Connection};
+use super::{ChatView, Connection, Panel};
 
 pub const WIDTH: f32 = 268.;
 
@@ -152,6 +152,7 @@ impl ChatView {
                             }),
                     ),
             )
+            .children(self.render_update(cx))
             .child(self.render_me(cx))
     }
 
@@ -292,6 +293,8 @@ impl ChatView {
         row.into_any_element()
     }
 
+    /// You, and the way out. That one is always there: a remembered server may
+    /// never answer again.
     fn render_me(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = div()
             .flex_none()
@@ -301,15 +304,33 @@ impl ChatView {
             .flex()
             .items_center()
             .gap(px(11.));
-        let Some(me) = &self.chat.me else {
-            return row.into_any_element();
-        };
+        let me = self.chat.me.as_ref();
+        let name = me.map_or(self.remembered.clone(), |me| me.display_name.clone().into());
         let trouble = match &self.connection {
             Connection::Online => None,
             Connection::Connecting { .. } => Some("connecting…"),
             Connection::Lost { .. } => Some("offline"),
         };
-        row.child(avatar(me.id, 38.))
+        let version = match nerve_update::RELEASE {
+            Some(version) => format!("Nerve {version}"),
+            None => "Nerve, not from a release".into(),
+        };
+        let tip = match me {
+            Some(_) => format!("Change your picture ({version})"),
+            None => version,
+        };
+        let me = tip_on(div().id("me"), tip)
+            .debug_selector(|| "me".into())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .when(me.is_some(), |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Profile, cx)))
+            })
+            .children(me.map(|me| avatar(me.id, 38.)))
             .child(
                 div()
                     .flex_1()
@@ -320,7 +341,7 @@ impl ChatView {
                             .truncate()
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(gpui::white())
-                            .child(me.display_name.clone()),
+                            .child(name),
                     )
                     .children(trouble.map(|trouble| {
                         div()
@@ -328,7 +349,8 @@ impl ChatView {
                             .text_color(palette::danger())
                             .child(trouble)
                     })),
-            )
+            );
+        row.child(me)
             .child(
                 round_button("sign-out", "sign-out", "Sign out", Look::Plain, 42.)
                     .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
@@ -358,6 +380,7 @@ mod tests {
             display_name: name.into(),
             role: Role::Member,
             created_at: 0,
+            avatar: None,
         };
         let state = |muted, deafened, stream: Option<&str>| VoiceState {
             user_id: 1,

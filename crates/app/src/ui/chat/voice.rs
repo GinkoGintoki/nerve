@@ -1,6 +1,7 @@
 //! The voice part of the main screen: joining channels and voice settings.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
@@ -10,16 +11,19 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
-use nerve_app::config;
 use nerve_app::state::Change;
 use nerve_app::voice::{Call, Ended, Switches, window_key, window_modifier};
+use nerve_app::{config, sounds};
 use nerve_proto::{ChannelId, ServerEvent, UserId};
 use nerve_voice::devices::SystemDevices;
 use nerve_voice::gate::TalkMode;
+use nerve_voice::sounds::{Player, Sound};
 use nerve_voice::stream::Quality;
 use nerve_voice::{Update, VoiceSettings, keys};
 
-use super::super::widgets::{choice, choices, floating, remark, switch_row, tip_on};
+use super::super::widgets::{
+    Look, choice, choices, floating, remark, round_button, switch_row, tip_on,
+};
 use super::super::{Globals, palette};
 use super::stream::{SharePanel, Watching};
 use super::{ChatView, Panel, Place};
@@ -28,6 +32,8 @@ use super::{ChatView, Panel, Place};
 const MAX_RETRIES: u32 = 5;
 /// The settings' loudness meter and slider cover this range.
 const METER_DB: std::ops::Range<f32> = -80.0..0.0;
+/// Many messages in a row make one sound in this time.
+const BETWEEN_MESSAGES: Duration = Duration::from_secs(1);
 
 pub struct VoiceUi {
     pub(super) call: Option<Call>,
@@ -54,6 +60,12 @@ pub struct VoiceUi {
     pub(super) theater: bool,
     /// How long the buttons over it stay.
     pub(super) theater_bar_until: Option<Instant>,
+    /// You chose to join: say so once the call is connected. Joining again
+    /// after a broken connection is silent.
+    announce: bool,
+    /// Plays a sound while there's no call.
+    pub(super) play_alone: Rc<dyn Fn(Sound)>,
+    message_sound_at: Option<Instant>,
 }
 
 pub struct AudioPanel {
@@ -80,6 +92,12 @@ impl VoiceUi {
             watching: None,
             theater: false,
             theater_bar_until: None,
+            announce: false,
+            play_alone: {
+                let player = Player::default();
+                Rc::new(move |sound| player.play(sound))
+            },
+            message_sound_at: None,
         }
     }
 
@@ -91,6 +109,12 @@ impl VoiceUi {
         self.spoke.clear();
         self.share_panel = None;
         self.watching = None;
+    }
+
+    /// As if the last message had come long ago.
+    #[cfg(test)]
+    pub(super) fn forget_message_sound(&mut self) {
+        self.message_sound_at = None;
     }
 
     /// In this channel as far as the window knows, without a real call.
@@ -105,11 +129,70 @@ impl VoiceUi {
 }
 
 impl ChatView {
+    // ── Sounds ──────────────────────────────────────────────────────────
+
+    fn play(&self, sound: Sound) {
+        let settings = &self.voice.settings;
+        let wanted = match sound {
+            Sound::Message => settings.message_sound,
+            _ => settings.sounds,
+        };
+        if !wanted {
+            return;
+        }
+        match &self.voice.call {
+            // Echo cancellation must know what the microphone hears.
+            Some(call) => call.play(sound),
+            None => (self.voice.play_alone)(sound),
+        }
+    }
+
+    /// Before the event is applied.
+    fn sound_of(&mut self, event: &ServerEvent) -> Option<Sound> {
+        let ServerEvent::MessageCreated { message, .. } = event else {
+            return sounds::of_event(event, &self.chat, self.voice.channel());
+        };
+        let visible = self.in_front && self.composer_shown;
+        let reading = self.current.filter(|_| visible);
+        let recent = self.voice.message_sound_at;
+        if !sounds::announces(message, &self.chat, reading)
+            || recent.is_some_and(|at| at.elapsed() < BETWEEN_MESSAGES)
+        {
+            return None;
+        }
+        self.voice.message_sound_at = Some(Instant::now());
+        Some(Sound::Message)
+    }
+
+    /// Whether new messages make a sound; next to the list of people.
+    pub(super) fn render_bell(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (picture, tip) = if self.voice.settings.message_sound {
+            ("bell", "New messages make a sound")
+        } else {
+            ("bell-off", "New messages are silent")
+        };
+        round_button("message-sound", picture, tip, Look::Plain, 40.).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.change_settings(|s| s.message_sound = !s.message_sound, cx);
+                this.play(Sound::Message);
+            },
+        ))
+    }
+
     // ── Calls ───────────────────────────────────────────────────────────
 
     /// Apply a gateway event to the chat and the call.
     pub(super) fn apply_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) -> Change {
+        if let Some(sound) = self.sound_of(&event) {
+            self.play(sound);
+        }
         let change = self.chat.apply(event.clone());
+        if change == Change::Everything {
+            self.retry_faces();
+        }
+        if matches!(change, Change::Everything | Change::Members) {
+            self.update_faces(cx);
+        }
         if let Some(call) = &self.voice.call
             && let Err(ended) = call.event(&event, &self.chat)
         {
@@ -143,6 +226,7 @@ impl ChatView {
         if self.voice.channel() != Some(channel) {
             self.close_panels();
             self.voice.retries = 0;
+            self.voice.announce = true;
             self.start_call(channel, cx);
         }
     }
@@ -196,13 +280,23 @@ impl ChatView {
             Update::Offer { .. } | Update::Speaking(_) => false,
             _ => true,
         };
-        if update == Update::Connected(true) {
-            self.voice.retries = 0;
-        }
+        let by_key = self.voice.settings.mode == TalkMode::PushToTalk;
+        let sound = match update {
+            Update::Connected(true) => {
+                self.voice.retries = 0;
+                std::mem::take(&mut self.voice.announce).then_some(Sound::Joined)
+            }
+            Update::Speaking(true) if by_key => Some(Sound::TalkKeyDown),
+            Update::Speaking(false) if by_key => Some(Sound::TalkKeyUp),
+            _ => None,
+        };
         match call.update(update, gateway) {
             Ok(None) => {}
             Ok(Some(hint)) => self.notify_error(hint, cx),
             Err(ended) => self.call_ended(ended, cx),
+        }
+        if let Some(sound) = sound {
+            self.play(sound);
         }
         if redraw {
             cx.notify();
@@ -213,8 +307,12 @@ impl ChatView {
         let channel = self.voice.channel();
         self.voice.forget_call();
         match ended {
-            Ended::Stop(text) => self.notify_error(text, cx),
+            Ended::Stop(text) => {
+                self.play(Sound::Left);
+                self.notify_error(text, cx);
+            }
             Ended::Retry(text) if self.voice.retries >= MAX_RETRIES => {
+                self.play(Sound::Left);
                 self.notify_error(format!("Left voice: {text}."), cx);
                 if let Some(gateway) = &self.gateway {
                     gateway.send(nerve_proto::ClientEvent::VoiceLeave);
@@ -246,11 +344,16 @@ impl ChatView {
         }
         self.close_panels();
         self.voice.forget_call();
+        self.play(Sound::Left);
         cx.notify();
     }
 
     pub(super) fn switch(&mut self, change: impl FnOnce(&mut Switches), cx: &mut Context<Self>) {
+        let was = self.voice.switches;
         change(&mut self.voice.switches);
+        if let Some(sound) = sounds::of_switches(was, self.voice.switches) {
+            self.play(sound);
+        }
         if let (Some(call), Some(gateway)) = (&self.voice.call, &self.gateway) {
             call.set_switches(self.voice.switches, gateway);
         }
@@ -528,6 +631,13 @@ impl ChatView {
                 "Automatic volume",
                 settings.auto_gain,
                 |s, on| s.auto_gain = on,
+                cx,
+            ))
+            .child(filter(
+                "sounds",
+                "Sounds for mute, joining and streams",
+                settings.sounds,
+                |s, on| s.sounds = on,
                 cx,
             ));
 

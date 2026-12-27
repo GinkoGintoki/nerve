@@ -12,6 +12,7 @@ and 1080p60 screen sharing with sound. One small Rust server, one native desktop
 | `crates/proto` | Types shared by server and app: every API body and live event |
 | `crates/server` | `nerve-server`: HTTP API + live events + voice relay (str0m), SQLite storage |
 | `crates/app` | `nerve`: the desktop app (GPUI + gpui-component) |
+| `crates/update` | Signed releases, and how the app replaces itself with a new one |
 | `crates/voice` | Microphone, speakers, push-to-talk and the voice connection (libwebrtc) |
 | `crates/media-spike` | Test app that proved 1080p60 screen share + system sound |
 
@@ -27,6 +28,8 @@ Sign up with it first; that account becomes the owner and can create invites for
 Everything the server stores lives in `--data-dir` (`nerve.db`, `identity.pem` and uploads), so
 backing up that folder backs up the whole server. Keep the backup private. Logging is controlled by `NERVE_LOG`
 (e.g. `NERVE_LOG=debug`).
+
+To hand out new versions of the app, see [Releases and updates](#releases-and-updates).
 
 **Open the same port number twice in firewalls and routers: TCP for the app, UDP for voice.**
 
@@ -83,6 +86,11 @@ Click a voice channel to join: everyone in it appears over the messages. The rou
 there are microphone, headphones, screen sharing, audio settings and leaving. The settings:
 send by voice (with a level slider) or push-to-talk, echo cancellation, noise suppression
 and automatic volume. Click someone to change how loud you hear them. The system's default microphone and speakers are used.
+
+Like on Discord, short sounds tell what happens: muting, deafening, joining and leaving, streams that
+start or stop, the push-to-talk key, and new messages you don't see. The bell above the
+messages switches the last one off, **Audio** all the others. They are Nerve's own, computed while the app
+runs; `cargo run -p nerve-voice --example sounds -- <folder>` saves them as files to listen to.
 
 Push-to-talk works while a game is in front on Windows and on Linux with X11. macOS asks
 for the Accessibility permission first. On Wayland it works while Nerve is in front, and
@@ -165,20 +173,49 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 | `GET /invites/{code}` | public: invite preview |
 | `GET/POST /invites` · `DELETE /invites/{code}` | admins: manage invites |
 | `GET /users` · `GET/PATCH /users/me` · `PATCH /users/{id}` | members; owner changes roles |
+| `PUT/DELETE /users/me/avatar` · `GET /users/{id}/avatar/{name}` | your own picture (PNG or JPEG, 256×256, at most 300 KB); `User.avatar` has the name |
 | `GET/POST /channels` · `PATCH/DELETE /channels/{id}` | list; admins manage |
 | `GET/POST /channels/{id}/messages` | history (`before`/`after`/`limit`) and send |
 | `PATCH/DELETE /messages/{id}` | author edits; author or admin deletes |
+| `GET /updates/latest` · `GET /updates/{version}/{platform}` | members: the newest app, signed |
 | `GET /gateway` | WebSocket: `identify`, then `ready` + live events; voice signaling |
 
 Wire types live in [`crates/proto`](crates/proto/src/lib.rs).
 
-## Downloads (GitHub builds)
+## Releases and updates
 
-GitHub builds the app (`nerve`) and the server (`nerve-server`) for Windows (x64),
-Linux (x64) and macOS (Apple Silicon). Start a build from **Actions → CI → Run workflow**,
-by adding the label **build** to a pull request, or by pushing a tag like `v0.1.0`.
-The files appear at the bottom of the finished run under **Artifacts**. Each build also
-starts the app once on that system and saves a screenshot (`smoke-screenshot-…`).
+**Making a release:** on GitHub, **Actions → Release → Run workflow**. Leave the version empty
+for the next one, or type one like `0.3.0`. GitHub runs all checks, builds the app (`nerve`) and
+the server (`nerve-server`) for Windows (x64), starts the app once, and signs the result. Tick
+**Linux and macOS, too** to build for Linux (x64) and macOS (Apple Silicon) as well. If anything
+fails, there is no release. The files are then under **Releases**.
+
+**How it gets to everyone:** the Nerve server hands out new versions, so apps only talk to their
+own server and never get one that doesn't fit it.
+
+1. The server looks for a new release every 10 minutes. (A private repository needs a
+   [fine-grained token](https://github.com/settings/personal-access-tokens/new) with the
+   permission **Contents: Read-only** in `NERVE_GITHUB_TOKEN`. A server without internet: copy
+   `update.json` and the `nerve-….gz` files of a release into the folder `updates` in the data
+   directory. To look nowhere, set `NERVE_GITHUB_REPO` to nothing.)
+2. Running apps download the new version in the background and show **Nerve 0.3.0 is ready ·
+   Restart** above your name. Whoever doesn't click gets it with the next start.
+
+The first version that can do this has to be installed by hand, once. So does the server, always:
+when a release needs a newer server, the server says so in its log and hands out nothing until
+then. All downloads together take at most 16 Mbit/s of the server's connection (`--update-mbit`).
+
+An app accepts only what was signed with the key that GitHub keeps as the secret
+`NERVE_UPDATE_KEY`, whoever sends it, and tries whether it starts before replacing itself. If that
+key is lost, everyone has to install the next version by hand, so keep a copy in a safe place.
+A tag like `v0.3.0-test.1` makes a test release that no server hands out.
+
+## Builds for trying out
+
+Start a build from **Actions → CI → Run workflow** or by adding the label **build** to a pull
+request. The files appear at the bottom of the finished run under **Artifacts**. Each build also
+starts the app once on that system and saves a screenshot (`smoke-screenshot-…`). These builds
+don't update themselves.
 
 Every pull request gets the quicker checks only (format, lints, tests on Linux), because
 full builds on all three systems take long.
@@ -193,6 +230,7 @@ The builds aren't signed yet, so the first start shows a warning:
 ```sh
 cargo test                                  # all tests
 cargo clippy --all-targets -- -D warnings   # lints
+.github/check-next-version.sh                # how a release picks its version
 
 # load check: start a fresh server, then with the owner invite from its log:
 cargo run --release -p nerve-server --example load -- http://127.0.0.1:8080 <invite> 30 5000

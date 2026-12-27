@@ -15,6 +15,7 @@ pub mod keys;
 pub mod mixer;
 mod processing;
 mod room;
+pub mod sounds;
 pub mod stream;
 
 use std::collections::HashMap;
@@ -48,6 +49,10 @@ pub struct VoiceSettings {
     pub volumes: HashMap<UserId, f32>,
     /// How loud the watched stream's sound is, whoever's it is.
     pub stream_volume: f32,
+    /// The app's own sounds: switches, people coming and going, streams.
+    pub sounds: bool,
+    /// The one for new messages.
+    pub message_sound: bool,
 }
 
 impl Default for VoiceSettings {
@@ -65,6 +70,8 @@ impl Default for VoiceSettings {
             auto_gain: true,
             volumes: HashMap::new(),
             stream_volume: 1.0,
+            sounds: true,
+            message_sound: true,
         }
     }
 }
@@ -227,6 +234,11 @@ impl Engine {
     pub fn set_deafened(&self, deafened: bool) {
         self.controls.deafened.store(deafened, Ordering::Relaxed);
         self.playback.mixer.lock().unwrap().deafened = deafened;
+    }
+
+    /// One of the app's own sounds, for you alone.
+    pub fn play(&self, sound: sounds::Sound) {
+        self.playback.mixer.lock().unwrap().play(sound.samples());
     }
 
     /// The app's own window saw the push-to-talk key go down or up.

@@ -3,12 +3,14 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Parser;
+use nerve_server::updates::{self, GitHub, Updates};
 use nerve_server::{AppState, db::Db, tls::Certificate};
+use nerve_update::PublicKey;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "nerve-server", version, about = "Nerve chat server")]
+#[command(name = "nerve-server", version = nerve_update::VERSION, about = "Nerve chat server")]
 struct Args {
     /// Address and port to listen on.
     #[arg(long, env = "NERVE_LISTEN", default_value = "127.0.0.1:8080")]
@@ -18,6 +20,21 @@ struct Args {
     /// server by (identity.pem, which is secret). Back this up.
     #[arg(long, env = "NERVE_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
+
+    /// Where on GitHub the server looks for new versions of the app, to hand
+    /// them out. Nowhere if this is empty.
+    #[arg(long, env = "NERVE_GITHUB_REPO", default_value = "GinkoGintoki/nerve")]
+    github_repo: String,
+
+    /// Only for a private repository: a fine-grained token that may read its
+    /// contents.
+    #[arg(long, env = "NERVE_GITHUB_TOKEN", hide_env_values = true)]
+    github_token: Option<String>,
+
+    /// How much of the connection new versions of the app may take while they
+    /// go out, for everyone together, in Mbit/s.
+    #[arg(long, env = "NERVE_UPDATE_MBIT", default_value_t = updates::DEFAULT_MBIT)]
+    update_mbit: u32,
 }
 
 #[tokio::main]
@@ -40,7 +57,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", args.listen))?;
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
+        version = nerve_update::VERSION,
         addr = %listener.local_addr()?,
         data_dir = %args.data_dir.display(),
         %identity,
@@ -55,7 +72,18 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let state = AppState::new(db).with_certificate(certificate);
+    let folder = args.data_dir.join("updates");
+    let updates = Updates::of(folder, PublicKey::of_releases(), args.update_mbit);
+    let state = AppState::new(db)
+        .with_certificate(certificate)
+        .with_updates(updates);
+    let github = (!args.github_repo.trim().is_empty())
+        .then(|| GitHub::new(&args.github_repo, args.github_token.as_deref()));
+    if github.is_none() {
+        tracing::info!("NERVE_GITHUB_REPO is empty: not looking for new versions on GitHub");
+    }
+    tokio::spawn(updates::keep_checking(state.clone(), github));
+
     nerve_server::serve(listener, state, shutdown_signal()).await?;
     tracing::info!("shut down cleanly");
     Ok(())

@@ -6,17 +6,36 @@
 //! pile up, skip ahead so the delay never grows.
 //!
 //! Voices are mono and play on both sides; a shared screen's sound is stereo.
+//!
+//! The app's own short sounds ([`crate::sounds`]) come on top. In here, echo
+//! cancellation knows about them, so the others don't hear them.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const START: usize = 48 * 20;
 const LIMIT: usize = 48 * 60;
 
+/// More of the app's sounds than this at once are only noise.
+const MOST_SOUNDS: usize = 4;
+/// A sound that couldn't start for this long (the speakers were just being
+/// opened) would come too late to mean anything.
+const TOO_LATE: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub struct Mixer {
     slots: Vec<Slot>,
+    sounds: Vec<Playing>,
     /// Hear nobody (sound is still taken from the queues, and dropped).
     pub deafened: bool,
+}
+
+/// One of the app's sounds.
+struct Playing {
+    samples: Vec<f32>,
+    /// How much of it was already played.
+    at: usize,
+    since: Instant,
 }
 
 struct Slot {
@@ -76,6 +95,32 @@ impl Mixer {
         }
     }
 
+    /// Play this once (mono, 48 kHz), even when hearing nobody.
+    pub fn play(&mut self, samples: Vec<f32>) {
+        self.sounds.retain(|s| !s.too_late());
+        if self.sounds.len() < MOST_SOUNDS {
+            self.sounds.push(Playing {
+                samples,
+                at: 0,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    pub fn plays_sounds(&self) -> bool {
+        self.sounds.iter().any(|s| !s.too_late())
+    }
+
+    /// Whether the speakers have taken anything of a sound yet.
+    #[cfg(test)]
+    pub(crate) fn started(&self) -> bool {
+        self.sounds.iter().any(|s| s.at > 0)
+    }
+
+    pub fn drop_sounds(&mut self) {
+        self.sounds.clear();
+    }
+
     /// Fill `out` (interleaved stereo, 48 kHz) with everyone's sound.
     pub fn mix_stereo(&mut self, out: &mut [f32]) {
         out.fill(0.0);
@@ -97,6 +142,18 @@ impl Mixer {
                 slot.playing = false; // ran dry: gather 20 ms again
             }
         }
+        self.sounds.retain_mut(|sound| {
+            if sound.too_late() {
+                return false;
+            }
+            let rest = &sound.samples[sound.at..];
+            for (pair, s) in out.chunks_exact_mut(2).zip(rest) {
+                pair[0] += s;
+                pair[1] += s;
+            }
+            sound.at += frames.min(rest.len());
+            sound.at < sound.samples.len()
+        });
         for sample in out {
             *sample = sample.clamp(-1.0, 1.0);
         }
@@ -112,9 +169,50 @@ impl Mixer {
     }
 }
 
+impl Playing {
+    fn too_late(&self) -> bool {
+        self.at == 0 && self.since.elapsed() > TOO_LATE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_apps_sounds_play_once_on_top_and_even_when_deafened() {
+        let mut mixer = Mixer::default();
+        let slot = mixer.add_slot();
+        mixer.push(slot, &[8_192; 960]);
+        mixer.play(vec![0.5; 700]);
+        assert!(mixer.plays_sounds());
+        let mut out = [0.0; 480];
+        mixer.mix(&mut out);
+        assert_eq!(out, [0.75; 480]);
+
+        mixer.deafened = true;
+        mixer.mix(&mut out);
+        assert_eq!(out[..220], [0.5; 220]);
+        assert_eq!(out[220..], [0.0; 260]);
+        assert!(!mixer.plays_sounds());
+    }
+
+    #[test]
+    fn many_sounds_at_once_dont_pile_up_and_late_ones_are_left_out() {
+        let mut mixer = Mixer::default();
+        for _ in 0..20 {
+            mixer.play(vec![0.1; 480]);
+        }
+        let mut out = [0.0; 480];
+        mixer.mix(&mut out);
+        assert!((out[0] - 0.4).abs() < 1e-6, "{}", out[0]);
+
+        mixer.play(vec![0.5; 480]);
+        mixer.sounds[0].since = Instant::now() - TOO_LATE - Duration::from_millis(1);
+        assert!(!mixer.plays_sounds());
+        mixer.mix(&mut out);
+        assert_eq!(out, [0.0; 480]);
+    }
 
     #[test]
     fn voices_add_up_with_their_volumes() {

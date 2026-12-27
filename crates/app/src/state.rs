@@ -75,6 +75,11 @@ impl Chat {
         self.users.get(&id)
     }
 
+    /// Everyone on the server, in no order.
+    pub fn users(&self) -> impl Iterator<Item = &User> {
+        self.users.values()
+    }
+
     /// Channels in display order.
     pub fn channels(&self) -> &[Channel] {
         &self.channels
@@ -100,6 +105,11 @@ impl Chat {
         let mut users: Vec<&User> = self.users.values().collect();
         users.sort_by_key(|u| (u.display_name.to_lowercase(), u.id));
         users.into_iter().partition(|u| self.online.contains(&u.id))
+    }
+
+    /// Where and how someone is in voice.
+    pub fn voice_state(&self, user: UserId) -> Option<&VoiceState> {
+        self.voice.get(&user)
     }
 
     /// Everyone in a voice channel, sorted by name.
@@ -280,6 +290,8 @@ impl Chat {
             }
             // About this connection's own call; see `voice::Call`.
             ServerEvent::VoiceAnswer { .. } | ServerEvent::VoiceEnded { .. } => Change::Nothing,
+            // See `updater`.
+            ServerEvent::AppReleased { .. } => Change::Nothing,
         }
     }
 
@@ -407,6 +419,7 @@ mod tests {
             display_name: name.into(),
             role: Role::Member,
             created_at: 0,
+            avatar: None,
         }
     }
 

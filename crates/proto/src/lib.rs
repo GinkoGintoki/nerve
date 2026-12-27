@@ -25,6 +25,10 @@ pub const PASSWORD_LEN: std::ops::RangeInclusive<usize> = 8..=128;
 pub const CHANNEL_NAME_MAX: usize = 32;
 pub const MESSAGE_MAX: usize = 4000;
 pub const MESSAGE_PAGE_MAX: u32 = 100;
+/// Width and height of the pictures people choose for themselves.
+pub const AVATAR_SIZE: u32 = 256;
+/// Not even a PNG full of noise is bigger.
+pub const AVATAR_MAX_BYTES: usize = 300 * 1024;
 
 // ---------------------------------------------------------------------------
 // Resources
@@ -42,6 +46,17 @@ pub struct ServerInfo {
     /// Only to be believed over a connection that nobody can change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+}
+
+/// The newest app that the server hands out, at `GET /api/updates/latest`. The
+/// file for one kind of computer is at `GET /api/updates/{version}/{platform}`.
+/// `nerve-update` signs and reads it. Keep this as it is: apps from before a
+/// new [`PROTOCOL_VERSION`] get theirs this way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRelease {
+    /// JSON, kept as text because that's what was signed.
+    pub release: String,
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -86,6 +101,10 @@ pub struct User {
     pub display_name: String,
     pub role: Role,
     pub created_at: i64,
+    /// Names the picture they chose for themselves, at
+    /// `GET /api/users/{id}/avatar/{avatar}`. Another picture gets another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +449,10 @@ pub enum ServerEvent {
     /// The server ended this connection's voice session.
     VoiceEnded {
         reason: VoiceEnd,
+    },
+    /// A new version of the app can be fetched, see [`SignedRelease`].
+    AppReleased {
+        version: String,
     },
 }
 

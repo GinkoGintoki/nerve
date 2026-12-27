@@ -18,6 +18,7 @@ use gpui::{
 use gpui_component::{Root, Theme, ThemeMode};
 use nerve_app::client::Api;
 use nerve_app::config::{self, SavedSession};
+use nerve_app::updater::Updater;
 use nerve_proto::User;
 
 use chat::{ChatEvent, ChatView};
@@ -27,6 +28,8 @@ use login::{LoginEvent, LoginView};
 struct Globals {
     runtime: tokio::runtime::Handle,
     config_dir: PathBuf,
+    /// Only in releases.
+    updater: Option<Updater>,
 }
 
 impl Global for Globals {}
@@ -274,7 +277,12 @@ impl Render for NerveApp {
     }
 }
 
-pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<Duration>) {
+pub fn run(
+    runtime: tokio::runtime::Handle,
+    config_dir: PathBuf,
+    updater: Option<Updater>,
+    smoke: Option<Duration>,
+) {
     let app = Application::new().with_assets(art::Assets);
     app.run(move |cx: &mut App| {
         if let Some(stay) = smoke {
@@ -283,9 +291,13 @@ pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<D
         gpui_component::init(cx);
         art::load_fonts(cx);
         set_theme(cx);
+        if let Some(updater) = updater.clone() {
+            runtime.spawn(updater.tidy_later());
+        }
         cx.set_global(Globals {
             runtime,
             config_dir,
+            updater,
         });
         cx.bind_keys([
             KeyBinding::new("enter", chat::Send, Some("Composer > Input")),

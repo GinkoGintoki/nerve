@@ -1,17 +1,23 @@
 //! What the window shows, checked in GPUI's simulated window: nothing
 //! appears on the screen, and nothing is sent or recorded.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use nerve_app::client::Api;
+use nerve_app::config::{self, SavedSession};
+use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
+use nerve_update::Version;
+use nerve_voice::sounds::Sound;
 use nerve_voice::stream::Quality;
 
-use super::super::Globals;
+use super::super::{Globals, art};
 use super::stream::SharePanel;
-use super::{ChatView, Panel, sidebar};
+use super::{ChatEvent, ChatView, Panel, sidebar};
 
 const ME: i64 = 1;
 const STELLA: i64 = 2;
@@ -25,6 +31,7 @@ fn user(id: i64, name: &str) -> User {
         display_name: name.into(),
         role: Role::Member,
         created_at: 0,
+        avatar: None,
     }
 }
 
@@ -55,42 +62,77 @@ fn in_voice(user_id: i64, stream: Option<&str>) -> VoiceState {
     }
 }
 
+fn hi(author_id: i64, channel_id: i64) -> ServerEvent {
+    let message = Message {
+        id: 1,
+        channel_id,
+        author_id,
+        content: "hi".into(),
+        reply_to: None,
+        created_at: 0,
+        edited_at: None,
+    };
+    let nonce = None;
+    ServerEvent::MessageCreated { message, nonce }
+}
+
 /// The main screen, in a voice channel with stella, who shares her screen.
 struct Window {
     view: Entity<ChatView>,
-    _config: tempfile::TempDir,
+    config: tempfile::TempDir,
+    /// Sounds that would have been played.
+    sounds: Rc<RefCell<Vec<Sound>>>,
 }
 
 impl Window {
-    fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+    /// Just started with a remembered sign-in; the server hasn't answered.
+    fn start(user: Option<User>, cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
         // One for all tests and never stopped: Windows takes seconds to find out
         // that nothing listens (below), longer than a test runs.
         static RUNTIME: LazyLock<tokio::runtime::Runtime> =
             LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
         let config = tempfile::tempdir().unwrap();
+        let remembered = SavedSession {
+            server: "http://127.0.0.1:9".into(),
+            username: "me".into(),
+            token: Some("secret".into()),
+            identity: None,
+        };
+        config::save(config.path(), &remembered).unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_global(Globals {
                 runtime: RUNTIME.handle().clone(),
                 config_dir: config.path().to_owned(),
+                updater: None,
             });
         });
         // Nothing listens there: the window stays offline, with the state below.
-        let api = Api::new("http://127.0.0.1:9").unwrap();
+        let api = Api::new(&remembered.server).unwrap();
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let chat = gpui::AppContext::new(cx, |cx| {
-                ChatView::new(api, Some(user(ME, "me")), window, cx)
-            });
+            let chat = gpui::AppContext::new(cx, |cx| ChatView::new(api, user, window, cx));
             view = Some(chat.clone());
             Root::new(chat, window, cx)
         });
+        // In front of the user, unlike test windows usually.
+        cx.update(|window, _| window.activate_window());
         // As big as the app opens.
         cx.simulate_resize(size(px(1180.), px(760.)));
         let window = Self {
             view: view.unwrap(),
-            _config: config,
+            config,
+            sounds: Rc::default(),
         };
+        let sounds = window.sounds.clone();
+        window.update(cx, |view, _| {
+            view.voice.play_alone = Rc::new(move |sound| sounds.borrow_mut().push(sound));
+        });
+        (window, cx)
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+        let (window, cx) = Self::start(Some(user(ME, "me")), cx);
         window.update(cx, |view, cx| {
             let ready = ServerEvent::Ready {
                 user: user(ME, "me"),
@@ -119,6 +161,23 @@ impl Window {
             cx.notify();
         });
         cx.run_until_parked();
+    }
+
+    /// The sounds since the last time.
+    fn heard(&self) -> Vec<Sound> {
+        self.sounds.take()
+    }
+
+    fn event(&self, cx: &mut VisualTestContext, event: ServerEvent) {
+        self.update(cx, |view, cx| {
+            view.apply_event(event, cx);
+        });
+    }
+
+    /// Someone writes in a channel, long after the message before.
+    fn message(&self, cx: &mut VisualTestContext, author_id: i64, channel_id: i64) {
+        self.update(cx, |view, _| view.voice.forget_message_sound());
+        self.event(cx, hi(author_id, channel_id));
     }
 
     /// This many people in the channel, with you and stella.
@@ -256,6 +315,200 @@ fn the_channels_return_when_the_stream_ends(cx: &mut TestAppContext) {
     assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
 }
 
+#[gpui::test]
+fn a_new_version_is_offered_above_your_name(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(!shown(cx, "update"));
+
+    let version = || Version::new(0, 10, 12);
+    window.update(cx, |view, _| {
+        view.update.found = Some(Update::Installed(version()));
+    });
+    assert!(shown(cx, "update") && shown(cx, "restart"));
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        let (notice, button) = (place(cx, "update"), place(cx, "restart"));
+        assert!(f32::from(notice.right()) <= sidebar::WIDTH, "{notice:?}");
+        assert!(notice.contains(&button.origin) && button.right() < notice.right());
+        assert!(notice.bottom() < place(cx, "sign-out").top(), "{notice:?}");
+    }
+
+    // Nothing to start if it couldn't be installed.
+    window.update(cx, |view, _| {
+        let why = "access denied".into();
+        let version = version();
+        view.update.found = Some(Update::Refused { version, why });
+    });
+    assert!(shown(cx, "update") && !shown(cx, "restart"));
+}
+
+#[gpui::test]
+fn switches_people_and_streams_have_sounds(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert_eq!(window.heard(), [], "who was there already comes silently");
+
+    for (button, sound) in [
+        ("mute", Sound::Muted),
+        ("mute", Sound::Unmuted),
+        ("deafen", Sound::Deafened),
+        ("deafen", Sound::Undeafened),
+    ] {
+        click(cx, button);
+        assert_eq!(window.heard(), [sound], "{button}");
+    }
+
+    let state = in_voice(STELLA, None);
+    window.event(cx, ServerEvent::VoiceState { state });
+    assert_eq!(window.heard(), [Sound::StreamStopped]);
+    window.event(cx, ServerEvent::VoiceLeft { user_id: STELLA });
+    assert_eq!(window.heard(), [Sound::SomeoneLeft]);
+    let state = in_voice(STELLA, None);
+    window.event(cx, ServerEvent::VoiceState { state });
+    assert_eq!(window.heard(), [Sound::SomeoneJoined]);
+
+    // All of them can be switched off, and stay so after a restart.
+    click(cx, "voice-settings");
+    let (panel, switch) = (place(cx, "audio-panel"), place(cx, "sounds"));
+    assert!(
+        switch.is_contained_within(&panel),
+        "{switch:?} in {panel:?}"
+    );
+    click(cx, "sounds");
+    assert!(!config::load_voice(window.config.path()).sounds);
+    click(cx, "mute");
+    window.event(cx, ServerEvent::VoiceLeft { user_id: STELLA });
+    assert_eq!(window.heard(), []);
+    window.message(cx, STELLA, TEXT + 100);
+    assert_eq!(window.heard(), [Sound::Message], "has its own switch");
+
+    window.update(cx, |view, cx| view.change_settings(|s| s.sounds = true, cx));
+    click(cx, "leave-voice");
+    assert_eq!(window.heard(), [Sound::Left]);
+}
+
+#[gpui::test]
+fn your_picture_can_be_changed_above_your_name(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        click(cx, "me");
+        assert!(shown(cx, "choose-picture"));
+        assert!(!shown(cx, "use-animal"), "it's the animal already");
+        let panel = place(cx, "profile");
+        assert!(panel.top() > px(0.) && f32::from(panel.right()) <= sidebar::WIDTH);
+        assert!(panel.bottom() <= place(cx, "sign-out").top(), "{panel:?}");
+        assert!(place(cx, "choose-picture").is_contained_within(&panel));
+        click(cx, "me");
+        assert!(!shown(cx, "profile"));
+    }
+
+    // As when the server has it, with the picture already here.
+    let photo = image::RgbaImage::from_pixel(256, 256, image::Rgba([9; 4]));
+    art::set_photo(ME, "abc".into(), photo);
+    let mut with_picture = user(ME, "me");
+    with_picture.avatar = Some("abc".into());
+    let news = |user: &User| ServerEvent::UserUpdated { user: user.clone() };
+    window.event(cx, news(&with_picture));
+    assert_eq!(art::photo_name(ME).as_deref(), Some("abc"));
+    resize(cx, 760., 480.);
+    click(cx, "me");
+    let panel = place(cx, "profile");
+    assert!(panel.top() > px(0.), "too high: {panel:?}");
+    assert!(place(cx, "use-animal").is_contained_within(&panel));
+
+    // Changed on another device: this one's picture is gone at once.
+    window.event(cx, news(&user(ME, "me")));
+    assert_eq!(art::photo_name(ME), None);
+    assert!(!shown(cx, "use-animal"));
+}
+
+#[gpui::test]
+fn a_file_that_is_no_picture_changes_nothing(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    cx.executor().allow_parking();
+    let file = window.config.path().join("list.png");
+    std::fs::write(&file, "shopping list").unwrap();
+    window.update(cx, |view, cx| view.use_picture(Some(file), cx));
+    let busy = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.profile.busy);
+    let start = std::time::Instant::now();
+    while busy(cx) {
+        assert!(start.elapsed().as_secs() < 5, "never finished");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    let me = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.chat.me.clone());
+    assert_eq!(me(cx).unwrap().avatar, None);
+}
+
+#[gpui::test]
+fn messages_you_dont_see_have_a_sound(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let elsewhere = TEXT + 100;
+    window.message(cx, STELLA, TEXT);
+    assert_eq!(window.heard(), [], "it's in front of you");
+    window.message(cx, STELLA, elsewhere);
+    assert_eq!(window.heard(), [Sound::Message]);
+
+    cx.deactivate_window();
+    window.message(cx, STELLA, TEXT);
+    assert_eq!(
+        window.heard(),
+        [Sound::Message],
+        "you're in another program"
+    );
+    window.message(cx, ME, TEXT);
+    assert_eq!(window.heard(), [], "your own, from another device");
+    // Many at once make one sound.
+    window.message(cx, STELLA, TEXT);
+    for _ in 0..3 {
+        window.event(cx, hi(STELLA, TEXT));
+    }
+    assert_eq!(window.heard(), [Sound::Message]);
+
+    // The bell switches it off, and lets you hear it when it's back on.
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        let (bell, people) = (place(cx, "message-sound"), place(cx, "people"));
+        assert!(!overlap(bell, people), "{bell:?} {people:?}");
+        assert!(f32::from(bell.left()) > sidebar::WIDTH, "{bell:?}");
+        click(cx, "message-sound");
+        window.message(cx, STELLA, elsewhere);
+        assert_eq!(window.heard(), []);
+        click(cx, "message-sound");
+        assert_eq!(window.heard(), [Sound::Message]);
+    }
+}
+
+/// The server from last time may be gone for good. Without a way out, the app
+/// would show an empty window on every start.
+#[gpui::test]
+fn you_can_leave_a_server_that_never_answers(cx: &mut TestAppContext) {
+    let (window, cx) = Window::start(None, cx);
+    assert!(shown(cx, "banner"));
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        let button = place(cx, "sign-out");
+        assert!(f32::from(button.right()) <= sidebar::WIDTH, "{button:?}");
+        assert!(f32::from(button.bottom()) <= height, "{button:?}");
+    }
+
+    let left = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.update(|_, cx| {
+        let left = left.clone();
+        cx.subscribe(&window.view, move |_, event, _| {
+            let ChatEvent::SignedOut { notice } = event;
+            left.set(notice.is_none());
+        })
+        .detach();
+    });
+    click(cx, "sign-out");
+    assert!(left.get(), "the sign-in screen doesn't come");
+    // The next start asks, too, and suggests the same server and name.
+    let saved = config::load(window.config.path()).unwrap();
+    assert_eq!(saved.token, None);
+    assert_eq!(saved.username, "me");
+}
+
 /// The window's own keys (push-to-talk where it can't be read system-wide)
 /// only arrive while something in the window has the keyboard.
 #[gpui::test]
@@ -382,6 +635,7 @@ fn panels_open_and_close_with_their_buttons(cx: &mut TestAppContext) {
         ("voice-settings", Panel::Audio, "audio-panel"),
         ("people", Panel::People, "members"),
         ("person-2", Panel::Volume(STELLA), "volume"),
+        ("me", Panel::Profile, "profile"),
     ] {
         click(cx, button);
         assert!(open(cx, panel), "{button} doesn't open anything");

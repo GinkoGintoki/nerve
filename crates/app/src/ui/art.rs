@@ -6,11 +6,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AssetSource, Bounds, ContentMask, Corners, Div, Hsla, Image, ImageFormat, IntoElement,
     ParentElement, RenderImage, SharedString, Styled, canvas, div, point, px, rgb, size,
 };
 use gpui_component::{Icon, Sizable};
+use image::RgbaImage;
+use image::imageops::{self, FilterType};
 
 /// `("fox", "<svg…")` for every named file in a folder of `assets`.
 macro_rules! drawings {
@@ -25,7 +28,7 @@ macro_rules! drawings {
 /// One color each; takes the color of the text around it. gpui-component's
 /// own widgets look some of these up by name too.
 const ICONS: &[(&str, &str)] = &drawings!("icons":
-    "audio-settings", "channels", "circle-check", "circle-x", "close", "full-screen", "hash",
+    "audio-settings", "bell", "bell-off", "channels", "circle-check", "circle-x", "close", "full-screen", "hash",
     "headphones", "headphones-off", "invite", "leave", "loader", "maximize", "microphone",
     "microphone-off", "minimize", "people", "plus", "restore", "send", "share-screen", "sign-out",
     "voice", "window",
@@ -111,12 +114,71 @@ fn look(user: i64) -> (usize, usize) {
 struct Drawn {
     /// By animal and width in screen pixels.
     animals: HashMap<(usize, u32), Arc<RenderImage>>,
+    /// By person.
+    photos: HashMap<i64, Photo>,
+    /// Not shown any more, but still on the graphics card.
+    outdated: Vec<Arc<RenderImage>>,
     /// The last one of each, with its width in screen pixels.
     landscapes: HashMap<Landscape, (u32, Arc<RenderImage>)>,
 }
 
+/// The picture someone chose instead of their animal.
+struct Photo {
+    name: String,
+    picture: RgbaImage,
+    /// Without see-through parts.
+    solid: bool,
+    /// By width in screen pixels.
+    drawn: HashMap<u32, Arc<RenderImage>>,
+}
+
+impl Photo {
+    /// The graphics card alone would make a small copy look ragged.
+    fn draw(&mut self, width: u32) -> Arc<RenderImage> {
+        let picture = &self.picture;
+        let drawn = self.drawn.entry(width).or_insert_with(|| {
+            let mut small = imageops::resize(picture, width, width, FilterType::Lanczos3);
+            for pixel in small.pixels_mut() {
+                pixel.0.swap(0, 2); // GPUI wants blue first
+            }
+            Arc::new(RenderImage::new(vec![image::Frame::new(small)]))
+        });
+        drawn.clone()
+    }
+}
+
 thread_local! {
     static DRAWN: RefCell<Drawn> = RefCell::default();
+}
+
+/// Which picture of someone is shown instead of their animal, if any.
+pub fn photo_name(user: i64) -> Option<String> {
+    DRAWN.with_borrow(|drawn| drawn.photos.get(&user).map(|p| p.name.clone()))
+}
+
+pub fn set_photo(user: i64, name: String, picture: RgbaImage) {
+    forget_photo(user);
+    let photo = Photo {
+        name,
+        solid: picture.pixels().all(|p| p.0[3] == 255),
+        picture,
+        drawn: HashMap::new(),
+    };
+    DRAWN.with_borrow_mut(|drawn| drawn.photos.insert(user, photo));
+}
+
+pub fn forget_photo(user: i64) {
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some(photo) = drawn.photos.remove(&user) {
+            drawn.outdated.extend(photo.drawn.into_values());
+        }
+    });
+}
+
+/// On another server, the same ids are other people.
+pub fn forget_photos() {
+    let users: Vec<_> = DRAWN.with_borrow(|drawn| drawn.photos.keys().copied().collect());
+    users.into_iter().for_each(forget_photo);
 }
 
 fn draw(svg: &str, width: u32, height: u32, cx: &App) -> Option<Arc<RenderImage>> {
@@ -140,11 +202,11 @@ fn draw(svg: &str, width: u32, height: u32, cx: &App) -> Option<Arc<RenderImage>
     }
     let size = image.size(0);
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
-    let image = image::RgbaImage::from_raw(width, height, pixels)?;
+    let image = RgbaImage::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
 }
 
-/// Someone's animal in a circle.
+/// Someone's picture in a circle: the one they chose, or their animal.
 pub fn avatar(user: i64, diameter: f32) -> Div {
     avatar_in_motion(user, diameter, diameter)
 }
@@ -152,11 +214,19 @@ pub fn avatar(user: i64, diameter: f32) -> Div {
 /// An avatar that changes its size: drawn once, for `largest`.
 pub fn avatar_in_motion(user: i64, diameter: f32, largest: f32) -> Div {
     let (animal, color) = look(user);
+    // Its color would shine through at the edge.
+    let covered = DRAWN.with_borrow(|drawn| drawn.photos.get(&user).is_some_and(|p| p.solid));
     let picture = canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let width = (largest * window.scale_factor()).ceil() as u32;
             let image = DRAWN.with_borrow_mut(|drawn| {
+                for old in drawn.outdated.drain(..) {
+                    let _ = window.drop_image(old);
+                }
+                if let Some(photo) = drawn.photos.get_mut(&user) {
+                    return Some(photo.draw(width));
+                }
                 let known = drawn.animals.get(&(animal, width)).cloned();
                 known.or_else(|| {
                     let image = draw(ANIMALS[animal].1, width, width, cx)?;
@@ -174,7 +244,7 @@ pub fn avatar_in_motion(user: i64, diameter: f32, largest: f32) -> Div {
         .flex_none()
         .size(px(diameter))
         .rounded_full()
-        .bg(rgb(COLORS[color]))
+        .when(!covered, |d| d.bg(rgb(COLORS[color])))
         .child(picture.size_full())
 }
 
@@ -269,6 +339,29 @@ mod tests {
         assert_eq!(animals.len(), 16, "the first 16 are all different animals");
         assert_eq!(look(5), look(5));
         look(-1); // no panic
+    }
+
+    #[test]
+    fn a_chosen_picture_takes_the_animals_place() {
+        let orange = RgbaImage::from_pixel(256, 256, image::Rgba([250, 140, 20, 255]));
+        assert_eq!(photo_name(7), None);
+        set_photo(7, "first".into(), orange);
+        assert_eq!(photo_name(7).as_deref(), Some("first"));
+        let draw = |user, width| {
+            DRAWN.with_borrow_mut(|drawn| drawn.photos.get_mut(&user).unwrap().draw(width))
+        };
+        let small = draw(7, 38);
+        assert_eq!(small.size(0).width.0, 38);
+        assert_eq!(small.as_bytes(0).unwrap()[..4], [20, 140, 250, 255]);
+        assert!(Arc::ptr_eq(&small, &draw(7, 38)), "drawn again");
+
+        // The old one leaves the graphics card, too.
+        let clear = RgbaImage::from_pixel(256, 256, image::Rgba([0; 4]));
+        set_photo(7, "second".into(), clear);
+        assert_eq!(DRAWN.with_borrow(|d| d.outdated.len()), 1);
+        assert!(!DRAWN.with_borrow(|d| d.photos[&7].solid));
+        forget_photos();
+        assert_eq!(photo_name(7), None);
     }
 
     #[gpui::test]

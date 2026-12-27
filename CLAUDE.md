@@ -33,7 +33,7 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
 - Look: "Twilight" (chosen by the owner 2026-12-26). One landscape for every channel: nothing may
   depend on a channel's name. Everything about a watched stream is at the bottom, next to the
-  microphone. Animals are handed out by user id (`ui/art.rs`); own photos come with profiles (#12).
+  microphone. Animals are handed out by user id (`ui/art.rs`), until someone chooses a picture.
   Texts are English for now; Russian comes later, as a switch in the settings.
 - `ui/art.rs` draws the SVGs of `assets/` in the size they're shown in and keeps the result;
   `ui/frame.rs` is the window's own title bar (none from the system: the top of each screen moves
@@ -58,6 +58,14 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   app on the same computer must listen on 0.0.0.0 there, or voice never connects.
 - Don't build Nerve in the owner's local Docker: other containers share its small disk, and our
   builds have filled it before. Use GitHub Actions for Linux, or ask first.
+- The Linux *server* can be built on Windows without Docker or GitHub:
+  `cargo-zigbuild` and `ziglang` (from pip, in a venv) and the target `x86_64-unknown-linux-gnu`,
+  then `cargo-zigbuild zigbuild --release -p nerve-server --bin nerve-server --target
+  x86_64-unknown-linux-gnu.2.36` (the glibc of Debian 12 and newer). The app can't be built so.
+- Avatars: the app takes the middle of any picture (256×256, JPEG, or PNG if see-through), the
+  server only checks size and format and keeps it in `nerve.db`. `User.avatar` is its hash, so a
+  new picture has a new address. Database version 3: a server from before can't open it.
+- The server talks to GitHub with `ureq`, which stays at 3.5 while Cargo.lock has rustls 0.23.46.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
   Never capture the whole screen. macOS doesn't draw hidden windows or a locked screen: the picture
@@ -65,6 +73,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   and fake sound devices can be looked at without disturbing the owner. Build it in its own folder
   *and* target folder, without `--example` (that turns on GPUI's `test-support`).
 - Watching 1440p60 costs the app 34% of one core and 95 MB on an M1 Pro, drawn at 60 fps.
+
+## Releases and updates (crates/update, server `updates.rs`, app `updater.rs`)
+- The version comes from the release, not from Cargo.toml: `release.yml` sets `NERVE_VERSION` while
+  building. Without it (`nerve_update::RELEASE` is `None`) an app never replaces itself.
+- `crates/update/public-key.txt` belongs to the GitHub secret `NERVE_UPDATE_KEY`. Never change it:
+  apps out there would refuse every later release.
+- Breaking the wire format? Raise `PROTOCOL_VERSION`: a server hands out only apps that speak its
+  own. Leave `/api/updates/…` and `SignedRelease` as they are, so that older apps can still update.
+- The new version is asked `--version` before it takes over: it must answer that without a window,
+  a config folder or a network, or no app will ever update to it.
+- Running programs can be renamed on every system, not overwritten; the old file goes away 20 s
+  after the next start. GPUI's own `restart` isn't used: on macOS it opens a plain program in
+  Terminal. The new process waits for the end of its standard input, which the old one holds.
+- The Release button only shows up on GitHub once `release.yml` is on `main`.
 
 ## Encryption (crates/tls, server `tls.rs`, app `client.rs`)
 - No domain, no authority: the server makes its own certificate (`identity.pem` in the data folder)
@@ -99,6 +121,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   non-empty push-to-talk key in tests: it opens macOS's Accessibility question.
 - Linux builds need clang >= 21 (`.github/install-linux-packages.sh`); Windows needs the static C
   runtime (`.cargo/config.toml`).
+
+- The app's own sounds (`crates/voice/src/sounds.rs`, rules in `crates/app/src/sounds.rs`) are
+  computed, in Discord's manner but not its recordings (copyright). In a call they must go through
+  the call's mixer: only then echo cancellation removes them from the microphone. Without a call,
+  `Player` opens the speakers for as long as something plays (sound starts after 20-30 ms). Window
+  tests replace `play_alone`, so they are silent.
 
 ## Screen sharing (same connection as voice; `crates/voice/src/stream.rs`)
 - Every media section has a `TrackKind` (Voice, Screen, ScreenSound). The offer names the client's

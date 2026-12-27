@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
+use nerve_app::avatar;
 use nerve_app::client::{Api, Gateway, GatewayUpdate, Page};
 use nerve_app::state::Chat;
 use nerve_proto::{ClientEvent, ServerEvent};
@@ -263,6 +264,54 @@ async fn history_pages_back_to_the_start() {
     assert_eq!(log.messages.len(), 120);
     assert_eq!(log.messages.first().unwrap().content, "m0");
     assert_eq!(log.messages.last().unwrap().content, "m119");
+}
+
+#[tokio::test]
+async fn a_friends_new_picture_arrives_at_once() {
+    let server = start().await;
+    let ana = server.owner().await;
+    let ben = member(&server, &ana, "ben").await;
+    let (_gateway, mut updates) = gateway(&ana);
+    let ready = next_event(&mut updates).await;
+    let mut chat = Chat::default();
+    chat.apply(ready);
+
+    // Like a photo: soft shapes with some noise, 12 megapixels.
+    let photo = image::RgbImage::from_fn(4000, 3000, |x, y| {
+        let wave = |a: u32, b: f32| ((a as f32 / b).sin() * 90.) as i32 + 128;
+        let noise = ((x * 7919) ^ (y * 104_729)) % 13;
+        image::Rgb([wave(x, 310.), wave(y, 270.), wave(x + y, 500.)].map(|c| c as u8 + noise as u8))
+    });
+    let file = tempfile::NamedTempFile::with_suffix(".jpg").unwrap();
+    photo.save(file.path()).unwrap();
+
+    let start = std::time::Instant::now();
+    let packed = avatar::from_file(file.path()).unwrap();
+    let shrunk = start.elapsed();
+    let size = packed.len();
+    let start = std::time::Instant::now();
+    let changed = ben.set_avatar(Some(packed.clone())).await.unwrap();
+    until(&mut updates, &mut chat, |e| {
+        matches!(e, ServerEvent::UserUpdated { .. })
+    })
+    .await;
+    let name = chat.user(changed.id).unwrap().avatar.clone().unwrap();
+    let received = ana.avatar(changed.id, &name).await.unwrap();
+    println!(
+        "12 megapixels become {} KB in {shrunk:?}; a friend has them after {:?}",
+        size / 1024,
+        start.elapsed()
+    );
+    assert_eq!(received, packed);
+    avatar::unpack(&received).unwrap();
+    assert!(size < 100 * 1024, "{size} bytes");
+
+    let changed = ben.set_avatar(None).await.unwrap();
+    assert_eq!(changed.avatar, None);
+    let problem = ana.avatar(changed.id, &name).await.unwrap_err();
+    assert_eq!(problem.to_string(), "no such picture");
+    let problem = ben.set_avatar(Some(b"nonsense".to_vec())).await;
+    assert!(problem.unwrap_err().to_string().contains("256"));
 }
 
 #[tokio::test]

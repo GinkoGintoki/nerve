@@ -1,6 +1,6 @@
 # Checks on every pull request (Linux only: quicker), plus downloadable builds
 # of the app and server for Windows, Linux and macOS when started by hand
-# (Actions → CI → Run workflow), for a version tag like v0.1.0, or for a pull
+# (Actions → CI → Run workflow), for a release (release.yml), or for a pull
 # request carrying the label "build".
 #
 # Full builds take long, so they don't run on every push.
@@ -12,8 +12,17 @@ on:
     types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: The version that is released, like 0.2.0
+        required: true
+        type: string
+      systems:
+        description: What to build for, as a JSON list. All if empty
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,6 +32,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_TOOLCHAIN: "1.92.0"
+
+permissions:
+  contents: read
 
 jobs:
   checks:
@@ -41,6 +53,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - run: .github/check-next-version.sh
       - run: cargo fmt --all --check
       # media-spike is a local test app (and needs macOS's ScreenCaptureKit).
       - run: cargo clippy --workspace --exclude media-spike --all-targets -- -D warnings
@@ -70,7 +83,7 @@ jobs:
   sound-windows:
     name: Computer sound check (Windows)
     if: >-
-      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch' || inputs.version != '' ||
       contains(github.event.pull_request.labels.*.name, 'build')
     runs-on: windows-2022
     timeout-minutes: 20
@@ -99,17 +112,16 @@ jobs:
   build:
     name: Build ${{ matrix.name }}
     if: >-
-      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch' || inputs.version != '' ||
       contains(github.event.pull_request.labels.*.name, 'build')
     needs: checks
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: windows-x64, os: windows-2022, exe: ".exe" }
-          - { name: linux-x64, os: ubuntu-24.04, exe: "" }
-          - { name: macos-arm64, os: macos-latest, exe: "" }
-    runs-on: ${{ matrix.os }}
+        name: ${{ fromJSON(inputs.systems || '["windows-x64", "linux-x64", "macos-arm64"]') }}
+    runs-on: >-
+      ${{ matrix.name == 'windows-x64' && 'windows-2022' ||
+      matrix.name == 'linux-x64' && 'ubuntu-24.04' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux libraries
@@ -122,7 +134,22 @@ jobs:
         with:
           key: release
       - name: Build app and server
+        env:
+          # Only a release knows its version, and only releases update
+          # themselves (crates/update).
+          NERVE_VERSION: ${{ inputs.version }}
         run: cargo build --release -p nerve-app -p nerve-server
+      - name: The version is right
+        if: inputs.version != ''
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          for program in nerve nerve-server; do
+            says=$(./target/release/$program --version)
+            echo "$says"
+            [ "$says" = "$program $VERSION" ]
+          done
 
       # Lists what can be shared and captures the first screen for 3 s
       # (macOS has its own check below).

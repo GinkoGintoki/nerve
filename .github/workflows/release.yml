@@ -1,0 +1,98 @@
+# Makes a release: Actions → Release → Run workflow. All checks and builds run
+# first (ci.yml); if one fails, there is no release. The Nerve server fetches
+# the release by itself, and the apps update themselves from there.
+#
+# For Windows only, unless "Linux and macOS, too" is ticked (the checks run on
+# Linux either way). Apps on a system that a release leaves out stay as they are.
+#
+# A tag like v0.2.0 does the same. One like v0.2.0-test.1 makes a test version,
+# which no server hands out.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, like 0.2.0. Leave it empty for the next one
+        required: false
+        type: string
+      all_systems:
+        description: Linux and macOS, too
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags: ["v*"]
+
+# One after the other, and never stop one halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Choose the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.choose.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+        run: |
+          latest=$(gh release view --json tagName --jq .tagName 2> /dev/null || true)
+          version=$(.github/next-version.sh "$WANTED" "$latest")
+          if [ "$GITHUB_EVENT_NAME" != push ] && git ls-remote --exit-code --tags origin "v$version"; then
+            echo "there is a v$version already"; exit 1
+          fi
+          echo "after ${latest:-nothing}: $version" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      systems: ${{ !inputs.all_systems && '["windows-x64"]' || '' }}
+
+  publish:
+    name: Publish
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nerve-{app,server}-*
+          path: built
+      - name: Build the packer
+        run: cargo build --release -p nerve-update --bin sign-release
+      - name: Pack and sign
+        env:
+          NERVE_UPDATE_KEY: ${{ secrets.NERVE_UPDATE_KEY }}
+        run: |
+          .github/pack-release.sh "$VERSION" built release ./target/release/sign-release
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test=(); case "$VERSION" in *-*) test=(--prerelease);; esac
+          # Not visible before all files are there.
+          gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" \
+            --title "Nerve $VERSION" --notes-file notes.md --generate-notes "${test[@]}"
+          gh release edit "v$VERSION" --draft=false

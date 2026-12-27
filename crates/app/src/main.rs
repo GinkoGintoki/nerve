@@ -12,6 +12,14 @@
 mod ui;
 
 fn main() -> anyhow::Result<()> {
+    // Asked by the version before this one, to see that this one starts here.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("nerve {}", nerve_update::VERSION);
+        return Ok(());
+    }
+    // First of all: it looks where this program's file is.
+    let updater = nerve_app::updater::Updater::of_this_app();
+    nerve_update::wait_for_previous();
     // Networking runs on a small Tokio runtime; the UI has its own executor.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -33,7 +41,7 @@ fn main() -> anyhow::Result<()> {
     };
     // Includes GPUI's own troubles, e.g. with the graphics card.
     nerve_app::logging::start(&config_dir);
-    ui::run(runtime.handle().clone(), config_dir, smoke);
+    ui::run(runtime.handle().clone(), config_dir, updater, smoke);
     drop(runtime);
     Ok(())
 }

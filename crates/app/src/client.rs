@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use nerve_proto::{
     ApiError, AuthResponse, Channel, ChannelId, ChannelKind, ClientEvent, CreateChannelRequest,
     CreateInviteRequest, CreateMessageRequest, Invite, InvitePreview, LoginRequest, Message,
-    MessageId, RegisterRequest, ServerEvent, ServerInfo, User, close_code,
+    MessageId, RegisterRequest, ServerEvent, ServerInfo, SignedRelease, User, UserId, close_code,
 };
 use nerve_tls::rustls::ClientConfig;
 use nerve_tls::rustls::pki_types::ServerName;
@@ -203,27 +203,37 @@ impl Api {
         path: &str,
         body: Option<&(impl Serialize + ?Sized)>,
     ) -> Result<T, ClientError> {
-        let mut request = self
-            .http
-            .request(method, format!("{}/api{path}", self.base));
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
+        let mut request = self.request(method, path);
         if let Some(body) = body {
             request = request.json(body);
         }
+        let bytes = Self::reply(request).await?;
+        let bytes = if bytes.is_empty() {
+            &b"null"[..]
+        } else {
+            &bytes
+        };
+        serde_json::from_slice(bytes)
+            .map_err(|_| ClientError::Network("unexpected reply; is this a Nerve server?".into()))
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let request = self
+            .http
+            .request(method, format!("{}/api{path}", self.base));
+        match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+
+    /// The whole body of a good reply.
+    async fn reply(request: reqwest::RequestBuilder) -> Result<Vec<u8>, ClientError> {
         let response = request.send().await.map_err(failed)?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(failed)?;
         if status.is_success() {
-            let bytes = if bytes.is_empty() {
-                &b"null"[..]
-            } else {
-                &bytes
-            };
-            serde_json::from_slice(bytes).map_err(|_| {
-                ClientError::Network("unexpected reply; is this a Nerve server?".into())
-            })
+            Ok(bytes.into())
         } else {
             Err(match serde_json::from_slice::<ApiError>(&bytes) {
                 Ok(error) => ClientError::Api {
@@ -278,6 +288,34 @@ impl Api {
     pub async fn me(&self) -> Result<User, ClientError> {
         self.call(reqwest::Method::GET, "/users/me", None::<&()>)
             .await
+    }
+
+    /// Show this picture (from [`crate::avatar::from_file`]) to everyone
+    /// instead of your animal, or the animal again.
+    pub async fn set_avatar(&self, picture: Option<Vec<u8>>) -> Result<User, ClientError> {
+        let path = "/users/me/avatar";
+        let request = match picture {
+            Some(picture) => self.request(reqwest::Method::PUT, path).body(picture),
+            None => self.request(reqwest::Method::DELETE, path),
+        };
+        match Self::reply(request).await {
+            Ok(user) => serde_json::from_slice(&user)
+                .map_err(|_| ClientError::Network("unexpected reply".into())),
+            Err(ClientError::Api {
+                status: 404, code, ..
+            }) => Err(ClientError::Api {
+                status: 404,
+                code,
+                message: "this Nerve server is too old for that and needs an update".into(),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The picture that [`User::avatar`] names.
+    pub async fn avatar(&self, user: UserId, name: &str) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/users/{user}/avatar/{name}");
+        Self::reply(self.request(reqwest::Method::GET, &path)).await
     }
 
     pub async fn preview_invite(&self, code: &str) -> Result<InvitePreview, ClientError> {
@@ -372,6 +410,51 @@ impl Api {
         };
         self.call(reqwest::Method::POST, "/channels", Some(&body))
             .await
+    }
+
+    /// The newest app the server hands out, if any.
+    pub async fn latest_release(&self) -> Result<Option<SignedRelease>, ClientError> {
+        let latest = self.call(reqwest::Method::GET, "/updates/latest", None::<&()>);
+        match latest.await {
+            Ok(release) => Ok(Some(release)),
+            // It has none, or is itself from before there were any.
+            Err(ClientError::Api { status: 404, .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The packed app of that release for one kind of computer, which has
+    /// `size` bytes. As slow as the server likes, but never without end.
+    pub async fn release_file(
+        &self,
+        version: &str,
+        platform: &str,
+        size: u64,
+    ) -> Result<Vec<u8>, ClientError> {
+        const STALLED: Duration = Duration::from_secs(60);
+        let url = format!("{}/api/updates/{version}/{platform}", self.base);
+        let mut request = self.http.get(url).timeout(Duration::from_secs(2 * 3600));
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let mut reply = request.send().await.map_err(failed)?;
+        if !reply.status().is_success() {
+            let status = reply.status();
+            return Err(ClientError::Network(format!("HTTP {status}")));
+        }
+        let mut content = Vec::new();
+        loop {
+            let piece = tokio::time::timeout(STALLED, reply.chunk())
+                .await
+                .map_err(|_| ClientError::Network("the download stalled".into()))?;
+            let Some(piece) = piece.map_err(failed)? else {
+                return Ok(content);
+            };
+            content.extend_from_slice(&piece);
+            if content.len() as u64 > size {
+                return Err(ClientError::Network("more than was announced".into()));
+            }
+        }
     }
 }
 

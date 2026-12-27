@@ -1,0 +1,25 @@
+[package]
+name = "nerve-update"
+description = "Signed releases of the Nerve app, and installing them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+ed25519-dalek = "3.0.0"
+flate2 = "1.1.11"
+getrandom = "0.4.3"
+hex = "0.4.3"
+nerve-proto = { version = "0.1.0", path = "../proto" }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

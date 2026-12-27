@@ -363,6 +363,13 @@ impl LoginView {
 
 /// Below this height of the window, the form gets smaller to fit.
 const ROOM_FOR_FORM: f32 = 650.;
+/// Left of the form. On a Mac, the window's buttons are there: in a low window
+/// the form reaches up to them.
+const LEFT_OF_FORM: f32 = if frame::LEFT_OF_TOP_ROW > 0. {
+    frame::LEFT_OF_TOP_ROW + 14.
+} else {
+    28.
+};
 
 fn labeled(label: &'static str, input: &Entity<InputState>, tight: bool) -> Div {
     div()
@@ -510,7 +517,8 @@ impl Render for LoginView {
             .child(
                 div()
                     .size_full()
-                    .px(px(28.))
+                    .pl(px(LEFT_OF_FORM))
+                    .pr(px(28.))
                     .py(px(10.))
                     .flex()
                     .items_center()
@@ -570,6 +578,7 @@ mod tests {
                 let form = place(cx, "sign-in");
                 let inside = Bounds::new(gpui::Point::default(), whole);
                 assert!(form.is_contained_within(&inside), "{what}: {form:?}");
+                assert!(form.left() >= px(frame::LEFT_OF_TOP_ROW), "{what}");
                 let submit = place(cx, "submit");
                 assert!(submit.is_contained_within(&form), "{what}: {submit:?}");
                 tabs.push(place(cx, "tab-join"));

@@ -18,11 +18,16 @@ pub struct Server {
     pub base: String,
     pub db: Db,
     pub owner_invite: String,
+    pub state: AppState,
     http: reqwest::Client,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
 
 pub async fn start() -> Server {
+    start_with(|state| state).await
+}
+
+pub async fn start_with(change: impl FnOnce(AppState) -> AppState) -> Server {
     let db = Db::open_in_memory().unwrap();
     let owner_invite = nerve_server::owner_invite_if_needed(&db)
         .await
@@ -31,17 +36,15 @@ pub async fn start() -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(nerve_server::serve(
-        listener,
-        AppState::new(db.clone()),
-        async {
-            let _ = stopped.await;
-        },
-    ));
+    let state = change(AppState::new(db.clone()));
+    tokio::spawn(nerve_server::serve(listener, state.clone(), async {
+        let _ = stopped.await;
+    }));
     Server {
         base: format!("http://{addr}"),
         db,
         owner_invite,
+        state,
         http: reqwest::Client::new(),
         _stop: stop,
     }
@@ -69,6 +72,14 @@ impl Server {
         let status = res.status().as_u16();
         let text = res.text().await.unwrap();
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Status code and body, whatever it is.
+    pub async fn download(&self, path: &str, token: &str) -> (u16, Vec<u8>) {
+        let request = self.http.get(format!("{}{path}", self.base));
+        let reply = request.bearer_auth(token).send().await.unwrap();
+        let status = reply.status().as_u16();
+        (status, reply.bytes().await.unwrap().to_vec())
     }
 
     pub async fn get(&self, path: &str, token: Option<&str>) -> Reply {
