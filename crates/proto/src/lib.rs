@@ -25,6 +25,10 @@ pub const PASSWORD_LEN: std::ops::RangeInclusive<usize> = 8..=128;
 pub const CHANNEL_NAME_MAX: usize = 32;
 pub const MESSAGE_MAX: usize = 4000;
 pub const MESSAGE_PAGE_MAX: u32 = 100;
+/// Width and height of the pictures people choose for themselves.
+pub const AVATAR_SIZE: u32 = 256;
+/// Not even a PNG full of noise is bigger.
+pub const AVATAR_MAX_BYTES: usize = 300 * 1024;
 
 // ---------------------------------------------------------------------------
 // Resources
@@ -93,6 +97,10 @@ pub struct User {
     pub display_name: String,
     pub role: Role,
     pub created_at: i64,
+    /// Names the picture they chose for themselves, at
+    /// `GET /api/users/{id}/avatar/{avatar}`. Another picture gets another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

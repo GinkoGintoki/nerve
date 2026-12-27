@@ -1,17 +1,18 @@
 //! HTTP API routes under `/api`, plus the shared error type and extractors.
 
 mod accounts;
+mod avatars;
 mod chat;
 mod validate;
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
-use nerve_proto::{PROTOCOL_VERSION, ServerInfo};
+use nerve_proto::{AVATAR_MAX_BYTES, PROTOCOL_VERSION, ServerInfo};
 use serde::de::DeserializeOwned;
 
 use crate::{AppState, gateway, updates};
@@ -34,7 +35,14 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/users", get(accounts::list_users))
         .route("/users/me", get(accounts::me).patch(accounts::update_me))
+        .route(
+            "/users/me/avatar",
+            put(avatars::set)
+                .delete(avatars::remove)
+                .layer(DefaultBodyLimit::max(AVATAR_MAX_BYTES)),
+        )
         .route("/users/{id}", patch(accounts::update_user))
+        .route("/users/{id}/avatar/{name}", get(avatars::get))
         .route(
             "/channels",
             get(chat::list_channels).post(chat::create_channel),

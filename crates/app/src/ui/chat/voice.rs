@@ -187,6 +187,12 @@ impl ChatView {
             self.play(sound);
         }
         let change = self.chat.apply(event.clone());
+        if change == Change::Everything {
+            self.retry_faces();
+        }
+        if matches!(change, Change::Everything | Change::Members) {
+            self.update_faces(cx);
+        }
         if let Some(call) = &self.voice.call
             && let Err(ended) = call.event(&event, &self.chat)
         {

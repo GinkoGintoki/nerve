@@ -73,6 +73,7 @@ mod tests {
             display_name: "me".into(),
             role: Role::Member,
             created_at: 0,
+            avatar: None,
         });
         chat
     }

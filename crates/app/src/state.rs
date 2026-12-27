@@ -75,6 +75,11 @@ impl Chat {
         self.users.get(&id)
     }
 
+    /// Everyone on the server, in no order.
+    pub fn users(&self) -> impl Iterator<Item = &User> {
+        self.users.values()
+    }
+
     /// Channels in display order.
     pub fn channels(&self) -> &[Channel] {
         &self.channels
@@ -414,6 +419,7 @@ mod tests {
             display_name: name.into(),
             role: Role::Member,
             created_at: 0,
+            avatar: None,
         }
     }
 

@@ -4970,6 +4970,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "if-addrs",
+ "image",
  "nerve-proto",
  "nerve-update",
  "reqwest 0.13.5",

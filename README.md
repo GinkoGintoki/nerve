@@ -153,6 +153,7 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 | `GET /invites/{code}` | public: invite preview |
 | `GET/POST /invites` · `DELETE /invites/{code}` | admins: manage invites |
 | `GET /users` · `GET/PATCH /users/me` · `PATCH /users/{id}` | members; owner changes roles |
+| `PUT/DELETE /users/me/avatar` · `GET /users/{id}/avatar/{name}` | your own picture (PNG or JPEG, 256×256, at most 300 KB); `User.avatar` has the name |
 | `GET/POST /channels` · `PATCH/DELETE /channels/{id}` | list; admins manage |
 | `GET/POST /channels/{id}/messages` | history (`before`/`after`/`limit`) and send |
 | `PATCH/DELETE /messages/{id}` | author edits; author or admin deletes |

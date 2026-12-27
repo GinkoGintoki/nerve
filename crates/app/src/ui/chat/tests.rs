@@ -15,7 +15,7 @@ use nerve_update::Version;
 use nerve_voice::sounds::Sound;
 use nerve_voice::stream::Quality;
 
-use super::super::Globals;
+use super::super::{Globals, art};
 use super::stream::SharePanel;
 use super::{ChatEvent, ChatView, Panel, sidebar};
 
@@ -31,6 +31,7 @@ fn user(id: i64, name: &str) -> User {
         display_name: name.into(),
         role: Role::Member,
         created_at: 0,
+        avatar: None,
     }
 }
 
@@ -385,6 +386,60 @@ fn switches_people_and_streams_have_sounds(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn your_picture_can_be_changed_above_your_name(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        click(cx, "me");
+        assert!(shown(cx, "choose-picture"));
+        assert!(!shown(cx, "use-animal"), "it's the animal already");
+        let panel = place(cx, "profile");
+        assert!(panel.top() > px(0.) && f32::from(panel.right()) <= sidebar::WIDTH);
+        assert!(panel.bottom() <= place(cx, "sign-out").top(), "{panel:?}");
+        assert!(place(cx, "choose-picture").is_contained_within(&panel));
+        click(cx, "me");
+        assert!(!shown(cx, "profile"));
+    }
+
+    // As when the server has it, with the picture already here.
+    let photo = image::RgbaImage::from_pixel(256, 256, image::Rgba([9; 4]));
+    art::set_photo(ME, "abc".into(), photo);
+    let mut with_picture = user(ME, "me");
+    with_picture.avatar = Some("abc".into());
+    let news = |user: &User| ServerEvent::UserUpdated { user: user.clone() };
+    window.event(cx, news(&with_picture));
+    assert_eq!(art::photo_name(ME).as_deref(), Some("abc"));
+    resize(cx, 760., 480.);
+    click(cx, "me");
+    let panel = place(cx, "profile");
+    assert!(panel.top() > px(0.), "too high: {panel:?}");
+    assert!(place(cx, "use-animal").is_contained_within(&panel));
+
+    // Changed on another device: this one's picture is gone at once.
+    window.event(cx, news(&user(ME, "me")));
+    assert_eq!(art::photo_name(ME), None);
+    assert!(!shown(cx, "use-animal"));
+}
+
+#[gpui::test]
+fn a_file_that_is_no_picture_changes_nothing(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    cx.executor().allow_parking();
+    let file = window.config.path().join("list.png");
+    std::fs::write(&file, "shopping list").unwrap();
+    window.update(cx, |view, cx| view.use_picture(Some(file), cx));
+    let busy = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.profile.busy);
+    let start = std::time::Instant::now();
+    while busy(cx) {
+        assert!(start.elapsed().as_secs() < 5, "never finished");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    let me = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.chat.me.clone());
+    assert_eq!(me(cx).unwrap().avatar, None);
+}
+
+#[gpui::test]
 fn messages_you_dont_see_have_a_sound(cx: &mut TestAppContext) {
     let (window, cx) = Window::open(cx);
     let elsewhere = TEXT + 100;
@@ -579,6 +634,7 @@ fn panels_open_and_close_with_their_buttons(cx: &mut TestAppContext) {
         ("voice-settings", Panel::Audio, "audio-panel"),
         ("people", Panel::People, "members"),
         ("person-2", Panel::Volume(STELLA), "volume"),
+        ("me", Panel::Profile, "profile"),
     ] {
         click(cx, button);
         assert!(open(cx, panel), "{button} doesn't open anything");

@@ -12,7 +12,7 @@ use nerve_proto::{Channel, ChannelKind};
 use super::super::art::{avatar, icon};
 use super::super::widgets::{Look, round_button, small_heading, tip_on};
 use super::super::{frame, palette};
-use super::{ChatView, Connection};
+use super::{ChatView, Connection, Panel};
 
 pub const WIDTH: f32 = 268.;
 
@@ -315,9 +315,24 @@ impl ChatView {
             Some(version) => format!("Nerve {version}"),
             None => "Nerve, not from a release".into(),
         };
-        row.children(me.map(|me| avatar(me.id, 38.)))
+        let tip = match me {
+            Some(_) => format!("Change your picture ({version})"),
+            None => version,
+        };
+        let me = tip_on(div().id("me"), tip)
+            .debug_selector(|| "me".into())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .when(me.is_some(), |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(Panel::Profile, cx)))
+            })
+            .children(me.map(|me| avatar(me.id, 38.)))
             .child(
-                tip_on(div().id("me"), version)
+                div()
                     .flex_1()
                     .min_w_0()
                     .line_height(px(19.))
@@ -334,7 +349,8 @@ impl ChatView {
                             .text_color(palette::danger())
                             .child(trouble)
                     })),
-            )
+            );
+        row.child(me)
             .child(
                 round_button("sign-out", "sign-out", "Sign out", Look::Plain, 42.)
                     .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
@@ -364,6 +380,7 @@ mod tests {
             display_name: name.into(),
             role: Role::Member,
             created_at: 0,
+            avatar: None,
         };
         let state = |muted, deafened, stream: Option<&str>| VoiceState {
             user_id: 1,

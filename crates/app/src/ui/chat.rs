@@ -3,6 +3,7 @@
 //! takes the whole window, with the messages next to it.
 
 mod people;
+mod profile;
 mod scene;
 mod sidebar;
 mod stream;
@@ -31,7 +32,7 @@ use nerve_proto::{
     ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, ServerEvent, User, UserId,
 };
 
-use super::art::{avatar, fade};
+use super::art::{self, avatar, fade};
 use super::widgets::{Look, remark, round_button};
 use super::{frame, on_tokio, palette, save_session, saved_session};
 use people::name_color;
@@ -69,6 +70,8 @@ enum Panel {
     People,
     /// How loud this person is for you.
     Volume(UserId),
+    /// Your own picture.
+    Profile,
 }
 
 /// Where a panel goes, from the edges of the window.
@@ -123,6 +126,7 @@ pub struct ChatView {
     /// the panel's own button, the click must not open it again.
     clicked_away: Option<(Panel, Instant)>,
     update: update::UpdateUi,
+    profile: profile::ProfileUi,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -179,7 +183,9 @@ impl ChatView {
             people_open: false,
             clicked_away: None,
             update: update::UpdateUi::default(),
+            profile: profile::ProfileUi::default(),
         };
+        art::forget_photos();
         view.connect(cx);
         cx.observe_window_activation(window, |this, window, _| {
             this.in_front = window.is_window_active();
@@ -574,6 +580,7 @@ impl ChatView {
             Panel::Share => self.voice.share_panel.is_some(),
             Panel::People => self.people_open,
             Panel::Volume(id) => self.voice.volume.as_ref().is_some_and(|(u, _)| *u == id),
+            Panel::Profile => self.profile.open,
         }
     }
 
@@ -584,6 +591,7 @@ impl ChatView {
             self.voice.share_panel.take().is_some(),
             self.voice.volume.take().is_some(),
             std::mem::take(&mut self.people_open),
+            std::mem::take(&mut self.profile.open),
         ];
         open.contains(&true)
     }
@@ -600,6 +608,7 @@ impl ChatView {
                 Panel::Share => self.open_share_panel(),
                 Panel::People => self.people_open = true,
                 Panel::Volume(user) => self.open_volume(user, cx),
+                Panel::Profile => self.profile.open = true,
             }
         }
         cx.notify();
@@ -1212,6 +1221,7 @@ impl Render for ChatView {
             );
         root.child(page)
             .children(self.render_panels(place, window, cx))
+            .children(self.render_profile(cx))
             .when(self.people_open, |d| {
                 d.child(self.render_people(people, cx))
             })

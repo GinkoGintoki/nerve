@@ -72,7 +72,7 @@ fn role_at(row: &Row, index: usize) -> rusqlite::Result<Role> {
 // ---------------------------------------------------------------------------
 // Users and sessions
 
-const USER_COLUMNS: &str = "id, username, display_name, role, created_at";
+const USER_COLUMNS: &str = "id, username, display_name, role, created_at, avatar";
 
 fn user_from_row(row: &Row) -> rusqlite::Result<User> {
     Ok(User {
@@ -81,6 +81,7 @@ fn user_from_row(row: &Row) -> rusqlite::Result<User> {
         display_name: row.get(2)?,
         role: role_at(row, 3)?,
         created_at: row.get(4)?,
+        avatar: row.get(5)?,
     })
 }
 
@@ -110,7 +111,7 @@ pub fn user_with_password(
     c.query_row(
         &format!("SELECT {USER_COLUMNS}, password_hash FROM users WHERE username = ?1"),
         [username],
-        |r| Ok((user_from_row(r)?, r.get(5)?)),
+        |r| Ok((user_from_row(r)?, r.get("password_hash")?)),
     )
     .optional()
 }
@@ -155,6 +156,42 @@ pub fn set_role(c: &Connection, id: UserId, role: Role) -> rusqlite::Result<Opti
         params![id, role.as_str()],
         user_from_row,
     )
+}
+
+/// Replace or remove someone's picture; it comes with its name.
+pub fn set_avatar(
+    c: &mut Connection,
+    id: UserId,
+    avatar: Option<(&str, &[u8])>,
+) -> rusqlite::Result<Option<User>> {
+    let tx = c.transaction()?;
+    let (name, picture) = avatar.unzip();
+    match picture {
+        Some(picture) => tx.execute(
+            "INSERT INTO avatars (user_id, picture) VALUES (?1, ?2)
+             ON CONFLICT (user_id) DO UPDATE SET picture = excluded.picture",
+            params![id, picture],
+        )?,
+        None => tx.execute("DELETE FROM avatars WHERE user_id = ?1", [id])?,
+    };
+    let user = write_returning(
+        &tx,
+        &format!("UPDATE users SET avatar = ?2 WHERE id = ?1 RETURNING {USER_COLUMNS}"),
+        params![id, name],
+        user_from_row,
+    )?;
+    tx.commit()?;
+    Ok(user)
+}
+
+/// Someone's picture, if it still has this name.
+pub fn avatar(c: &Connection, id: UserId, name: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+    c.prepare_cached(
+        "SELECT a.picture FROM avatars a JOIN users u ON u.id = a.user_id
+         WHERE u.id = ?1 AND u.avatar = ?2",
+    )?
+    .query_row(params![id, name], |r| r.get(0))
+    .optional()
 }
 
 pub fn insert_session(c: &Connection, token_hash: &[u8], user_id: UserId) -> rusqlite::Result<()> {

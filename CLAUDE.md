@@ -33,7 +33,7 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
 - Look: "Twilight" (chosen by the owner 2026-12-26). One landscape for every channel: nothing may
   depend on a channel's name. Everything about a watched stream is at the bottom, next to the
-  microphone. Animals are handed out by user id (`ui/art.rs`); own photos come with profiles (#12).
+  microphone. Animals are handed out by user id (`ui/art.rs`), until someone chooses a picture.
   Texts are English for now; Russian comes later, as a switch in the settings.
 - `ui/art.rs` draws the SVGs of `assets/` in the size they're shown in and keeps the result;
   `ui/frame.rs` is the window's own title bar (none from the system: the top of each screen moves
@@ -59,6 +59,13 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Don't build Nerve in the owner's local Docker. Its VM (10 GB RAM, 79 GB disk) is shared with
   their work containers and nearly full; on 2026-12-02 our builds filled the disk and crashed
   their databases. Use GitHub Actions for Linux, or ask first.
+- The Linux *server* can be built on the owner's Windows PC without Docker or GitHub:
+  `cargo-zigbuild` and `ziglang` (from pip, in a venv) and the target `x86_64-unknown-linux-gnu`,
+  then `cargo-zigbuild zigbuild --release -p nerve-server --bin nerve-server --target
+  x86_64-unknown-linux-gnu.2.36` (the glibc of Debian 12 and newer). The app can't be built so.
+- Avatars: the app takes the middle of any picture (256×256, JPEG, or PNG if see-through), the
+  server only checks size and format and keeps it in `nerve.db`. `User.avatar` is its hash, so a
+  new picture has a new address. Database version 3: a server from before can't open it.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
   The server talks to GitHub with `ureq` instead: Cargo would turn reqwest's TLS on for the app too
   when both are built together, and reqwest then panics unless told whose encryption to use.
