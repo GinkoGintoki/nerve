@@ -87,7 +87,7 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .child(
-                        frame::moves_window(div().id("server-name"))
+                        frame::moves_window("server-name")
                             .flex_1()
                             .min_w_0()
                             .h(px(44.))

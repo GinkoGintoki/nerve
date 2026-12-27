@@ -15,7 +15,7 @@ use nerve_update::Version;
 use nerve_voice::sounds::Sound;
 use nerve_voice::stream::Quality;
 
-use super::super::{Globals, art};
+use super::super::{Globals, art, frame};
 use super::stream::SharePanel;
 use super::{ChatEvent, ChatView, Panel, sidebar};
 
@@ -192,6 +192,11 @@ impl Window {
         });
     }
 
+    fn shares(&self, cx: &mut VisualTestContext, user_id: i64, title: Option<&str>) {
+        let state = in_voice(user_id, title);
+        self.event(cx, ServerEvent::VoiceState { state });
+    }
+
     fn watch_stella(&self, cx: &mut VisualTestContext) {
         self.update(cx, |view, cx| {
             view.open_stream(STELLA, tokio::sync::watch::channel(None).1, cx)
@@ -302,6 +307,144 @@ fn looking_at_the_channels_keeps_the_stream_for_later(cx: &mut TestAppContext) {
     click(cx, "stop-watching");
     assert!(shown(cx, "scene"));
     assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
+}
+
+/// The mark next to a name doesn't look like a button: the owner's friends
+/// didn't find how to watch.
+#[gpui::test]
+fn whoever_shares_has_a_button_to_watch_them(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(shown(cx, "invitations") && shown(cx, "watch-2"));
+
+    click(cx, "watch-2");
+    assert!(shown(cx, "stream") && !shown(cx, "scene"));
+    // Then the way back is in its place.
+    click(cx, "show-channels");
+    assert!(shown(cx, "hidden-stream") && !shown(cx, "invitations"));
+    click(cx, "stop-hidden-stream");
+    assert!(shown(cx, "watch-2") && !shown(cx, "hidden-stream"));
+
+    window.shares(cx, STELLA, None);
+    assert!(!shown(cx, "invitations"), "the stream is over");
+    window.shares(cx, ME, Some("Screen 1"));
+    assert!(!shown(cx, "invitations"), "it's your own");
+}
+
+#[gpui::test]
+fn buttons_to_watch_fit_and_cover_nothing(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let title = "A very long title of a window ".repeat(4);
+    for streams in 1..=5 {
+        let id = streams + 1;
+        let user = match streams {
+            1 => user(STELLA, "stella"),
+            2 => user(id, "Zoe with a very long name"),
+            _ => friend(id),
+        };
+        window.event(cx, ServerEvent::UserJoined { user });
+        window.shares(cx, id, Some(&title));
+        for (width, height) in [(1180., 760.), (760., 480.), (1180., 480.), (1920., 1080.)] {
+            resize(cx, width, height);
+            let what = format!("{streams} streams, {width}×{height}");
+            let (scene, list) = (place(cx, "scene"), place(cx, "invitations"));
+            assert!(list.is_contained_within(&scene), "{what}: {list:?}");
+            for part in [
+                "people-in-voice",
+                "call-buttons",
+                "voice-status",
+                "composer",
+            ] {
+                let part_at = place(cx, part);
+                assert!(!overlap(list, part_at), "{what}: {list:?} over {part}");
+            }
+            // By name: "friend 04" comes before "stella".
+            let first = place(cx, if streams > 2 { "watch-4" } else { "watch-2" });
+            assert!(first.is_contained_within(&list), "{what}: {first:?}");
+            if streams > 1 {
+                let (row, button) = (place(cx, "invitation-3"), place(cx, "watch-3"));
+                assert!(button.is_contained_within(&row), "{what}: {button:?}");
+                assert_eq!(button.size, first.size, "{what}");
+            }
+        }
+    }
+}
+
+/// On Windows the system moves the window, but only if the app doesn't keep
+/// the press on its top to itself.
+#[gpui::test]
+fn the_top_moves_the_window(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let moves = |cx: &mut VisualTestContext, area: &'static str| {
+        let at = place(cx, area).center();
+        assert!(frame::moves_when_pressed(at, cx), "{area}");
+    };
+    moves(cx, "server-name");
+    moves(cx, "voice-title");
+    window.watch_stella(cx);
+    moves(cx, "stream-title");
+    moves(cx, "chat-title");
+    click(cx, "chat-beside-stream");
+    moves(cx, "stream-title");
+    window.update(cx, |view, cx| view.leave_voice(cx));
+    moves(cx, "no-call");
+}
+
+#[gpui::test]
+fn the_text_channel_next_to_a_stream_can_be_hidden(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    let on_stream = |cx: &mut VisualTestContext| {
+        let read = |view: &ChatView, _: &gpui::App| view.stream_focus.clone();
+        let focus = window.view.read_with(cx, read);
+        cx.update(|window, _| focus.is_focused(window))
+    };
+    let saved = || config::load_voice(window.config.path()).chat_beside_stream;
+    cx.simulate_input("half a mess");
+    let beside = place(cx, "stream").size.width;
+
+    click(cx, "chat-beside-stream");
+    assert!(shown(cx, "stream") && !shown(cx, "composer"));
+    assert!(place(cx, "stream").size.width > beside + px(250.));
+    assert!(on_stream(cx), "push-to-talk and Escape need the keyboard");
+    assert!(!saved(), "forgotten at the next start");
+    // The next stream comes without it, too.
+    click(cx, "stop-watching");
+    assert!(shown(cx, "composer"), "only next to a stream");
+    window.watch_stella(cx);
+    assert!(shown(cx, "stream") && !shown(cx, "composer"));
+
+    click(cx, "chat-beside-stream");
+    assert!(shown(cx, "stream") && shown(cx, "composer"));
+    assert!(!on_stream(cx) && saved());
+    cx.simulate_input("age");
+    let read = |view: &ChatView, cx: &gpui::App| view.composer.read(cx).value().to_string();
+    assert_eq!(window.view.read_with(cx, read), "half a message");
+
+    // Without room for it, there's nothing to choose.
+    resize(cx, 800., 700.);
+    assert!(!shown(cx, "composer") && !shown(cx, "chat-beside-stream"));
+}
+
+#[gpui::test]
+fn a_dot_tells_of_messages_behind_a_stream(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    window.message(cx, STELLA, TEXT);
+    assert!(!shown(cx, "unseen"), "it's next to the stream");
+
+    click(cx, "chat-beside-stream");
+    window.message(cx, ME, TEXT);
+    window.message(cx, STELLA, TEXT + 100);
+    assert!(!shown(cx, "unseen"), "yours, or in another channel");
+    window.message(cx, STELLA, TEXT);
+    assert!(shown(cx, "unseen"));
+    let (dot, button) = (place(cx, "unseen"), place(cx, "chat-beside-stream"));
+    assert!(dot.is_contained_within(&button), "{dot:?} {button:?}");
+
+    click(cx, "chat-beside-stream");
+    assert!(shown(cx, "composer") && !shown(cx, "unseen"));
+    click(cx, "chat-beside-stream");
+    assert!(!shown(cx, "unseen"), "seen by now");
 }
 
 #[gpui::test]
@@ -730,8 +873,8 @@ fn without_a_call_the_messages_get_all_the_room(cx: &mut TestAppContext) {
     let with_call = place(cx, "scene").size.height;
     assert!(with_call > px(200.));
     window.update(cx, |view, cx| view.leave_voice(cx));
-    assert!(shown(cx, "no-call") && !shown(cx, "scene"));
-    assert!(place(cx, "no-call").size.height < px(60.));
+    assert!(shown(cx, "no-call-bar") && !shown(cx, "scene"));
+    assert!(place(cx, "no-call-bar").size.height < px(60.));
     assert!(shown(cx, "composer") && shown(cx, "people"));
 }
 

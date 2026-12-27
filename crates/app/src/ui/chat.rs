@@ -966,7 +966,7 @@ impl ChatView {
     /// Above the messages when you're in no voice channel.
     fn render_no_call(&self, window: &Window) -> Div {
         div()
-            .debug_selector(|| "no-call".into())
+            .debug_selector(|| "no-call-bar".into())
             .flex_none()
             .h(px(NO_CALL))
             .pl(px(26.))
@@ -974,7 +974,7 @@ impl ChatView {
             .flex()
             .items_center()
             .child(
-                frame::moves_window(div().id("no-call"))
+                frame::moves_window("no-call")
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -1031,7 +1031,7 @@ impl ChatView {
                 .pl(px(20.))
                 .pr(px(6.))
                 .child(
-                    frame::moves_window(div().id("chat-title"))
+                    frame::moves_window("chat-title")
                         .flex_1()
                         .min_w_0()
                         .h_full()
@@ -1169,7 +1169,8 @@ impl Render for ChatView {
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         let shows_stream = self.shows_stream();
         let theater = self.theater();
-        let chat_shown = !shows_stream || !theater && width >= stream::ROOM_FOR_CHAT;
+        let chat_shown = !shows_stream || !theater && self.chat_beside_stream(width);
+        self.voice.unseen &= !chat_shown;
         self.move_keyboard(chat_shown, window, cx);
         let root = self
             .with_voice_keys(div().track_focus(&self.stream_focus), cx)

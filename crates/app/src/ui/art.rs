@@ -28,10 +28,10 @@ macro_rules! drawings {
 /// One color each; takes the color of the text around it. gpui-component's
 /// own widgets look some of these up by name too.
 const ICONS: &[(&str, &str)] = &drawings!("icons":
-    "audio-settings", "bell", "bell-off", "channels", "circle-check", "circle-x", "close", "eye", "full-screen", "hash",
-    "headphones", "headphones-off", "invite", "leave", "loader", "maximize", "microphone",
-    "microphone-off", "minimize", "people", "plus", "restore", "send", "share-screen", "sign-out",
-    "voice", "window",
+    "audio-settings", "bell", "bell-off", "channels", "chat", "circle-check", "circle-x", "close",
+    "eye", "full-screen", "hash", "headphones", "headphones-off", "invite", "leave", "loader",
+    "maximize", "microphone", "microphone-off", "minimize", "people", "plus", "restore", "send",
+    "share-screen", "sign-out", "voice", "window",
 );
 
 const ANIMALS: [(&str, &str); 16] = drawings!("animals":

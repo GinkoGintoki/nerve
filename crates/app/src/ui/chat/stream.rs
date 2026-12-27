@@ -22,7 +22,7 @@ use super::super::widgets::{
     text_button, tip_on, white,
 };
 use super::super::{frame, palette};
-use super::scene::{BUTTONS_WIDTH, STRIP_WIDTH, Seats};
+use super::scene::{BUTTON, BUTTON_GAP, BUTTONS_WIDTH, STRIP_WIDTH, Seats};
 use super::{ChatView, Panel, Place};
 
 /// The share panel, while open.
@@ -238,12 +238,22 @@ impl ChatView {
             }
             return;
         }
-        let Some(call) = &mut self.voice.call else {
+        if !self.can_watch() {
             return;
+        }
+        let pictures = match &mut self.voice.call {
+            Some(call) => {
+                call.watch(Some(user));
+                call.pictures()
+            }
+            None => tokio::sync::watch::channel(None).1,
         };
-        call.watch(Some(user));
-        let pictures = call.pictures();
         self.open_stream(user, pictures, cx);
+    }
+
+    /// Not while a broken connection comes back. Window tests have no call.
+    fn can_watch(&self) -> bool {
+        self.voice.call.is_some() || cfg!(test)
     }
 
     /// Put the stream on screen.
@@ -398,6 +408,98 @@ impl ChatView {
             watching.hidden = false;
             cx.notify();
         }
+    }
+
+    /// Whether the text channel has a place next to a stream in a window of
+    /// this width: there must be room, and you must want it.
+    pub(super) fn chat_beside_stream(&self, width: f32) -> bool {
+        width >= ROOM_FOR_CHAT && self.voice.settings.chat_beside_stream
+    }
+
+    /// Hides and shows the text channel next to the stream. While it's hidden,
+    /// a dot says that someone wrote something.
+    fn render_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (look, tip) = if self.voice.settings.chat_beside_stream {
+            (Look::Dark, "Hide chat")
+        } else {
+            (Look::Light, "Show chat")
+        };
+        let dot = div()
+            .debug_selector(|| "unseen".into())
+            .absolute()
+            .top(px(1.))
+            .right(px(1.))
+            .size(px(13.))
+            .rounded_full()
+            .border_2()
+            .border_color(palette::night())
+            .bg(palette::accent());
+        round_button("chat-beside-stream", "chat", tip, look, 44.)
+            .relative()
+            .when(self.voice.unseen, |d| d.child(dot))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.change_settings(|s| s.chat_beside_stream = !s.chat_beside_stream, cx);
+            }))
+    }
+
+    /// Who shares a screen in your channel, as long as you watch nobody.
+    pub(super) fn invited_by(&self) -> Vec<InVoice<'_>> {
+        let Some(channel) = self.voice.channel() else {
+            return Vec::new();
+        };
+        if self.voice.watching.is_some() || !self.can_watch() {
+            return Vec::new();
+        }
+        let mut people = self.chat.in_voice(channel);
+        people.retain(|p| p.state.stream.is_some() && self.chat.me_id() != Some(p.user.id));
+        people
+    }
+
+    /// Over the call's buttons: everyone who shares, with a button to watch
+    /// them. The "Live" mark alone doesn't look like something to click. If
+    /// there's no room for `shown` of them, the rest can be scrolled to.
+    pub(super) fn render_invitations(
+        &self,
+        shown: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let people = self.invited_by();
+        if people.is_empty() {
+            return None;
+        }
+        let invitations = people.iter().map(|person| {
+            let id = person.user.id;
+            let title = person.state.stream.as_ref().map(|s| s.title.clone());
+            // " is sharing" and the button take the rest.
+            let name = &person.user.display_name;
+            let name = shortened(name, 74., 14., FontWeight::BOLD, window);
+            let text = div()
+                .id(("shares", id as u64))
+                .whitespace_nowrap()
+                .child(format!("{name} is sharing"));
+            let watch = accent(text_button(format!("watch-{id}"), "Watch"))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_watch(id, cx)));
+            strip()
+                .debug_selector(|| format!("invitation-{id}"))
+                .flex_none()
+                .w_full()
+                .justify_between()
+                .child(tip_on(text, title.unwrap_or_default()))
+                .child(watch)
+        });
+        let height = shown as f32 * (BUTTON + BUTTON_GAP) - BUTTON_GAP;
+        let list = div()
+            .id("invitations")
+            .debug_selector(|| "invitations".into())
+            .w(px(BUTTONS_WIDTH))
+            .max_h(px(height))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(BUTTON_GAP))
+            .children(invitations.collect::<Vec<_>>());
+        Some(list.into_any_element())
     }
 
     /// The name of whoever is being watched.
@@ -786,7 +888,7 @@ impl ChatView {
                 .on_click(cx.listener(|this, _, _, cx| this.hide_stream(cx))),
             )
             .child(
-                frame::moves_window(div().id("stream-title"))
+                frame::moves_window("stream-title")
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -794,6 +896,9 @@ impl ChatView {
                     .items_center()
                     .child(self.render_stream_title()),
             )
+            .when(full >= ROOM_FOR_CHAT, |d| {
+                d.child(self.render_chat_button(cx))
+            })
             .child(
                 round_button("theater", "full-screen", "Full screen", Look::Dark, 44.)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theater(window, cx))),
@@ -890,7 +995,7 @@ const STREAM_CONTROLS: f32 = 320.;
 /// How much height the people under a stream may take.
 const BELOW: f32 = 150.;
 /// Narrower windows show a stream without the text channel.
-pub const ROOM_FOR_CHAT: f32 = 1000.;
+const ROOM_FOR_CHAT: f32 = 1000.;
 
 #[cfg(test)]
 mod tests {

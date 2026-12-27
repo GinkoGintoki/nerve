@@ -80,9 +80,15 @@ pub fn buttons(window: &Window) -> Option<impl IntoElement + use<>> {
     )
 }
 
-/// Makes this part of a screen move the window, like a title bar.
-pub fn moves_window(area: Stateful<Div>) -> Stateful<Div> {
-    area.window_control_area(WindowControlArea::Drag)
+/// A part of a screen that moves the window, like a title bar. It hides what
+/// it lies on from the mouse: if that takes the keyboard when clicked, GPUI
+/// tells Windows that the press was for the app, and the window stays put.
+pub fn moves_window(name: &'static str) -> Stateful<Div> {
+    div()
+        .id(name)
+        .debug_selector(|| name.into())
+        .occlude()
+        .window_control_area(WindowControlArea::Drag)
         .on_mouse_move(|event, window, cx| {
             // On Windows, the line above is all it takes.
             let dragged = event.dragging() && !cx.has_active_drag();
@@ -99,6 +105,17 @@ pub fn moves_window(area: Stateful<Div>) -> Stateful<Div> {
                 }
             }
         })
+}
+
+/// Whether the system hears of a press there. If the app keeps it to itself,
+/// Windows doesn't start moving the window.
+#[cfg(test)]
+pub fn moves_when_pressed(at: gpui::Point<gpui::Pixels>, cx: &mut gpui::VisualTestContext) -> bool {
+    let (left, no_keys) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_down(at, left, no_keys);
+    let kept = cx.update(|window, _| window.default_prevented());
+    cx.simulate_mouse_up(at, left, no_keys);
+    !kept
 }
 
 /// What the window looks like to the system.

@@ -66,6 +66,8 @@ pub struct VoiceUi {
     /// Plays a sound while there's no call.
     pub(super) play_alone: Rc<dyn Fn(Sound)>,
     message_sound_at: Option<Instant>,
+    /// Someone wrote here while a stream hid the text channel.
+    pub(super) unseen: bool,
 }
 
 pub struct AudioPanel {
@@ -98,6 +100,7 @@ impl VoiceUi {
                 Rc::new(move |sound| player.play(sound))
             },
             message_sound_at: None,
+            unseen: false,
         }
     }
 
@@ -185,6 +188,11 @@ impl ChatView {
     pub(super) fn apply_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) -> Change {
         if let Some(sound) = self.sound_of(&event) {
             self.play(sound);
+        }
+        if let ServerEvent::MessageCreated { message, .. } = &event {
+            let here = self.current == Some(message.channel_id);
+            let others = sounds::announces(message, &self.chat, None);
+            self.voice.unseen |= here && others && !self.composer_shown;
         }
         let change = self.chat.apply(event.clone());
         if change == Change::Everything {

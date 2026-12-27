@@ -228,6 +228,15 @@ jobs:
           $p.WaitForExit()
           Get-Content smoke.out, smoke.err
           if ($p.ExitCode -ne 0) { throw "smoke test failed with exit code $($p.ExitCode)" }
+      # With the real mouse: the window has no title bar of the system's, and
+      # the simulated one of the tests can't tell what Windows makes of a press.
+      - name: The window can be moved (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: >-
+          .github/check-window-moves.ps1
+          -App .\target\release\nerve.exe -Server .\target\release\nerve-server.exe
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'
         run: |

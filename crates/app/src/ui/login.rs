@@ -500,7 +500,7 @@ impl Render for LoginView {
             .bg(palette::night())
             .child(landscape(Landscape::Tall))
             .child(
-                frame::moves_window(div().id("title-bar"))
+                frame::moves_window("title-bar")
                     .absolute()
                     .top_0()
                     .left_0()
@@ -586,6 +586,13 @@ mod tests {
             assert_eq!(tabs[0], tabs[1], "{width}×{height}: the choice moves");
         }
         assert!(view.read_with(cx, |view, _| view.mode == Mode::SignIn));
+    }
+
+    #[gpui::test]
+    fn the_top_moves_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx);
+        let top = place(cx, "title-bar").center();
+        assert!(frame::moves_when_pressed(top, cx));
     }
 
     const RIGHT: &str = "abcd-efgh-ijkl-mnop-qrst-uvwx";
