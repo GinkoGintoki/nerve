@@ -115,6 +115,8 @@ pub struct ChatView {
     stream_focus: FocusHandle,
     /// Whether the composer was there when last drawn.
     composer_shown: bool,
+    /// The user works in this window, not in another program.
+    in_front: bool,
     /// The list of everyone is open.
     people_open: bool,
     /// The panel that a press of the mouse just closed. If that press was on
@@ -173,11 +175,16 @@ impl ChatView {
             voice: voice::VoiceUi::new(cx),
             stream_focus: cx.focus_handle(),
             composer_shown: true,
+            in_front: window.is_window_active(),
             people_open: false,
             clicked_away: None,
             update: update::UpdateUi::default(),
         };
         view.connect(cx);
+        cx.observe_window_activation(window, |this, window, _| {
+            this.in_front = window.is_window_active();
+        })
+        .detach();
 
         let info = on_tokio(cx, async move { api.info().await });
         cx.spawn(async move |this, cx| {
@@ -1022,7 +1029,14 @@ impl ChatView {
                 .gap(px(10.))
                 .child(title)
                 .child(div().flex_1().min_w_0().child(typing))
-                .child(self.render_people_button(cx));
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(self.render_bell(cx))
+                        .child(self.render_people_button(cx)),
+                );
             (header, None)
         };
 

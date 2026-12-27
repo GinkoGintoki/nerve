@@ -105,6 +105,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Linux builds need clang >= 21 (`.github/install-linux-packages.sh`); Windows needs the static C
   runtime (`.cargo/config.toml`).
 
+- The app's own sounds (`crates/voice/src/sounds.rs`, rules in `crates/app/src/sounds.rs`) are
+  computed, in Discord's manner but not its recordings (copyright). In a call they must go through
+  the call's mixer: only then echo cancellation removes them from the microphone. Without a call,
+  `Player` opens the speakers for as long as something plays (sound starts after 20-30 ms). Window
+  tests replace `play_alone`, so they are silent.
+
 ## Screen sharing (same connection as voice; `crates/voice/src/stream.rs`)
 - Every media section has a `TrackKind` (Voice, Screen, ScreenSound). The offer names the client's
   sending sections (`sending`) and, per receiving section, whose voice or stream it wants

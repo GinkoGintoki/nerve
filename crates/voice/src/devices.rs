@@ -195,7 +195,7 @@ fn on_error(name: &'static str, failed: Arc<AtomicBool>) -> impl FnMut(cpal::Err
     }
 }
 
-fn open_speakers(
+pub(crate) fn open_speakers(
     device: &cpal::Device,
     playback: Arc<Playback>,
     failed: Arc<AtomicBool>,

@@ -102,6 +102,11 @@ impl Chat {
         users.into_iter().partition(|u| self.online.contains(&u.id))
     }
 
+    /// Where and how someone is in voice.
+    pub fn voice_state(&self, user: UserId) -> Option<&VoiceState> {
+        self.voice.get(&user)
+    }
+
     /// Everyone in a voice channel, sorted by name.
     pub fn in_voice(&self, channel: ChannelId) -> Vec<InVoice<'_>> {
         let mut people: Vec<_> = self

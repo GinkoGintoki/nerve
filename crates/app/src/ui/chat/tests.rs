@@ -1,6 +1,8 @@
 //! What the window shows, checked in GPUI's simulated window: nothing
 //! appears on the screen, and nothing is sent or recorded.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
@@ -10,6 +12,7 @@ use nerve_app::config::{self, SavedSession};
 use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
 use nerve_update::Version;
+use nerve_voice::sounds::Sound;
 use nerve_voice::stream::Quality;
 
 use super::super::Globals;
@@ -58,10 +61,26 @@ fn in_voice(user_id: i64, stream: Option<&str>) -> VoiceState {
     }
 }
 
+fn hi(author_id: i64, channel_id: i64) -> ServerEvent {
+    let message = Message {
+        id: 1,
+        channel_id,
+        author_id,
+        content: "hi".into(),
+        reply_to: None,
+        created_at: 0,
+        edited_at: None,
+    };
+    let nonce = None;
+    ServerEvent::MessageCreated { message, nonce }
+}
+
 /// The main screen, in a voice channel with stella, who shares her screen.
 struct Window {
     view: Entity<ChatView>,
     config: tempfile::TempDir,
+    /// Sounds that would have been played.
+    sounds: Rc<RefCell<Vec<Sound>>>,
 }
 
 impl Window {
@@ -94,13 +113,19 @@ impl Window {
             view = Some(chat.clone());
             Root::new(chat, window, cx)
         });
+        // In front of the user, unlike test windows usually.
+        cx.update(|window, _| window.activate_window());
         // As big as the app opens.
         cx.simulate_resize(size(px(1180.), px(760.)));
         let window = Self {
             view: view.unwrap(),
             config,
+            sounds: Rc::default(),
         };
-        cx.run_until_parked();
+        let sounds = window.sounds.clone();
+        window.update(cx, |view, _| {
+            view.voice.play_alone = Rc::new(move |sound| sounds.borrow_mut().push(sound));
+        });
         (window, cx)
     }
 
@@ -134,6 +159,23 @@ impl Window {
             cx.notify();
         });
         cx.run_until_parked();
+    }
+
+    /// The sounds since the last time.
+    fn heard(&self) -> Vec<Sound> {
+        self.sounds.take()
+    }
+
+    fn event(&self, cx: &mut VisualTestContext, event: ServerEvent) {
+        self.update(cx, |view, cx| {
+            view.apply_event(event, cx);
+        });
+    }
+
+    /// Someone writes in a channel, long after the message before.
+    fn message(&self, cx: &mut VisualTestContext, author_id: i64, channel_id: i64) {
+        self.update(cx, |view, _| view.voice.forget_message_sound());
+        self.event(cx, hi(author_id, channel_id));
     }
 
     /// This many people in the channel, with you and stella.
@@ -296,6 +338,89 @@ fn a_new_version_is_offered_above_your_name(cx: &mut TestAppContext) {
         view.update.found = Some(Update::Refused { version, why });
     });
     assert!(shown(cx, "update") && !shown(cx, "restart"));
+}
+
+#[gpui::test]
+fn switches_people_and_streams_have_sounds(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert_eq!(window.heard(), [], "who was there already comes silently");
+
+    for (button, sound) in [
+        ("mute", Sound::Muted),
+        ("mute", Sound::Unmuted),
+        ("deafen", Sound::Deafened),
+        ("deafen", Sound::Undeafened),
+    ] {
+        click(cx, button);
+        assert_eq!(window.heard(), [sound], "{button}");
+    }
+
+    let state = in_voice(STELLA, None);
+    window.event(cx, ServerEvent::VoiceState { state });
+    assert_eq!(window.heard(), [Sound::StreamStopped]);
+    window.event(cx, ServerEvent::VoiceLeft { user_id: STELLA });
+    assert_eq!(window.heard(), [Sound::SomeoneLeft]);
+    let state = in_voice(STELLA, None);
+    window.event(cx, ServerEvent::VoiceState { state });
+    assert_eq!(window.heard(), [Sound::SomeoneJoined]);
+
+    // All of them can be switched off, and stay so after a restart.
+    click(cx, "voice-settings");
+    let (panel, switch) = (place(cx, "audio-panel"), place(cx, "sounds"));
+    assert!(
+        switch.is_contained_within(&panel),
+        "{switch:?} in {panel:?}"
+    );
+    click(cx, "sounds");
+    assert!(!config::load_voice(window.config.path()).sounds);
+    click(cx, "mute");
+    window.event(cx, ServerEvent::VoiceLeft { user_id: STELLA });
+    assert_eq!(window.heard(), []);
+    window.message(cx, STELLA, TEXT + 100);
+    assert_eq!(window.heard(), [Sound::Message], "has its own switch");
+
+    window.update(cx, |view, cx| view.change_settings(|s| s.sounds = true, cx));
+    click(cx, "leave-voice");
+    assert_eq!(window.heard(), [Sound::Left]);
+}
+
+#[gpui::test]
+fn messages_you_dont_see_have_a_sound(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let elsewhere = TEXT + 100;
+    window.message(cx, STELLA, TEXT);
+    assert_eq!(window.heard(), [], "it's in front of you");
+    window.message(cx, STELLA, elsewhere);
+    assert_eq!(window.heard(), [Sound::Message]);
+
+    cx.deactivate_window();
+    window.message(cx, STELLA, TEXT);
+    assert_eq!(
+        window.heard(),
+        [Sound::Message],
+        "you're in another program"
+    );
+    window.message(cx, ME, TEXT);
+    assert_eq!(window.heard(), [], "your own, from another device");
+    // Many at once make one sound.
+    window.message(cx, STELLA, TEXT);
+    for _ in 0..3 {
+        window.event(cx, hi(STELLA, TEXT));
+    }
+    assert_eq!(window.heard(), [Sound::Message]);
+
+    // The bell switches it off, and lets you hear it when it's back on.
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        let (bell, people) = (place(cx, "message-sound"), place(cx, "people"));
+        assert!(!overlap(bell, people), "{bell:?} {people:?}");
+        assert!(f32::from(bell.left()) > sidebar::WIDTH, "{bell:?}");
+        click(cx, "message-sound");
+        window.message(cx, STELLA, elsewhere);
+        assert_eq!(window.heard(), []);
+        click(cx, "message-sound");
+        assert_eq!(window.heard(), [Sound::Message]);
+    }
 }
 
 /// The server from last time may be gone for good. Without a way out, the app

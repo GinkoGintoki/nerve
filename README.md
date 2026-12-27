@@ -67,6 +67,11 @@ there are microphone, headphones, screen sharing, audio settings and leaving. Th
 send by voice (with a level slider) or push-to-talk, echo cancellation, noise suppression
 and automatic volume. Click someone to change how loud you hear them. The system's default microphone and speakers are used.
 
+Like on Discord, short sounds tell what happens: muting, deafening, joining and leaving, streams that
+start or stop, the push-to-talk key, and new messages you don't see. The bell above the
+messages switches the last one off, **Audio** all the others. They are Nerve's own, computed while the app
+runs; `cargo run -p nerve-voice --example sounds -- <folder>` saves them as files to listen to.
+
 Push-to-talk works while a game is in front on Windows and on Linux with X11. macOS asks
 for the Accessibility permission first. On Wayland it works while Nerve is in front, and
 may work in XWayland games.
