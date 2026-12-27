@@ -730,6 +730,14 @@ impl Seen {
         n as f32 / since.elapsed().as_secs_f32()
     }
 
+    /// The fewest pictures in any half second of the first 3 s.
+    fn fewest_at_the_start(&self) -> usize {
+        let seen = self.0.lock().unwrap();
+        let times: Vec<_> = seen.iter().map(|p| (p.0 - seen[0].0).as_millis()).collect();
+        let half = |n| times.iter().filter(|t| **t / 500 == n).count();
+        (0..6).map(half).min().unwrap()
+    }
+
     fn sizes(&self) -> Vec<(u32, u32)> {
         let mut sizes: Vec<_> = self.0.lock().unwrap().iter().map(|p| p.1).collect();
         sizes.dedup();
@@ -935,8 +943,17 @@ async fn nothing_is_sent_while_nobody_watches() {
             let from = Instant::now();
             run(&mut [&mut ana, &mut bob], MS(2500)).await;
             let (fps, heard) = (seen.fps(from), bob.devices.heard(TONES[0], from));
-            println!("own encoder {own_encoder}, {visit} visit: {fps:.1} fps, sound {heard:.2}");
+            let fewest = seen.fewest_at_the_start();
+            println!(
+                "own encoder {own_encoder}, {visit} visit: {fps:.1} fps, at least {fewest} \
+                 pictures each half second, sound {heard:.2}"
+            );
             assert!(fps >= 10.0, "{visit} visit: only {fps} fps");
+            // It began with 3 to 9, and with whole seconds without any.
+            assert!(
+                fewest as f32 >= expected_fps() / 2.0 * 0.8,
+                "{visit} visit: only {fewest} pictures in half a second at the start"
+            );
             assert!(heard > 0.9, "{visit} visit: heard only {heard}");
             assert_eq!(call(&ana), (Some(1), true), "{visit} visit");
 
