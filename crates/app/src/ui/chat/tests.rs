@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use nerve_app::client::Api;
+use nerve_app::config::{self, SavedSession};
 use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
 use nerve_update::Version;
@@ -13,7 +14,7 @@ use nerve_voice::stream::Quality;
 
 use super::super::Globals;
 use super::stream::SharePanel;
-use super::{ChatView, Panel, sidebar};
+use super::{ChatEvent, ChatView, Panel, sidebar};
 
 const ME: i64 = 1;
 const STELLA: i64 = 2;
@@ -60,16 +61,23 @@ fn in_voice(user_id: i64, stream: Option<&str>) -> VoiceState {
 /// The main screen, in a voice channel with stella, who shares her screen.
 struct Window {
     view: Entity<ChatView>,
-    _config: tempfile::TempDir,
+    config: tempfile::TempDir,
 }
 
 impl Window {
-    fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+    /// Just started with a remembered sign-in; the server hasn't answered.
+    fn start(user: Option<User>, cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
         // One for all tests and never stopped: Windows takes seconds to find out
         // that nothing listens (below), longer than a test runs.
         static RUNTIME: LazyLock<tokio::runtime::Runtime> =
             LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
         let config = tempfile::tempdir().unwrap();
+        let remembered = SavedSession {
+            server: "http://127.0.0.1:9".into(),
+            username: "me".into(),
+            token: Some("secret".into()),
+        };
+        config::save(config.path(), &remembered).unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_global(Globals {
@@ -79,12 +87,10 @@ impl Window {
             });
         });
         // Nothing listens there: the window stays offline, with the state below.
-        let api = Api::new("http://127.0.0.1:9").unwrap();
+        let api = Api::new(&remembered.server).unwrap();
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let chat = gpui::AppContext::new(cx, |cx| {
-                ChatView::new(api, Some(user(ME, "me")), window, cx)
-            });
+            let chat = gpui::AppContext::new(cx, |cx| ChatView::new(api, user, window, cx));
             view = Some(chat.clone());
             Root::new(chat, window, cx)
         });
@@ -92,8 +98,14 @@ impl Window {
         cx.simulate_resize(size(px(1180.), px(760.)));
         let window = Self {
             view: view.unwrap(),
-            _config: config,
+            config,
         };
+        cx.run_until_parked();
+        (window, cx)
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+        let (window, cx) = Self::start(Some(user(ME, "me")), cx);
         window.update(cx, |view, cx| {
             let ready = ServerEvent::Ready {
                 user: user(ME, "me"),
@@ -284,6 +296,36 @@ fn a_new_version_is_offered_above_your_name(cx: &mut TestAppContext) {
         view.update.found = Some(Update::Refused { version, why });
     });
     assert!(shown(cx, "update") && !shown(cx, "restart"));
+}
+
+/// The server from last time may be gone for good. Without a way out, the app
+/// would show an empty window on every start.
+#[gpui::test]
+fn you_can_leave_a_server_that_never_answers(cx: &mut TestAppContext) {
+    let (window, cx) = Window::start(None, cx);
+    assert!(shown(cx, "banner"));
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        let button = place(cx, "sign-out");
+        assert!(f32::from(button.right()) <= sidebar::WIDTH, "{button:?}");
+        assert!(f32::from(button.bottom()) <= height, "{button:?}");
+    }
+
+    let left = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.update(|_, cx| {
+        let left = left.clone();
+        cx.subscribe(&window.view, move |_, event, _| {
+            let ChatEvent::SignedOut { notice } = event;
+            left.set(notice.is_none());
+        })
+        .detach();
+    });
+    click(cx, "sign-out");
+    assert!(left.get(), "the sign-in screen doesn't come");
+    // The next start asks, too, and suggests the same server and name.
+    let saved = config::load(window.config.path()).unwrap();
+    assert_eq!(saved.token, None);
+    assert_eq!(saved.username, "me");
 }
 
 /// The window's own keys (push-to-talk where it can't be read system-wide)

@@ -97,6 +97,8 @@ pub struct ChatView {
     chat: Chat,
     connection: Connection,
     server_name: SharedString,
+    /// The remembered name, shown until the server has answered.
+    remembered: SharedString,
     current: Option<ChannelId>,
     rows: Vec<Row>,
     list: ListState,
@@ -156,6 +158,9 @@ impl ChatView {
             },
             connection: Connection::Connecting { attempt: 1 },
             server_name: "Nerve".into(),
+            remembered: saved_session(cx)
+                .map_or_else(String::new, |s| s.username)
+                .into(),
             current: None,
             rows: Vec::new(),
             list,
@@ -903,7 +908,14 @@ impl ChatView {
             Connection::Lost { reason, retry_at } => {
                 let secs = retry_at.saturating_duration_since(Instant::now()).as_secs() + 1;
                 // The reason can be long, and be cut off.
-                format!("Connection lost. Retrying in {secs} s… ({reason})")
+                if self.chat.me.is_some() {
+                    format!("Connection lost. Retrying in {secs} s… ({reason})")
+                } else {
+                    // Since the start: maybe it's the wrong server.
+                    let base = self.api.base();
+                    let server = base.strip_prefix("http://").unwrap_or(base);
+                    format!("Can't reach {server}. Retrying in {secs} s… ({reason})")
+                }
             }
         };
         Some(

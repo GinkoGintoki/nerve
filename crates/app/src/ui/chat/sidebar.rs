@@ -293,6 +293,8 @@ impl ChatView {
         row.into_any_element()
     }
 
+    /// You, and the way out. That one is always there: a remembered server may
+    /// never answer again.
     fn render_me(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = div()
             .flex_none()
@@ -302,9 +304,8 @@ impl ChatView {
             .flex()
             .items_center()
             .gap(px(11.));
-        let Some(me) = &self.chat.me else {
-            return row.into_any_element();
-        };
+        let me = self.chat.me.as_ref();
+        let name = me.map_or(self.remembered.clone(), |me| me.display_name.clone().into());
         let trouble = match &self.connection {
             Connection::Online => None,
             Connection::Connecting { .. } => Some("connecting…"),
@@ -314,7 +315,7 @@ impl ChatView {
             Some(version) => format!("Nerve {version}"),
             None => "Nerve, not from a release".into(),
         };
-        row.child(avatar(me.id, 38.))
+        row.children(me.map(|me| avatar(me.id, 38.)))
             .child(
                 tip_on(div().id("me"), version)
                     .flex_1()
@@ -325,7 +326,7 @@ impl ChatView {
                             .truncate()
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(gpui::white())
-                            .child(me.display_name.clone()),
+                            .child(name),
                     )
                     .children(trouble.map(|trouble| {
                         div()
