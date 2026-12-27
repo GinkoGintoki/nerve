@@ -1,7 +1,7 @@
 # Nerve: notes for agents
 
-Self-hosted Discord alternative for ~30 friends (Kazakhstan, Russia, Europe; Windows/macOS/Linux).
-The owner does not read code. They verify behavior, so every feature needs automated tests plus
+Self-hosted Discord alternative for a group of ~30 people (Windows/macOS/Linux).
+The owner verifies behavior, not code, so every feature needs automated tests plus
 measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist in the report.
 
 ## Decisions (2026-11-27)
@@ -9,12 +9,12 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Server: single binary, axum + tokio, SQLite via rusqlite (bundled, WAL). Migrations are
   append-only files in `crates/server/migrations`, tracked with `PRAGMA user_version`.
   Voice/video relay (SFU) will live in-process, built on str0m, with watch-on-click and simulcast.
-  Media must fall back to TCP/443 (some friends are in Russia).
+  Media must fall back to TCP/443 (some networks block UDP).
 - Client: native Rust app on GPUI (Zed's UI framework), media via libwebrtc bindings (as Zed does).
   First a test app must prove 1080p60 screen share + system audio; if it fails, fall back to
   Electron + SolidJS. No browser client planned.
 - Must-have: every user can stream 1080p60 with system audio; push-to-talk and voice activation.
-- Server runs on the owner's home machine: home upload bandwidth is the main constraint.
+- The server is meant to run on a home connection: upload bandwidth is the main constraint.
 
 ## Media findings so far (see crates/media-spike/README.md)
 - macOS builds that link libwebrtc need `-C link-arg=-ObjC` (crate build.rs).
@@ -56,9 +56,8 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - On Windows, build in a folder with a short path (`CARGO_TARGET_DIR=C:/…/nt`): with a long one,
   webrtc-sys fails with "No such file" for headers (paths over 260 characters). A server for the
   app on the same computer must listen on 0.0.0.0 there, or voice never connects.
-- Don't build Nerve in the owner's local Docker. Its VM (10 GB RAM, 79 GB disk) is shared with
-  their work containers and nearly full; on 2026-12-02 our builds filled the disk and crashed
-  their databases. Use GitHub Actions for Linux, or ask first.
+- Don't build Nerve in the owner's local Docker: other containers share its small disk, and our
+  builds have filled it before. Use GitHub Actions for Linux, or ask first.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
