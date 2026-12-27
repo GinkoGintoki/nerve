@@ -189,7 +189,7 @@ async fn main() -> anyhow::Result<()> {
                         let info = StreamInfo { title: "Test picture".into(), sound: true };
                         joined.share(Some((share, info)), &gateway);
                         call = Some((joined, updates));
-                    } else if let Some((call, _)) = &call
+                    } else if let Some((call, _)) = &mut call
                         && let Err(ended) = call.event(&event, &chat)
                     {
                         anyhow::bail!("{ended:?}");

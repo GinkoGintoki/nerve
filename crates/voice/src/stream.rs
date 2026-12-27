@@ -4,6 +4,7 @@
 //! Sources run on their own threads and hand frames to a sink; the connection
 //! encodes and sends them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -85,6 +86,26 @@ pub struct Sending {
     pub on_graphics_card: bool,
 }
 
+/// Whether anybody watches what is shared. While nobody does, nothing is
+/// captured, encoded or sent. Assumed until the server says otherwise: older
+/// ones never say.
+#[derive(Clone)]
+pub(crate) struct Audience(Arc<AtomicBool>);
+
+impl Audience {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, there: bool) {
+        self.0.store(there, Ordering::Relaxed);
+    }
+}
+
 /// Who encodes the captured pictures.
 pub(crate) enum Way {
     WebRtc(NativeVideoSource),
@@ -97,6 +118,10 @@ pub(crate) enum Way {
 #[derive(Clone)]
 pub struct FrameSink {
     way: Arc<Mutex<Way>>,
+    audience: Audience,
+    /// The first picture is through. It always goes: opening the encoder
+    /// takes a moment, which the first viewer then doesn't wait for.
+    ready: Arc<AtomicBool>,
     max_height: u32,
     started: Instant,
     updates: UnboundedSender<Update>,
@@ -105,11 +130,14 @@ pub struct FrameSink {
 impl FrameSink {
     pub(crate) fn new(
         way: Arc<Mutex<Way>>,
+        audience: Audience,
         quality: Quality,
         updates: UnboundedSender<Update>,
     ) -> Self {
         Self {
             way,
+            audience,
+            ready: Arc::default(),
             max_height: quality.max_height,
             started: Instant::now(),
             updates,
@@ -122,11 +150,16 @@ impl FrameSink {
         let _ = self.updates.send(Update::ShareEnded(why.to_owned()));
     }
 
+    /// Whether pictures are of any use now. Those pushed anyway are dropped.
+    pub fn wants_pictures(&self) -> bool {
+        self.audience.is_there() || !self.ready.load(Ordering::Relaxed)
+    }
+
     /// A captured picture, 4 bytes per pixel in B, G, R, A order (what
     /// screen capture gives on every system).
     pub fn push_bgra(&self, data: &[u8], stride: u32, width: u32, height: u32) {
         let (width, height) = (width & !1, height & !1);
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !self.wants_pictures() {
             return;
         }
         let mut full = I420Buffer::new(width, height);
@@ -150,6 +183,9 @@ impl FrameSink {
 
     /// A picture already in the encoder's format.
     pub fn push_i420(&self, mut picture: I420Buffer) {
+        if !self.wants_pictures() {
+            return;
+        }
         let (width, height) = (picture.width(), picture.height());
         let picture = if height > self.max_height {
             let scaled_width = (width as u64 * self.max_height as u64 / height as u64) as i32 & !1;
@@ -158,6 +194,7 @@ impl FrameSink {
             picture
         };
         let time_us = self.started.elapsed().as_micros() as i64;
+        self.ready.store(true, Ordering::Relaxed);
         let source = match &mut *self.way.lock().unwrap() {
             Way::WebRtc(source) => source.clone(),
             Way::Own(encoder) => return encoder.push(picture, time_us),
@@ -181,15 +218,19 @@ impl FrameSink {
 #[derive(Clone)]
 pub struct SoundSink {
     source: NativeAudioSource,
+    audience: Audience,
 }
 
 impl SoundSink {
-    pub(crate) fn new(source: NativeAudioSource) -> Self {
-        Self { source }
+    pub(crate) fn new(source: NativeAudioSource, audience: Audience) -> Self {
+        Self { source, audience }
     }
 
     /// 10 ms of sound: 480 left/right pairs, interleaved.
     pub fn push(&self, stereo: &[i16]) {
+        if !self.audience.is_there() {
+            return;
+        }
         let frame = AudioFrame {
             data: stereo.into(),
             sample_rate: RATE,

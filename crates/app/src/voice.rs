@@ -52,6 +52,8 @@ pub struct Call {
     pub sharing: Option<StreamInfo>,
     /// How that goes out, once it does.
     pub sending: Option<Sending>,
+    /// Who watches it. `None`: the server is too old to say.
+    pub viewers: Option<Vec<UserId>>,
     /// Whose shared screen I watch.
     pub watching: Option<UserId>,
 }
@@ -86,6 +88,7 @@ impl Call {
             level_db: -100.0,
             sharing: None,
             sending: None,
+            viewers: None,
             watching: None,
         };
         Ok((call, updates))
@@ -187,13 +190,20 @@ impl Call {
     }
 
     /// A gateway event, already applied to `chat`.
-    pub fn event(&self, event: &ServerEvent, chat: &Chat) -> Result<(), Ended> {
+    pub fn event(&mut self, event: &ServerEvent, chat: &Chat) -> Result<(), Ended> {
         match event {
             ServerEvent::VoiceState { .. } | ServerEvent::VoiceLeft { .. } => {
                 self.engine.set_people(chat.others_in_voice(self.channel));
             }
             ServerEvent::VoiceAnswer { id, sdp, port } => {
                 self.engine.answer(*id, sdp.clone(), *port);
+            }
+            ServerEvent::VoiceViewers { viewers } => {
+                self.engine.set_watched(!viewers.is_empty());
+                if viewers.is_empty() {
+                    self.sending = None;
+                }
+                self.viewers = Some(viewers.clone());
             }
             ServerEvent::VoiceEnded { reason } => return Err(explain(*reason)),
             _ => {}

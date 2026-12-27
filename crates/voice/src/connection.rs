@@ -36,7 +36,9 @@ use tokio::sync::{mpsc, watch};
 use crate::devices::Playback;
 use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
-use crate::stream::{FrameSink, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us};
+use crate::stream::{
+    Audience, FrameSink, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us,
+};
 use crate::{Controls, RATE, Update, VoiceSettings};
 
 /// Discord's default quality. Opus at this rate is close to transparent for
@@ -53,6 +55,8 @@ pub enum Command {
     People(Vec<UserId>),
     Watch(Option<UserId>),
     Share(Option<Share>),
+    /// Somebody watches what is shared, or nobody does any more.
+    Watched(bool),
     Answer {
         id: u32,
         sdp: String,
@@ -103,6 +107,7 @@ pub struct Connection {
     /// WebRTC's own encoder for screens is the graphics card's.
     hardware: bool,
     encoding: Option<Encoding>,
+    audience: Audience,
     /// Screen and sound capture while sharing; dropping them stops it.
     sharing: Mutex<Vec<Box<dyn Send>>>,
     watching: Option<UserId>,
@@ -170,6 +175,7 @@ impl Connection {
             outgoing: None,
             hardware,
             encoding: None,
+            audience: Audience::new(),
             sharing: Mutex::default(),
             watching: None,
             pictures,
@@ -270,6 +276,7 @@ impl Connection {
                 }
                 self.offer_if_needed().await
             }
+            Command::Watched(watched) => self.watched(watched),
             Command::Answer { id, sdp, port } if self.waiting && id == self.last_offer => {
                 self.waiting = false;
                 self.accept(&sdp, port).await?;
@@ -553,18 +560,9 @@ impl Connection {
         let finished = own.is_some();
         let frames = self.switch_outgoing(finished)?;
         self.adapt_to(quality, finished)?;
-
-        let needs = quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
-        // Assume the best at first: the encoder takes seconds to get over a
-        // first picture that was far too big for a low rate.
-        self.pc
-            .set_bitrate(BitrateSettings {
-                min_bitrate_bps: None,
-                start_bitrate_bps: Some(needs),
-                max_bitrate_bps: Some(needs * 2),
-            })
-            .map_err(|e| anyhow!("bitrate: {e:?}"))?;
-        self.room = Some(Room::new(needs, Instant::now()));
+        if self.audience.is_there() {
+            self.make_room(quality)?;
+        }
 
         let (tell_broken, broken) = mpsc::unbounded_channel();
         let on_graphics_card = own.as_ref().map_or(self.hardware, |o| o.on_graphics_card());
@@ -572,7 +570,8 @@ impl Connection {
             Some(encoders) => Way::Own(Own::new(encoders, frames, quality, tell_broken)),
             None => Way::WebRtc(frames),
         }));
-        let sink = FrameSink::new(way.clone(), quality, self.updates.clone());
+        let audience = self.audience.clone();
+        let sink = FrameSink::new(way.clone(), audience, quality, self.updates.clone());
         self.encoding = Some(Encoding {
             way,
             quality,
@@ -584,7 +583,7 @@ impl Connection {
         let mut sharing = self.sharing.lock().unwrap();
         sharing.push(screen);
         if let Some(sound) = share.sound {
-            let samples = SoundSink::new(outgoing.samples.clone());
+            let samples = SoundSink::new(outgoing.samples.clone(), self.audience.clone());
             match sound.start(samples) {
                 Ok(sound) => sharing.push(sound),
                 // Better a silent stream than none.
@@ -595,6 +594,48 @@ impl Connection {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Assume at first that the network takes the whole stream: the encoder
+    /// needs seconds to get over a first picture that was far too big for a
+    /// low rate. Then keep an eye on it.
+    fn make_room(&mut self, quality: Quality) -> anyhow::Result<()> {
+        let needs = quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
+        self.pc
+            .set_bitrate(BitrateSettings {
+                min_bitrate_bps: None,
+                start_bitrate_bps: Some(needs),
+                max_bitrate_bps: Some(needs * 2),
+            })
+            .map_err(|e| anyhow!("bitrate: {e:?}"))?;
+        self.room = Some(Room::new(needs, Instant::now()));
+        Ok(())
+    }
+
+    /// Start sending when the first viewer comes, stop when the last one goes.
+    fn watched(&mut self, watched: bool) -> anyhow::Result<()> {
+        if watched == self.audience.is_there() {
+            return Ok(());
+        }
+        if let Some(encoding) = &self.encoding {
+            log::info!(
+                "the shared screen {} watched",
+                if watched { "is" } else { "isn't" }
+            );
+            if watched {
+                let (way, quality) = (encoding.way.clone(), encoding.quality);
+                // The estimate sank while only voice went out.
+                self.make_room(quality)?;
+                if let Way::Own(own) = &mut *way.lock().unwrap() {
+                    own.start_over();
+                }
+            } else {
+                // Measuring the network takes some of it.
+                self.room = None;
+            }
+        }
+        self.audience.set(watched);
         Ok(())
     }
 

@@ -449,6 +449,12 @@ pub enum ServerEvent {
         sdp: String,
         port: u16,
     },
+    /// Who watches your stream, only to the connection that sends it: after
+    /// its first offer with a stream, then on every change. While nobody
+    /// does, there's no need to send it. (Servers up to 0.2.0 never say.)
+    VoiceViewers {
+        viewers: Vec<UserId>,
+    },
     /// The server ended this connection's voice session.
     VoiceEnded {
         reason: VoiceEnd,

@@ -220,6 +220,12 @@ impl Engine {
         let _ = self.commands.send(connection::Command::Share(share));
     }
 
+    /// Whether anybody watches what you share. Nothing is captured, encoded
+    /// or sent while nobody does.
+    pub fn set_watched(&self, watched: bool) {
+        let _ = self.commands.send(connection::Command::Watched(watched));
+    }
+
     /// The server's answer to offer `id`.
     pub fn answer(&self, id: u32, sdp: String, port: u16) {
         let _ = self

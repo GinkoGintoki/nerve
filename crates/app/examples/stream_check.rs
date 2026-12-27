@@ -10,6 +10,9 @@
 //! `film` (fine detail that all moves, like a game or a video), `slide` (big
 //! stripes sliding, easy to compress) or `still` (a page with a blinking
 //! cursor). The screen is 1920x1080, or 2560x1440 for 1440p.
+//! On Linux it also says what the call costs without a stream, with one that
+//! nobody watches, and with a viewer (everything together: both apps and the
+//! server).
 //! `RUST_LOG=nerve_voice=info` adds WebRTC's own numbers, and
 //! `NERVE_VIDEO_ENCODER=software` skips the graphics card.
 
@@ -241,7 +244,7 @@ impl Person {
             event = self.events.recv() => {
                 if let Some(GatewayUpdate::Event(event)) = event {
                     self.chat.apply((*event).clone());
-                    if let Some((call, _)) = &self.call {
+                    if let Some((call, _)) = &mut self.call {
                         call.event(&event, &self.chat).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     }
                 }
@@ -283,6 +286,35 @@ async fn run(a: &mut Person, b: &mut Person, time: Duration) -> anyhow::Result<(
             r = b.step() => r?,
         }
     }
+}
+
+/// Processor seconds and network bytes that this program used so far. (Of
+/// the network it counts what goes from this computer to itself.)
+fn used() -> Option<(f64, u64)> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // After the name, which may contain anything: user and system time are
+    // the 12th and 13th field, in hundredths.
+    let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
+    let network = std::fs::read_to_string("/proc/net/dev").ok()?;
+    let own = network.lines().find_map(|l| l.trim().strip_prefix("lo:"))?;
+    let bytes = own.split_whitespace().next()?.parse().ok()?;
+    Some((ticks / 100.0, bytes))
+}
+
+/// What everything costs while the two carry on for `time`.
+async fn cost(a: &mut Person, b: &mut Person, time: Duration, what: &str) -> anyhow::Result<()> {
+    let (before, start) = (used(), Instant::now());
+    run(a, b, time).await?;
+    let seconds = start.elapsed().as_secs_f64();
+    if let (Some(before), Some(after)) = (before, used()) {
+        println!(
+            "{what}: {:.0}% of a core, {:.0} kbit/s",
+            (after.0 - before.0) / seconds * 100.0,
+            (after.1 - before.1) as f64 * 8.0 / seconds / 1000.0
+        );
+    }
+    Ok(())
 }
 
 /// The middle value, the one 95% stay below, and the largest, in ms.
@@ -361,6 +393,8 @@ async fn main() -> anyhow::Result<()> {
     let mut bob = Person::new(api.with_token(bob.token)).await?;
     let mut ana = Person::new(ana).await?;
     run(&mut ana, &mut bob, Duration::from_secs(1)).await?;
+    let while_ = Duration::from_secs(5);
+    cost(&mut ana, &mut bob, while_, "without a stream").await?;
 
     let share = Share {
         screen: Box::new(pictures),
@@ -373,7 +407,10 @@ async fn main() -> anyhow::Result<()> {
         sound: false,
     };
     ana.share(share, info);
+    run(&mut ana, &mut bob, Duration::from_secs(2)).await?;
+    cost(&mut ana, &mut bob, while_, "nobody watches").await?;
     let who = ana.id();
+    let asked = Instant::now();
     bob.call().watch(Some(who));
     let mut pictures = bob.call().pictures();
     let (tx, rx) = mpsc::channel();
@@ -388,10 +425,24 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    // Let it settle before measuring.
+    // The start by itself, then what comes after it.
     run(&mut ana, &mut bob, Duration::from_secs(4)).await?;
-    while rx.try_recv().is_ok() {}
-    run(&mut ana, &mut bob, Duration::from_secs(seconds)).await?;
+    let starting: Vec<Instant> = rx.try_iter().map(|s| s.0).collect();
+    if let Some(first) = starting.first() {
+        let mut halves = [0; 8];
+        for at in &starting {
+            let half = (*at - *first).as_millis() / 500;
+            halves[(half as usize).min(7)] += 1;
+        }
+        let gaps = starting.windows(2).map(|w| w[1] - w[0]);
+        println!(
+            "start: first picture after {} ms, then per half second {halves:?}, longest gap {} ms",
+            (*first - asked).as_millis(),
+            gaps.max().unwrap_or_default().as_millis()
+        );
+    }
+    let while_ = Duration::from_secs(seconds);
+    cost(&mut ana, &mut bob, while_, "with a viewer").await?;
 
     let seen: Vec<_> = rx.try_iter().collect();
     let size = seen.last().map(|s| s.2).unwrap_or_default();

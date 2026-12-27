@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
                             &runtime, &api, &gateway, &chat, channel.id,
                             Switches::default(), settings, Box::new(Echo),
                         )?);
-                    } else if let Some((call, _)) = &call
+                    } else if let Some((call, _)) = &mut call
                         && let Err(ended) = call.event(&event, &chat)
                     {
                         anyhow::bail!("{ended:?}");

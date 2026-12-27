@@ -163,6 +163,9 @@ mod picked {
     }
 }
 
+/// How often to see whether a window that nobody watches is still there.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
 /// Captures one screen or window at a steady rate.
 struct DesktopScreen {
     what: Capturable,
@@ -200,7 +203,7 @@ fn send_frames(
     stopped: Arc<AtomicBool>,
     started: mpsc::Sender<anyhow::Result<()>>,
 ) {
-    let ended = sink.clone();
+    let (ended, wants) = (sink.clone(), sink.clone());
     let on_frame = move |frame: &DesktopFrame| {
         sink.push_bgra(
             frame.data(),
@@ -210,14 +213,17 @@ fn send_frames(
         )
     };
     let on_end = move || ended.ended("The screen or window can't be captured any more.");
-    run(&screen, stopped, started, on_frame, on_end);
+    let wanted = move || wants.wants_pictures();
+    run(&screen, stopped, started, wanted, on_frame, on_end);
 }
 
-/// Capture at `screen.fps` until `stopped`, handing over each picture.
+/// Capture at `screen.fps` until `stopped`, handing over each picture. While
+/// they aren't `wanted`, only look now and then whether that still works.
 fn run(
     screen: &DesktopScreen,
     stopped: Arc<AtomicBool>,
     started: mpsc::Sender<anyhow::Result<()>>,
+    wanted: impl Fn() -> bool,
     mut on_frame: impl FnMut(&DesktopFrame) + Send + 'static,
     on_end: impl FnOnce() + Send + 'static,
 ) {
@@ -249,11 +255,16 @@ fn run(
 
     let interval = Duration::from_secs(1) / screen.fps.max(1);
     let start = Instant::now();
+    let mut captured = None;
     for n in 1u32.. {
         if stopped.load(Ordering::Relaxed) {
             return;
         }
-        capturer.capture_frame();
+        let just_looked = captured.is_some_and(|at: Instant| at.elapsed() < LOOK_EVERY);
+        if wanted() || !just_looked {
+            capturer.capture_frame();
+            captured = Some(Instant::now());
+        }
         let next = start + interval * n;
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
@@ -281,7 +292,7 @@ pub fn measure(what: Capturable, fps: u32, time: Duration) -> anyhow::Result<Mea
             log.width = frame.width() as u32;
             log.height = frame.height() as u32;
         };
-        run(&screen, stop, started, on_frame, || {});
+        run(&screen, stop, started, || true, on_frame, || {});
     });
     result
         .recv_timeout(Duration::from_secs(5))
