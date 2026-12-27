@@ -41,6 +41,15 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         migrate(&mut conn)?;
+        // Read from their folder at each start, see `store::set_characters`.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.execute_batch(
+            "CREATE TEMP TABLE characters (
+                 place INTEGER PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 picture BLOB NOT NULL
+             ) STRICT",
+        )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })

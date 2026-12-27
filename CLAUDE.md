@@ -65,6 +65,10 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Avatars: the app takes the middle of any picture (256×256, JPEG, or PNG if see-through), the
   server only checks size and format and keeps it in `nerve.db`. `User.avatar` is its hash, so a
   new picture has a new address. Database version 3: a server from before can't open it.
+- A server can have its own set of pictures instead of the animals (`characters.rs`, folder
+  `characters` in the data directory, read at the start into a temporary table). Characters that
+  belong to someone else (games, anime) never go into this public repository or a release: the
+  owner of a server puts them there.
 - The server talks to GitHub with `ureq`, which stays at 3.5 while Cargo.lock has rustls 0.23.46.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.

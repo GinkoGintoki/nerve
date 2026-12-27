@@ -101,10 +101,13 @@ pub struct User {
     pub display_name: String,
     pub role: Role,
     pub created_at: i64,
-    /// Names the picture they chose for themselves, at
-    /// `GET /api/users/{id}/avatar/{avatar}`. Another picture gets another name.
+    /// Names their picture, at `GET /api/users/{id}/avatar/{avatar}`. Another
+    /// picture gets another name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// They didn't choose that picture: it's from the server's own set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub avatar_given: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

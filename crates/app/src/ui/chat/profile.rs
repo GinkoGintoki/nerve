@@ -163,8 +163,10 @@ impl ChatView {
         .when(!busy, |d| {
             d.on_click(cx.listener(|this, _, _, cx| this.choose_picture(cx)))
         });
-        let animal = me.avatar.is_some().then(|| {
-            text_button("use-animal", "Back to the animal")
+        // Without an own picture, that's the server's for them, or the animal.
+        let own = me.avatar.is_some() && !me.avatar_given;
+        let animal = own.then(|| {
+            text_button("remove-picture", "Remove my picture")
                 .w_full()
                 .bg(palette::chosen())
                 .text_color(gpui::white())

@@ -11,6 +11,8 @@ use nerve_proto::{
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
+use crate::characters::Character;
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -72,16 +74,23 @@ fn role_at(row: &Row, index: usize) -> rusqlite::Result<Role> {
 // ---------------------------------------------------------------------------
 // Users and sessions
 
-const USER_COLUMNS: &str = "id, username, display_name, role, created_at, avatar";
+/// The last two: their own picture, and the one this server gives them if it
+/// has a set of [characters](crate::characters). They're handed out in turn.
+const USER_COLUMNS: &str = "users.id, users.username, users.display_name, users.role,
+     users.created_at, users.avatar, (SELECT name FROM temp.characters
+         WHERE place = (users.id - 1) % (SELECT count(*) FROM temp.characters))";
 
 fn user_from_row(row: &Row) -> rusqlite::Result<User> {
+    let own: Option<String> = row.get(5)?;
+    let given: Option<String> = row.get(6)?;
     Ok(User {
         id: row.get(0)?,
         username: row.get(1)?,
         display_name: row.get(2)?,
         role: role_at(row, 3)?,
         created_at: row.get(4)?,
-        avatar: row.get(5)?,
+        avatar_given: own.is_none() && given.is_some(),
+        avatar: own.or(given),
     })
 }
 
@@ -188,10 +197,25 @@ pub fn set_avatar(
 pub fn avatar(c: &Connection, id: UserId, name: &str) -> rusqlite::Result<Option<Vec<u8>>> {
     c.prepare_cached(
         "SELECT a.picture FROM avatars a JOIN users u ON u.id = a.user_id
-         WHERE u.id = ?1 AND u.avatar = ?2",
+         WHERE u.id = ?1 AND u.avatar = ?2
+         UNION ALL SELECT picture FROM temp.characters WHERE name = ?2",
     )?
     .query_row(params![id, name], |r| r.get(0))
     .optional()
+}
+
+/// What people without their own picture get from now on. It's forgotten when
+/// the server stops.
+pub fn set_characters(c: &mut Connection, set: &[Character]) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    tx.execute("DELETE FROM temp.characters", [])?;
+    for (place, character) in set.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO temp.characters (place, name, picture) VALUES (?1, ?2, ?3)",
+            params![place as i64, character.name, character.picture],
+        )?;
+    }
+    tx.commit()
 }
 
 pub fn insert_session(c: &Connection, token_hash: &[u8], user_id: UserId) -> rusqlite::Result<()> {
@@ -203,13 +227,9 @@ pub fn insert_session(c: &Connection, token_hash: &[u8], user_id: UserId) -> rus
 }
 
 pub fn session_user(c: &Connection, token_hash: &[u8]) -> rusqlite::Result<Option<User>> {
-    let columns = USER_COLUMNS
-        .split(", ")
-        .map(|col| format!("u.{col}"))
-        .collect::<Vec<_>>()
-        .join(", ");
     c.prepare_cached(&format!(
-        "SELECT {columns} FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?1"
+        "SELECT {USER_COLUMNS} FROM sessions s JOIN users ON users.id = s.user_id
+         WHERE s.token_hash = ?1"
     ))?
     .query_row([token_hash], user_from_row)
     .optional()

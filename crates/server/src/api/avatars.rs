@@ -61,7 +61,7 @@ fn is_fine(picture: &[u8]) -> bool {
         .is_ok_and(|p| (p.width(), p.height()) == (AVATAR_SIZE, AVATAR_SIZE))
 }
 
-fn name_of(picture: &[u8]) -> String {
+pub(crate) fn name_of(picture: &[u8]) -> String {
     let hash = Sha256::digest(picture);
     hash[..16].iter().map(|b| format!("{b:02x}")).collect()
 }

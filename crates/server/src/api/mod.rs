@@ -1,7 +1,7 @@
 //! HTTP API routes under `/api`, plus the shared error type and extractors.
 
 mod accounts;
-mod avatars;
+pub(crate) mod avatars;
 mod chat;
 mod validate;
 

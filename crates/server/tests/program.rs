@@ -1,6 +1,6 @@
 //! The program itself, started the way the owner starts it. The other tests
 //! put a server together on their own, so they can't tell when `main` forgets
-//! to turn encryption on.
+//! to turn encryption on, or to read the owner's characters.
 
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -42,6 +42,10 @@ fn free_address() -> SocketAddr {
 #[tokio::test]
 async fn it_encrypts_and_the_invite_it_prints_says_who_it_is() {
     let data = tempfile::tempdir().unwrap();
+    let characters = data.path().join("characters");
+    std::fs::create_dir(&characters).unwrap();
+    let picture = image::RgbImage::from_pixel(300, 400, image::Rgb([90, 20, 160]));
+    picture.save(characters.join("01.png")).unwrap();
     let address = free_address();
     let mut program = Command::new(env!("CARGO_BIN_EXE_nerve-server"))
         .args(["--listen", &address.to_string(), "--data-dir"])
@@ -68,6 +72,7 @@ async fn it_encrypts_and_the_invite_it_prints_says_who_it_is() {
             break rest.split(' ').next().unwrap().to_owned();
         }
     };
+    assert_eq!(after("its own characters pictures="), "1");
     let invite = after("with invite code ");
     let (_, identity) = nerve_tls::read_invite(&invite).unwrap();
     let identity: Identity = identity.expect("the invite doesn't say whose it is");

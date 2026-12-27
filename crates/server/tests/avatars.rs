@@ -6,6 +6,7 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use nerve_proto::{AVATAR_MAX_BYTES, AVATAR_SIZE, ServerEvent, User};
+use nerve_server::{characters, store};
 use serde_json::Value;
 
 const MINE: &str = "/api/users/me/avatar";
@@ -115,4 +116,90 @@ async fn only_whole_pictures_of_the_right_size_are_taken() {
     assert_eq!(put(&s, None, fine).await.0, 401);
     let (_, me) = s.get("/api/users/me", Some(&owner.token)).await;
     assert_eq!(me["avatar"], Value::Null);
+}
+
+/// A folder with a set of characters for the server.
+fn folder(files: &[(&str, Vec<u8>)]) -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        std::fs::write(folder.path().join(name), content).unwrap();
+    }
+    folder
+}
+
+async fn use_characters(s: &common::Server, folder: &tempfile::TempDir) -> Vec<String> {
+    let set = characters::of(folder.path());
+    let names = set.iter().map(|c| c.name.clone()).collect();
+    s.db.call(move |c| store::set_characters(c, &set))
+        .await
+        .unwrap();
+    names
+}
+
+#[tokio::test]
+async fn people_without_a_picture_get_the_servers_characters_in_turn() {
+    let s = common::start().await;
+    // Any size and kind, in the order of the names; the rest is left out.
+    let set = folder(&[
+        ("02.jpg", picture(700, ImageFormat::Jpeg, 80)),
+        ("01.png", picture(64, ImageFormat::Png, 200)),
+        ("03.webp", picture(300, ImageFormat::WebP, 5)),
+        ("04.png", b"shopping list".to_vec()),
+        ("notes.txt", b"who is who".to_vec()),
+    ]);
+    std::fs::create_dir(set.path().join("00")).unwrap();
+    let names = use_characters(&s, &set).await;
+    assert_eq!(names.len(), 3);
+
+    // Signing up already tells, and so does every other answer.
+    let owner = s.owner().await;
+    let mut people = vec![owner.user.clone()];
+    for name in ["lera", "max", "stella"] {
+        people.push(s.member(&owner.token, name).await.user);
+    }
+    let given: Vec<_> = people.iter().map(|u| u.avatar.clone().unwrap()).collect();
+    assert_eq!(given[..3], names);
+    assert_eq!(given[3], names[0], "after the last one comes the first");
+    assert!(people.iter().all(|u| u.avatar_given));
+    let (_, users) = s.get("/api/users", Some(&owner.token)).await;
+    assert_eq!(serde_json::from_value::<Vec<User>>(users).unwrap(), people);
+    let (_, me) = s.get("/api/users/me", Some(&owner.token)).await;
+    assert_eq!(serde_json::from_value::<User>(me).unwrap(), people[0]);
+
+    // They're as good as pictures that people choose themselves.
+    for (person, name) in people.iter().zip(&given) {
+        let path = format!("/api/users/{}/avatar/{name}", person.id);
+        let (status, picture) = s.download(&path, &owner.token).await;
+        assert_eq!(status, 200);
+        assert!(picture.len() <= AVATAR_MAX_BYTES);
+        let picture = image::load_from_memory(&picture).unwrap();
+        assert_eq!(
+            (picture.width(), picture.height()),
+            (AVATAR_SIZE, AVATAR_SIZE)
+        );
+        assert_eq!(s.get(&path, None).await.0, 401);
+    }
+
+    // An own picture comes first; without it, the character is back.
+    let mine = picture(AVATAR_SIZE, ImageFormat::Png, 9);
+    let changed = user(put(&s, Some(&owner.token), mine.clone()).await);
+    assert!(!changed.avatar_given);
+    let own = changed.avatar.unwrap();
+    assert!(!names.contains(&own));
+    let path = format!("/api/users/{}/avatar/{own}", owner.user.id);
+    assert_eq!(s.download(&path, &owner.token).await, (200, mine));
+    let after = user(s.delete(MINE, Some(&owner.token)).await);
+    assert_eq!(after, people[0]);
+
+    // Another set replaces this one, and an empty folder ends it.
+    let other = folder(&[("a.png", picture(256, ImageFormat::Png, 77))]);
+    let names = use_characters(&s, &other).await;
+    let (_, me) = s.get("/api/users/me", Some(&owner.token)).await;
+    assert_eq!(me["avatar"], names[0]);
+    use_characters(&s, &folder(&[])).await;
+    let (_, me) = s.get("/api/users/me", Some(&owner.token)).await;
+    assert_eq!(
+        (&me["avatar"], &me["avatar_given"]),
+        (&Value::Null, &Value::Null)
+    );
 }
