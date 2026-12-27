@@ -254,19 +254,28 @@ fn run(
     let _ = started.send(Ok(()));
 
     let interval = Duration::from_secs(1) / screen.fps.max(1);
-    let start = Instant::now();
+    let mut due = Instant::now();
     let mut captured = None;
-    for n in 1u32.. {
-        if stopped.load(Ordering::Relaxed) {
-            return;
-        }
+    while !stopped.load(Ordering::Relaxed) {
         let just_looked = captured.is_some_and(|at: Instant| at.elapsed() < LOOK_EVERY);
         if wanted() || !just_looked {
             capturer.capture_frame();
             captured = Some(Instant::now());
         }
-        let next = start + interval * n;
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        due = next_due(due, interval, now);
+        std::thread::sleep(due.saturating_duration_since(now));
+    }
+}
+
+/// When to take the picture after the one that was `due`. A computer that was
+/// too busy for a while leaves pictures out: made up for later, they'd come
+/// faster than anyone asked for. Only the last one may still be late.
+fn next_due(due: Instant, interval: Duration, now: Instant) -> Instant {
+    let next = due + interval;
+    match now.checked_sub(interval) {
+        Some(earliest) => next.max(earliest),
+        None => next,
     }
 }
 
@@ -301,4 +310,37 @@ pub fn measure(what: Capturable, fps: u32, time: Duration) -> anyhow::Result<Mea
     stopped.store(true, Ordering::Relaxed);
     let _ = worker.join();
     Ok(*measured.lock().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many pictures are taken in each second, if `takes(second)` is how
+    /// long one takes.
+    fn pictures(seconds: usize, takes: impl Fn(usize) -> Duration) -> Vec<u32> {
+        let start = Instant::now();
+        let (mut now, mut due) = (start, start);
+        let mut taken = vec![0; seconds];
+        while let Some(count) = taken.get_mut((now - start).as_secs() as usize) {
+            *count += 1;
+            now += takes((now - start).as_secs() as usize);
+            due = next_due(due, Duration::from_secs(1) / 60, now);
+            now = now.max(due);
+        }
+        taken
+    }
+
+    #[test]
+    fn a_busy_computer_never_sends_more_pictures_later() {
+        let ms = Duration::from_millis;
+        // One more where a second begins, and one that was still late.
+        let all_come = |taken: &[u32]| taken.iter().all(|n| (60..=62).contains(n));
+        let taken = pictures(3, |_| ms(5));
+        assert!(all_come(&taken), "{taken:?}");
+        // Two seconds at 25 a second, then there's time again.
+        let taken = pictures(6, |second| if second < 2 { ms(40) } else { ms(5) });
+        assert_eq!(taken[..2], [25, 25]);
+        assert!(all_come(&taken[2..]), "{taken:?}");
+    }
 }
