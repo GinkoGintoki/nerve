@@ -162,6 +162,19 @@ pub(super) fn describe(sending: &Sending) -> String {
     format!("{}p · {} fps · {by}", sending.height, sending.fps)
 }
 
+/// What to say while you share `title`: how it goes out, once it does.
+pub(super) fn describe_sharing(
+    title: &str,
+    sending: Option<&Sending>,
+    viewers: Option<&[UserId]>,
+) -> String {
+    match (viewers, sending) {
+        (Some([]), _) => "Nobody is watching".into(),
+        (_, Some(sending)) => describe(sending),
+        (_, None) => format!("Sharing {title}"),
+    }
+}
+
 const SOUND_HINT: &str = if desktop::SYSTEM_PICKER {
     "Everything you hear, without the people in the call. With a window: only that program."
 } else {
@@ -894,6 +907,16 @@ mod tests {
         assert_eq!(describe(&sending), "1440p · 59 fps · graphics card");
         sending.on_graphics_card = false;
         assert_eq!(describe(&sending), "1440p · 59 fps · processor");
+
+        // Nothing goes out while nobody watches, whatever it was before.
+        let said = |sending, viewers| describe_sharing("Screen 1", sending, viewers);
+        assert_eq!(said(Some(&sending), Some(&[])), "Nobody is watching");
+        assert_eq!(said(None, Some(&[])), "Nobody is watching");
+        assert_eq!(said(None, Some(&[2])), "Sharing Screen 1");
+        assert_eq!(said(Some(&sending), Some(&[2])), describe(&sending));
+        // A server too old to say who watches.
+        assert_eq!(said(Some(&sending), None), describe(&sending));
+        assert_eq!(said(None, None), "Sharing Screen 1");
     }
 
     #[test]

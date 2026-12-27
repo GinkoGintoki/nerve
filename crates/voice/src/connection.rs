@@ -32,11 +32,14 @@ use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_stream::native::NativeVideoStream;
 use nerve_proto::{OutgoingTrack, TrackKind, UserId, VoiceTrack};
 use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
 
 use crate::devices::Playback;
 use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
-use crate::stream::{FrameSink, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us};
+use crate::stream::{
+    FrameSink, Outlet, Picture, Quality, Sending, Share, SoundSink, Stage, Way, wall_clock_us,
+};
 use crate::{Controls, RATE, Update, VoiceSettings};
 
 /// Discord's default quality. Opus at this rate is close to transparent for
@@ -53,6 +56,8 @@ pub enum Command {
     People(Vec<UserId>),
     Watch(Option<UserId>),
     Share(Option<Share>),
+    /// Somebody watches what is shared, or nobody does any more.
+    Watched(bool),
     Answer {
         id: u32,
         sdp: String,
@@ -76,6 +81,8 @@ struct Section {
 struct Outgoing {
     picture: RtpTransceiver,
     sound: RtpTransceiver,
+    /// The server has answered an offer with them.
+    known: bool,
     /// Where pictures go in: raw ones, or encoded ones if `finished`.
     frames: NativeVideoSource,
     finished: bool,
@@ -103,6 +110,10 @@ pub struct Connection {
     /// WebRTC's own encoder for screens is the graphics card's.
     hardware: bool,
     encoding: Option<Encoding>,
+    /// Somebody watches what is shared. Assumed until the server says
+    /// otherwise: older ones never say.
+    watched: bool,
+    outlet: Outlet,
     /// Screen and sound capture while sharing; dropping them stops it.
     sharing: Mutex<Vec<Box<dyn Send>>>,
     watching: Option<UserId>,
@@ -170,6 +181,8 @@ impl Connection {
             outgoing: None,
             hardware,
             encoding: None,
+            watched: true,
+            outlet: Outlet::default(),
             sharing: Mutex::default(),
             watching: None,
             pictures,
@@ -195,6 +208,8 @@ impl Connection {
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut stats = tokio::time::interval(STATS_EVERY);
         let mut room = tokio::time::interval(room::CHECK_EVERY);
+        // Not to catch up on all the time without a stream.
+        room.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let broken = async {
                 match &mut self.encoding {
@@ -216,6 +231,7 @@ impl Connection {
                     self.report_ping().await;
                     Ok(())
                 }
+                () = self.outlet.ready() => self.start_sending(),
                 _ = room.tick(), if self.room.is_some() => {
                     self.check_room().await;
                     Ok(())
@@ -270,9 +286,14 @@ impl Connection {
                 }
                 self.offer_if_needed().await
             }
+            Command::Watched(watched) => {
+                self.watched = watched;
+                self.send_if_watched()
+            }
             Command::Answer { id, sdp, port } if self.waiting && id == self.last_offer => {
                 self.waiting = false;
                 self.accept(&sdp, port).await?;
+                self.send_if_watched()?;
                 self.offer_if_needed().await
             }
             Command::Answer { .. } => Ok(()),
@@ -458,6 +479,8 @@ impl Connection {
                     direction: RtpTransceiverDirection::SendOnly,
                     stream_ids: vec!["screen".into()],
                     send_encodings: vec![RtpEncodingParameters {
+                        // See `send_if_watched`.
+                        active: false,
                         max_bitrate: Some(quality.max_bitrate),
                         max_framerate: Some(quality.fps as f64),
                         ..Default::default()
@@ -498,6 +521,7 @@ impl Connection {
         self.outgoing = Some(Outgoing {
             picture,
             sound,
+            known: false,
             frames,
             finished,
             trailer,
@@ -554,37 +578,27 @@ impl Connection {
         let frames = self.switch_outgoing(finished)?;
         self.adapt_to(quality, finished)?;
 
-        let needs = quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
-        // Assume the best at first: the encoder takes seconds to get over a
-        // first picture that was far too big for a low rate.
-        self.pc
-            .set_bitrate(BitrateSettings {
-                min_bitrate_bps: None,
-                start_bitrate_bps: Some(needs),
-                max_bitrate_bps: Some(needs * 2),
-            })
-            .map_err(|e| anyhow!("bitrate: {e:?}"))?;
-        self.room = Some(Room::new(needs, Instant::now()));
-
         let (tell_broken, broken) = mpsc::unbounded_channel();
         let on_graphics_card = own.as_ref().map_or(self.hardware, |o| o.on_graphics_card());
         let way = Arc::new(Mutex::new(match own {
             Some(encoders) => Way::Own(Own::new(encoders, frames, quality, tell_broken)),
             None => Way::WebRtc(frames),
         }));
-        let sink = FrameSink::new(way.clone(), quality, self.updates.clone());
+        let outlet = self.outlet.clone();
+        let sink = FrameSink::new(way.clone(), outlet, quality, self.updates.clone());
         self.encoding = Some(Encoding {
             way,
             quality,
             broken,
             on_graphics_card,
         });
+        self.send_if_watched()?;
         let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
         let screen = share.screen.start(sink)?;
         let mut sharing = self.sharing.lock().unwrap();
         sharing.push(screen);
         if let Some(sound) = share.sound {
-            let samples = SoundSink::new(outgoing.samples.clone());
+            let samples = SoundSink::new(outgoing.samples.clone(), self.outlet.clone());
             match sound.start(samples) {
                 Ok(sound) => sharing.push(sound),
                 // Better a silent stream than none.
@@ -595,6 +609,84 @@ impl Connection {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// What WebRTC may assume that the network takes: at least `least`, at
+    /// most `most`, and `now` to begin with.
+    fn assume(&self, least: Option<u64>, now: Option<u64>, most: u64) -> anyhow::Result<()> {
+        self.pc
+            .set_bitrate(BitrateSettings {
+                min_bitrate_bps: least,
+                start_bitrate_bps: now,
+                max_bitrate_bps: Some(most),
+            })
+            .map_err(|e| anyhow!("bitrate: {e:?}"))
+    }
+
+    /// Send what is shared once the server knows the section it comes on and
+    /// somebody watches; stop when either ends.
+    ///
+    /// WebRTC mustn't encode anything before that: it gives the first pictures
+    /// what it believes the network takes, next to nothing while only voice
+    /// goes out. The software encoder then needs seconds to make up for a full
+    /// picture that was a hundred times too big. Switched on, it starts anew.
+    fn send_if_watched(&mut self) -> anyhow::Result<()> {
+        let Some(outgoing) = &self.outgoing else {
+            return Ok(());
+        };
+        let shared = self.encoding.as_ref().map(|e| e.way.clone());
+        let wanted = shared.filter(|_| outgoing.known && self.watched);
+        if wanted.is_some() == self.outlet.is_wanted() {
+            return Ok(());
+        }
+        log::info!(
+            "sending the screen: {}",
+            if wanted.is_some() { "on" } else { "off" }
+        );
+        let Some(way) = wanted else {
+            self.outlet.set(Stage::Closed);
+            // Measuring the network takes some of it.
+            if let Some(room) = self.room.take() {
+                self.assume(None, None, room.needs() * 2)?;
+            }
+            return self.encode(false);
+        };
+        self.outlet.set(Stage::Opening);
+        let ours = matches!(&*way.lock().unwrap(), Way::Own(_));
+        // WebRTC's encoder needs a picture first; see `copies`.
+        if ours { self.start_sending() } else { Ok(()) }
+    }
+
+    /// Whether WebRTC encodes the pictures it's given.
+    fn encode(&self, on: bool) -> anyhow::Result<()> {
+        let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
+        let sender = outgoing.picture.sender();
+        let mut params = sender.parameters();
+        for encoding in &mut params.encodings {
+            encoding.active = on;
+        }
+        sender
+            .set_parameters(params)
+            .map_err(|e| anyhow!("switching the picture: {e:?}"))
+    }
+
+    /// Everything is prepared: from now on pictures go out.
+    fn start_sending(&mut self) -> anyhow::Result<()> {
+        let Some(encoding) = &self.encoding else {
+            return Ok(());
+        };
+        let needs = encoding.quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
+        // Take for granted at first that the network takes the whole stream:
+        // the encoder needs seconds to get over a first picture that was far
+        // too big for a low rate. Then `check_room` keeps an eye on it.
+        self.assume(Some(needs), Some(needs), needs * 2)?;
+        self.encode(true)?;
+        if let Way::Own(own) = &mut *encoding.way.lock().unwrap() {
+            own.start_over();
+        }
+        self.room = Some(Room::new(needs, Instant::now()));
+        self.outlet.set(Stage::Open);
         Ok(())
     }
 
@@ -622,12 +714,14 @@ impl Connection {
     }
 
     fn stop_sharing(&mut self) {
-        self.room = None;
         // Taken out first: the capture threads stop while being dropped.
         let running = std::mem::take(&mut *self.sharing.lock().unwrap());
         drop(running);
         if let Some(encoding) = self.encoding.take() {
             *encoding.way.lock().unwrap() = Way::Closed;
+        }
+        if let Err(err) = self.send_if_watched() {
+            log::warn!("{err:#}");
         }
     }
 
@@ -698,6 +792,11 @@ impl Connection {
             .set_remote_description(answer)
             .await
             .map_err(|e| anyhow!("applying the voice answer: {e:?}"))?;
+        if let Some(outgoing) = &mut self.outgoing {
+            // They got a name with the offer. (`current_direction` says it
+            // too, but takes the whole app down as long as there's none.)
+            outgoing.known = outgoing.picture.mid().is_some();
+        }
         if self.found_server {
             return Ok(());
         }
@@ -744,8 +843,24 @@ impl Connection {
 
     /// Have WebRTC measure the network if the stream gets too little of it.
     async fn check_room(&mut self) {
-        let (Some(room), Ok(stats)) = (&mut self.room, self.pc.get_stats().await) else {
+        let Some(room) = &mut self.room else {
             return;
+        };
+        let result = match room.start_is_over(Instant::now()) {
+            true => {
+                let needs = room.needs();
+                self.assume(None, None, needs * 2)
+            }
+            false => self.measure_if_needed().await,
+        };
+        if let Err(err) = result {
+            log::warn!("the network's limits: {err:#}");
+        }
+    }
+
+    async fn measure_if_needed(&mut self) -> anyhow::Result<()> {
+        let (Some(room), Ok(stats)) = (&mut self.room, self.pc.get_stats().await) else {
+            return Ok(());
         };
         let estimate = stats.iter().find_map(|s| match s {
             RtcStats::CandidatePair(p) if p.candidate_pair.nominated => {
@@ -754,20 +869,12 @@ impl Connection {
             _ => None,
         });
         let Some(limit) = estimate.and_then(|e| room.check(e, Instant::now())) else {
-            return;
+            return Ok(());
         };
         log::debug!("the stream gets {estimate:?} bit/s; measuring up to {limit}");
         // It measures when the limit goes up, so make sure it does.
-        for max in [limit, limit + 1] {
-            let result = self.pc.set_bitrate(BitrateSettings {
-                min_bitrate_bps: None,
-                start_bitrate_bps: None,
-                max_bitrate_bps: Some(max),
-            });
-            if let Err(err) = result {
-                log::warn!("measuring the network: {err:?}");
-            }
-        }
+        self.assume(None, None, limit)?;
+        self.assume(None, None, limit + 1)
     }
 
     async fn report_ping(&self) {

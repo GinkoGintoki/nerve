@@ -139,6 +139,8 @@ pub(crate) struct Own {
     max_bitrate: u32,
     /// What WebRTC wants now.
     bitrate: u32,
+    /// The next picture has to be a full one, whatever WebRTC says.
+    full_next: bool,
     budget: Budget,
     open: Option<(Format, Box<dyn Encode>)>,
     /// Goes up with each opened encoder: pictures that an older one still
@@ -166,6 +168,7 @@ impl Own {
             fps: quality.fps,
             max_bitrate: quality.max_bitrate as u32,
             bitrate: quality.max_bitrate as u32,
+            full_next: false,
             budget: Budget::default(),
             open: None,
             current: Arc::default(),
@@ -173,6 +176,18 @@ impl Own {
             started_us: wall_clock_us(),
             broken,
             is_broken: false,
+        }
+    }
+
+    /// Somebody came to watch after nobody did. Without this they'd wait one
+    /// picture longer, because WebRTC tells its wishes only when it's handed
+    /// one, and what it wished last is out of date.
+    pub fn start_over(&mut self) {
+        let _ = self.finished.take_rate_control_request();
+        self.full_next = true;
+        self.bitrate = self.max_bitrate;
+        if let Some((_, encoder)) = &self.open {
+            encoder.set_bitrate(self.bitrate);
         }
     }
 
@@ -196,7 +211,8 @@ impl Own {
         if !self.budget.allows_another(self.bitrate, time_us) {
             return;
         }
-        let full = self.finished.take_keyframe_request();
+        let asked = self.finished.take_keyframe_request();
+        let full = std::mem::take(&mut self.full_next) || asked;
         let fill = Box::new(move |out: &mut [u8]| to_nv12(&picture, out));
         encoder.encode(fill, time_us, full);
     }

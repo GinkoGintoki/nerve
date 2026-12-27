@@ -458,16 +458,36 @@ impl ChatView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let sharing = self.voice.call.as_ref()?.sharing.as_ref()?;
-        let sending = self.voice.call.as_ref().and_then(|c| c.sending.as_ref());
-        let text = match sending {
-            Some(sending) => super::stream::describe(sending),
-            None => format!("Sharing {}", sharing.title),
-        };
-        let text = shortened(&text, STRIP_WIDTH - 160., 14., FontWeight::BOLD, window);
+        let call = self.voice.call.as_ref()?;
+        let (title, viewers) = (&call.sharing.as_ref()?.title, call.viewers.as_deref());
+        let text = super::stream::describe_sharing(title, call.sending.as_ref(), viewers);
+        let watched_by: Vec<_> = viewers
+            .unwrap_or_default()
+            .iter()
+            .map(|id| match self.chat.user(*id) {
+                Some(user) => user.display_name.as_str(),
+                None => "someone",
+            })
+            .collect();
+        // The button and the number of viewers take the rest.
+        let width = STRIP_WIDTH - if watched_by.is_empty() { 160. } else { 210. };
+        let text = shortened(&text, width, 14., FontWeight::BOLD, window);
+        let count = (!watched_by.is_empty()).then(|| {
+            let count = div()
+                .id("viewers")
+                .debug_selector(|| "viewers".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(icon("eye", 16.))
+                .child(watched_by.len().to_string());
+            tip_on(count, format!("Watched by {}", watched_by.join(", ")))
+        });
         Some(
             strip()
                 .max_w(px(STRIP_WIDTH))
+                .children(count)
                 .child(
                     div()
                         .debug_selector(|| "sending".into())

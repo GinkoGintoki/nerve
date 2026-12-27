@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::{Gateway, Server};
 use nerve_proto::{
-    AuthResponse, ChannelId, ClientEvent, ServerEvent, TrackKind, UserId, VoiceEnd, VoiceState,
-    VoiceTrack,
+    AuthResponse, ChannelId, ClientEvent, OutgoingTrack, ServerEvent, TrackKind, UserId, VoiceEnd,
+    VoiceState, VoiceTrack,
 };
 use serde_json::json;
 use str0m::change::SdpAnswer;
@@ -470,6 +470,124 @@ async fn streams_may_be_as_big_as_1440p60() {
     let (_, level) = sdp.split_once("profile-level-id=42e0").expect("H.264");
     let level = u8::from_str_radix(&level[..2], 16).unwrap();
     assert!(level >= 51, "level {}.{}", level / 10, level % 10);
+}
+
+/// Somebody whose offers have one video section, to send a stream or watch one.
+struct OnScreen {
+    id: UserId,
+    gw: Gateway,
+    sdp: String,
+    mid: String,
+    offers: u32,
+}
+
+impl OnScreen {
+    async fn new(s: &Server, who: &AuthResponse, channel: ChannelId, way: Direction) -> Self {
+        let (mut gw, _) = s.gateway(&who.token).await;
+        gw.send(&join(channel)).await;
+        gw.expect(is_state(who.user.id)).await;
+        let mut builder = Rtc::builder()
+            .set_crypto_provider(std::sync::Arc::new(str0m::crypto::from_feature_flags()))
+            .set_rtp_mode(true)
+            .clear_codecs();
+        let (h264, resent, mode_1, level_5_2) = (96.into(), Some(97.into()), true, 0x42e034);
+        builder
+            .codec_config()
+            .add_h264(h264, resent, mode_1, level_5_2);
+        let mut rtc = builder.build(Instant::now());
+        let mut change = rtc.sdp_api();
+        let mid = change.add_media(MediaKind::Video, way, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        Self {
+            id: who.user.id,
+            gw,
+            sdp: offer.to_sdp_string(),
+            mid: mid.to_string(),
+            offers: 0,
+        }
+    }
+
+    async fn offer(&mut self, tracks: Vec<VoiceTrack>, sending: Vec<OutgoingTrack>) {
+        self.offers += 1;
+        let (id, sdp) = (self.offers, self.sdp.clone());
+        self.gw
+            .send(&ClientEvent::VoiceOffer {
+                id,
+                sdp,
+                tracks,
+                sending,
+            })
+            .await;
+        let answer = |e: &ServerEvent| matches!(e, ServerEvent::VoiceAnswer { .. });
+        self.gw.expect(answer).await;
+    }
+
+    async fn share(&mut self) {
+        let track = OutgoingTrack {
+            mid: self.mid.clone(),
+            kind: TrackKind::Screen,
+        };
+        self.offer(vec![], vec![track]).await;
+    }
+
+    async fn watch(&mut self, user: Option<UserId>) {
+        let track = |user_id| VoiceTrack {
+            mid: self.mid.clone(),
+            user_id,
+            kind: TrackKind::Screen,
+        };
+        self.offer(user.map(track).into_iter().collect(), vec![])
+            .await;
+    }
+
+    /// The next news about who watches this person.
+    async fn viewers(&mut self) -> Vec<UserId> {
+        let news = |e: &ServerEvent| matches!(e, ServerEvent::VoiceViewers { .. });
+        match self.gw.expect(news).await {
+            ServerEvent::VoiceViewers { viewers } => viewers,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// People who share learn who watches them, so they needn't send anything
+/// while nobody does.
+#[tokio::test]
+async fn streamers_know_who_watches() {
+    let s = common::start().await;
+    let owner = s.owner().await;
+    let voice = voice_channel(&s, &owner.token).await;
+    let bob = s.member(&owner.token, "bob").await;
+    let cat = s.member(&owner.token, "cat").await;
+    let mut ana = OnScreen::new(&s, &owner, voice, Direction::SendOnly).await;
+    let mut bob = OnScreen::new(&s, &bob, voice, Direction::RecvOnly).await;
+    let mut cat = OnScreen::new(&s, &cat, voice, Direction::RecvOnly).await;
+
+    ana.share().await;
+    assert_eq!(ana.viewers().await, [0; 0]);
+    bob.watch(Some(ana.id)).await;
+    assert_eq!(ana.viewers().await, [bob.id]);
+    cat.watch(Some(ana.id)).await;
+    assert_eq!(ana.viewers().await, [bob.id, cat.id]);
+    // The same once more is no news. Then Bob stops watching.
+    cat.watch(Some(ana.id)).await;
+    bob.watch(None).await;
+    assert_eq!(ana.viewers().await, [cat.id]);
+    // Cat is gone without a word.
+    cat.gw.close().await;
+    assert_eq!(ana.viewers().await, [0; 0]);
+
+    // It's nobody else's business.
+    let news = |e: &ServerEvent| matches!(e, ServerEvent::VoiceViewers { .. });
+    bob.gw.expect_none(Duration::from_millis(200), news).await;
+
+    // Whoever starts sharing with people watching already hears so at once.
+    bob.watch(Some(ana.id)).await;
+    assert_eq!(ana.viewers().await, [bob.id]);
+    ana.gw.send(&join(voice)).await;
+    ana.gw.expect(is_state(ana.id)).await;
+    ana.share().await;
+    assert_eq!(ana.viewers().await, [bob.id], "after joining again");
 }
 
 #[tokio::test]

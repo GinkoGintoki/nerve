@@ -289,7 +289,9 @@ impl Chat {
                 Change::Voice
             }
             // About this connection's own call; see `voice::Call`.
-            ServerEvent::VoiceAnswer { .. } | ServerEvent::VoiceEnded { .. } => Change::Nothing,
+            ServerEvent::VoiceAnswer { .. }
+            | ServerEvent::VoiceViewers { .. }
+            | ServerEvent::VoiceEnded { .. } => Change::Nothing,
             // See `updater`.
             ServerEvent::AppReleased { .. } => Change::Nothing,
         }

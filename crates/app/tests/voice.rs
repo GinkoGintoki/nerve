@@ -282,7 +282,7 @@ impl Person {
             event = self.events.recv() => {
                 if let Some(GatewayUpdate::Event(event)) = event {
                     self.chat.apply((*event).clone());
-                    if let Some((call, _)) = &self.call {
+                    if let Some((call, _)) = &mut self.call {
                         call.event(&event, &self.chat).expect("still in the call");
                     }
                 }
@@ -730,6 +730,14 @@ impl Seen {
         n as f32 / since.elapsed().as_secs_f32()
     }
 
+    /// The fewest pictures in any half second of the first 3 s.
+    fn fewest_at_the_start(&self) -> usize {
+        let seen = self.0.lock().unwrap();
+        let times: Vec<_> = seen.iter().map(|p| (p.0 - seen[0].0).as_millis()).collect();
+        let half = |n| times.iter().filter(|t| **t / 500 == n).count();
+        (0..6).map(half).min().unwrap()
+    }
+
     fn sizes(&self) -> Vec<(u32, u32)> {
         let mut sizes: Vec<_> = self.0.lock().unwrap().iter().map(|p| p.1).collect();
         sizes.dedup();
@@ -879,6 +887,119 @@ async fn late_viewers_get_a_picture_quickly() {
     assert!(first < MS(1000), "first picture took {first:?}");
 }
 
+/// Like on Discord: while nobody watches, no picture is even encoded. The
+/// first viewer gets one as quickly as if the stream had been going on, and
+/// so does one who comes back later. Both for WebRTC's encoder and our own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_is_sent_while_nobody_watches() {
+    let _machine = MACHINE.write().await;
+    let server = start().await;
+    let mut ana = Person::new(server.owner.clone(), TONES[1]).await;
+    let mut bob = Person::new(server.member("bob").await, TONES[1]).await;
+    ana.join(plain());
+    bob.join(plain());
+    let all = |people: &[&mut Person]| people.iter().all(|p| p.connected());
+    run_until(&mut [&mut ana, &mut bob], "both connected", all).await;
+    let ana_id = ana.id();
+    let call = |p: &Person| -> (Option<usize>, bool) {
+        let (call, _) = p.call.as_ref().unwrap();
+        let viewers = call.viewers.as_ref().map(Vec::len);
+        (viewers, call.sending.is_some())
+    };
+
+    for own_encoder in [false, true] {
+        let wanted = Counted::default();
+        let card = PretendedCard::default();
+        ana.share_this(Share {
+            screen: Box::new(wanted.clone()),
+            sound: Some(Box::new(FakeSound)),
+            quality: QUALITY,
+            encoders: own_encoder.then(|| Arc::new(card.clone()) as Arc<dyn Encoders>),
+        });
+        let alone = |people: &[&mut Person]| call(people[0]).0 == Some(0) && wanted.count() > 0;
+        run_until(&mut [&mut ana, &mut bob], "nobody watches", alone).await;
+
+        let (mut firsts, mut sounds) = (Vec::new(), Vec::new());
+        for visit in ["first", "second"] {
+            // What was in the works when the last viewer went may still count.
+            run(&mut [&mut ana, &mut bob], MS(300)).await;
+            let (before, encoded) = (wanted.count(), card.encoded());
+            run(&mut [&mut ana, &mut bob], MS(2500)).await;
+            assert_eq!(wanted.count(), before, "pictures for nobody");
+            assert_eq!(card.encoded(), encoded, "encoded for nobody");
+            assert_eq!(call(&ana), (Some(0), false), "{visit} visit");
+
+            let asked = Instant::now();
+            let seen = bob.watch(ana_id);
+            let pictured = |_: &[&mut Person]| seen.count() > 0;
+            run_until(&mut [&mut ana, &mut bob], "a picture", pictured).await;
+            let first = seen.first().unwrap() - asked;
+            assert!(
+                first < MS(1000),
+                "{visit} visit: first picture took {first:?}"
+            );
+            firsts.push(first.as_millis());
+            run(&mut [&mut ana, &mut bob], MS(500)).await;
+            // It came 0.8 s after the picture once it had paused twice.
+            let sound = bob.devices.first_heard(TONES[0], asked);
+            let sound = sound.expect("the stream's sound") - asked;
+            assert!(sound < MS(500), "{visit} visit: sound after {sound:?}");
+            sounds.push(sound.as_millis());
+            let from = Instant::now();
+            run(&mut [&mut ana, &mut bob], MS(2500)).await;
+            let (fps, heard) = (seen.fps(from), bob.devices.heard(TONES[0], from));
+            let fewest = seen.fewest_at_the_start();
+            println!(
+                "own encoder {own_encoder}, {visit} visit: {fps:.1} fps, at least {fewest} \
+                 pictures each half second, sound {heard:.2}"
+            );
+            assert!(fps >= 10.0, "{visit} visit: only {fps} fps");
+            // It began with 3 to 9, and with whole seconds without any.
+            assert!(
+                fewest as f32 >= expected_fps() / 2.0 * 0.8,
+                "{visit} visit: only {fewest} pictures in half a second at the start"
+            );
+            assert!(heard > 0.9, "{visit} visit: heard only {heard}");
+            assert_eq!(call(&ana), (Some(1), true), "{visit} visit");
+
+            bob.call.as_mut().unwrap().0.watch(None);
+            let alone = |people: &[&mut Person]| call(people[0]).0 == Some(0);
+            run_until(&mut [&mut ana, &mut bob], "nobody watches", alone).await;
+        }
+        println!(
+            "own encoder {own_encoder}: first pictures after {firsts:?} ms, sound after {sounds:?}"
+        );
+        ana.stop_sharing();
+        run(&mut [&mut ana, &mut bob], MS(300)).await;
+    }
+}
+
+/// The landscape, counting the pictures that were of any use.
+#[derive(Clone, Default)]
+struct Counted(Arc<std::sync::atomic::AtomicU32>);
+
+impl Counted {
+    fn count(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl ScreenSource for Counted {
+    fn start(self: Box<Self>, sink: FrameSink) -> anyhow::Result<Box<dyn Send>> {
+        let wants = sink.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Stop(stopped.clone());
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let wanted = wants.wants_pictures();
+                self.0.fetch_add(wanted as u32, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_secs(1) / QUALITY.fps);
+            }
+        });
+        Ok(Box::new((stop, Box::new(FakeScreen).start(sink)?)))
+    }
+}
+
 /// A still page on a 4K screen.
 struct BigScreen;
 
@@ -988,6 +1109,7 @@ struct CardState {
     opened: Mutex<Vec<(u32, u32)>>,
     /// Brightness in the middle of the last picture it got.
     middle: Mutex<u8>,
+    encoded: std::sync::atomic::AtomicU32,
     full_asked: std::sync::atomic::AtomicU32,
     bitrate: std::sync::atomic::AtomicU32,
     broken: AtomicBool,
@@ -1019,6 +1141,12 @@ static CLIP: std::sync::LazyLock<Vec<&[u8]>> = std::sync::LazyLock::new(|| {
     starts.iter().zip(ends).map(|(a, b)| &clip[*a..b]).collect()
 });
 
+impl PretendedCard {
+    fn encoded(&self) -> u32 {
+        self.0.encoded.load(Ordering::Relaxed)
+    }
+}
+
 impl Encoders for PretendedCard {
     fn name(&self) -> &str {
         "Pretended card"
@@ -1045,6 +1173,7 @@ impl Encode for OpenCard {
         picture(&mut nv12);
         let (w, h) = (self.format.width as usize, self.format.height as usize);
         let card = &self.card.0;
+        card.encoded.fetch_add(1, Ordering::Relaxed);
         *card.middle.lock().unwrap() = nv12[h / 2 * w + w / 2];
         let mut out = self.out.lock().unwrap();
         if card.broken.load(Ordering::Relaxed) {
@@ -1367,6 +1496,12 @@ async fn picture_and_sound_arrive_together() {
     let ana_id = ana.id();
     let sees = |people: &[&mut Person]| people.iter().all(|p| p.sees_stream(ana_id));
     run_until(&mut [&mut ana, &mut bob], "the stream", sees).await;
+    // Watched, left alone and watched again: the clocks of picture and sound
+    // stood still in between.
+    for watching in [Some(ana_id), None] {
+        bob.call.as_mut().unwrap().0.watch(watching);
+        run(&mut [&mut ana, &mut bob], MS(2000)).await;
+    }
     let (call, _) = bob.call.as_mut().unwrap();
     call.watch(Some(ana_id));
     let mut pictures = call.pictures();

@@ -193,7 +193,7 @@ impl ChatView {
         if matches!(change, Change::Everything | Change::Members) {
             self.update_faces(cx);
         }
-        if let Some(call) = &self.voice.call
+        if let Some(call) = &mut self.voice.call
             && let Err(ended) = call.event(&event, &self.chat)
         {
             self.call_ended(ended, cx);

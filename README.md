@@ -129,7 +129,8 @@ In a voice channel, the button with the screen picks a screen or window (on macO
 own picker), a quality, and whether the computer's sound goes along. Anyone sharing has a
 **Live** mark; click it to watch. The text channel stays next to the stream if the window is at
 least 1000 pixels wide; volume and **Stop watching** are at the bottom, next to the microphone.
-Only people watching receive the picture and its sound.
+Only people watching receive the picture and its sound, and while nobody does, nothing is captured,
+encoded or sent at all.
 
 | Quality | Up to, per viewer | |
 |---|---|---|
@@ -143,7 +144,8 @@ Smaller screens and windows are sent as they are, never enlarged.
 Every graphics card of the last ten years can do the hard part, encoding the picture, and Nerve
 uses it on Windows (NVIDIA, AMD, Intel) and macOS. If there is none, or it fails, the processor
 takes over, even in the middle of a stream. While you share, the line next to **Stop sharing** says
-what goes out and what makes it: "1440p · 60 fps · graphics card".
+what goes out and what makes it, "1440p · 60 fps · graphics card", after an eye with the number of
+viewers (point at it for their names). Without any it says "Nobody is watching".
 
 Trying it alone: a stand-in streamer joins the voice channel and shares a moving 1080p60 test
 picture with stereo sound (a low tone left, a high tone right, taking turns):
@@ -162,6 +164,17 @@ Measured with the real app engine and server on one Mac (tests in `crates/app/te
 | Clicking Live → first picture | 87–370 ms |
 | Starting to watch long after the stream began → first picture | 39–106 ms |
 | Stream sound | stereo kept: left and right arrive separately |
+
+What a stream costs, on one of GitHub's Linux computers with 4 cores and no graphics card (two apps
+and the server together, 1080p at 60 fps, `stream_check -- 1080p60 slide`):
+
+| | Processor | Network, there and back |
+|---|---|---|
+| Only talking | 5% of a core | 25 kbit/s |
+| Sharing, nobody watches | 9% of a core | 26 kbit/s |
+| Sharing, one viewer | 55% of a core | 5.2 Mbit/s |
+
+The first viewer sees the first picture after 110 to 250 ms, and from then on all of them.
 
 `cargo run --release -p nerve-voice --example capture_check` lists what can be shared and
 captures the first screen for 3 s (Windows and Linux; CI runs it).
