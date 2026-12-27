@@ -5,8 +5,8 @@
 //! encodes and sends them.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use libwebrtc::audio_frame::AudioFrame;
@@ -16,6 +16,7 @@ use libwebrtc::video_frame::{FrameMetadata, I420Buffer, VideoBuffer, VideoFrame,
 use libwebrtc::video_source::native::NativeVideoSource;
 
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
 use crate::encoder::{Encoders, Own};
 use crate::{RATE, Update};
@@ -87,18 +88,65 @@ pub struct Sending {
 }
 
 /// Whether what is shared goes out. While nobody watches it doesn't: then
-/// there's no need to capture or encode anything either.
-#[derive(Clone, Default)]
-pub(crate) struct Outlet(Arc<AtomicBool>);
+/// there's no need to capture or encode anything either. A connection has one
+/// for everything it ever shares.
+#[derive(Clone)]
+pub(crate) struct Outlet {
+    stage: Arc<watch::Sender<Stage>>,
+    /// When WebRTC got its first picture.
+    first: Arc<OnceLock<Instant>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Nobody watches.
+    Closed,
+    /// Somebody wants to: pictures are captured, but none is encoded yet.
+    Opening,
+    /// WebRTC has one of them to start with.
+    Ready,
+    Open,
+}
+
+impl Default for Outlet {
+    fn default() -> Self {
+        Self {
+            stage: Arc::new(watch::Sender::new(Stage::Closed)),
+            first: Arc::default(),
+        }
+    }
+}
 
 impl Outlet {
-    pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+    pub fn is_wanted(&self) -> bool {
+        *self.stage.borrow() != Stage::Closed
     }
 
-    pub fn set_open(&self, open: bool) {
-        self.0.store(open, Ordering::Relaxed);
+    pub fn set(&self, stage: Stage) {
+        self.stage.send_replace(stage);
     }
+
+    /// Waits for a picture to start with.
+    pub async fn ready(&self) {
+        let mut stage = self.stage.subscribe();
+        // Can't fail: the sender is right here.
+        let _ = stage.wait_for(|s| *s == Stage::Ready).await;
+    }
+}
+
+/// WebRTC tells its encoder how many pictures a second to expect: the average
+/// of this long. After a while without a viewer that's next to none, and the
+/// encoder makes the first pictures many times too big.
+const AVERAGED_OVER: Duration = Duration::from_secs(3);
+
+/// How often to hand WebRTC the picture it starts with, so that it expects
+/// `fps`. It counts them all, but encodes only the last one. `running` is how
+/// long ago it got the first picture ever.
+fn copies(fps: u32, running: Duration) -> u32 {
+    let counted = running.min(AVERAGED_OVER).as_secs_f64();
+    // Not all that belong there, or it would expect too many a moment later,
+    // when the real ones have been added.
+    (fps as f64 * counted * 2.0 / 3.0) as u32
 }
 
 /// Who encodes the captured pictures.
@@ -119,6 +167,7 @@ pub struct FrameSink {
     /// libwebrtc makes up black pictures until it's given one.
     ready: Arc<AtomicBool>,
     max_height: u32,
+    fps: u32,
     started: Instant,
     updates: UnboundedSender<Update>,
 }
@@ -135,6 +184,7 @@ impl FrameSink {
             outlet,
             ready: Arc::default(),
             max_height: quality.max_height,
+            fps: quality.fps,
             started: Instant::now(),
             updates,
         }
@@ -148,7 +198,7 @@ impl FrameSink {
 
     /// Whether pictures are of any use now. Those pushed anyway are dropped.
     pub fn wants_pictures(&self) -> bool {
-        self.outlet.is_open() || !self.ready.load(Ordering::Relaxed)
+        self.outlet.is_wanted() || !self.ready.load(Ordering::Relaxed)
     }
 
     /// A captured picture, 4 bytes per pixel in B, G, R, A order (what
@@ -196,7 +246,7 @@ impl FrameSink {
             Way::Own(encoder) => return encoder.push(picture, time_us),
             Way::Closed => return,
         };
-        source.capture_frame(&VideoFrame {
+        let mut frame = VideoFrame {
             rotation: VideoRotation::VideoRotation0,
             timestamp_us: time_us,
             // Travels with the frame, so viewers can measure the delay.
@@ -206,6 +256,24 @@ impl FrameSink {
                 user_data: None,
             }),
             buffer: picture,
+        };
+        source.capture_frame(&frame);
+        let first = *self.outlet.first.get_or_init(Instant::now);
+        if *self.outlet.stage.borrow() != Stage::Opening {
+            return;
+        }
+        for _ in 0..copies(self.fps, first.elapsed()) {
+            // WebRTC's clock for pictures counts milliseconds.
+            std::thread::sleep(Duration::from_millis(1));
+            frame.timestamp_us = self.started.elapsed().as_micros() as i64;
+            source.capture_frame(&frame);
+        }
+        self.outlet.stage.send_if_modified(|stage| {
+            let opening = *stage == Stage::Opening;
+            if opening {
+                *stage = Stage::Ready;
+            }
+            opening
         });
     }
 }
@@ -224,7 +292,7 @@ impl SoundSink {
 
     /// 10 ms of sound: 480 left/right pairs, interleaved.
     pub fn push(&self, stereo: &[i16]) {
-        if !self.outlet.is_open() {
+        if !self.outlet.is_wanted() {
             return;
         }
         let frame = AudioFrame {
@@ -276,4 +344,25 @@ pub(crate) fn wall_clock_us() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webrtc_expects_about_as_many_pictures_as_will_come() {
+        let long = Duration::from_secs(600);
+        for fps in [30, 60] {
+            let given = copies(fps, long);
+            // What it expects at the start, and once the real ones have
+            // filled the rest of what it averages.
+            let (from, to) = (given / 3, (given + fps * 3) / 3);
+            assert!(from * 3 >= fps * 2 - 3, "{fps} fps: only {from} expected");
+            assert!(to <= fps * 5 / 3, "{fps} fps: {to} expected");
+        }
+        // It averages over less when it hasn't been running for that long.
+        assert_eq!(copies(30, Duration::ZERO), 0);
+        assert_eq!(copies(30, Duration::from_millis(1500)), 30);
+    }
 }

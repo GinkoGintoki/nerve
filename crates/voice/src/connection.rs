@@ -32,12 +32,13 @@ use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_stream::native::NativeVideoStream;
 use nerve_proto::{OutgoingTrack, TrackKind, UserId, VoiceTrack};
 use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
 
 use crate::devices::Playback;
 use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
 use crate::stream::{
-    FrameSink, Outlet, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us,
+    FrameSink, Outlet, Picture, Quality, Sending, Share, SoundSink, Stage, Way, wall_clock_us,
 };
 use crate::{Controls, RATE, Update, VoiceSettings};
 
@@ -207,6 +208,8 @@ impl Connection {
     pub async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         let mut stats = tokio::time::interval(STATS_EVERY);
         let mut room = tokio::time::interval(room::CHECK_EVERY);
+        // Not to catch up on all the time without a stream.
+        room.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let broken = async {
                 match &mut self.encoding {
@@ -228,6 +231,7 @@ impl Connection {
                     self.report_ping().await;
                     Ok(())
                 }
+                () = self.outlet.ready() => self.start_sending(),
                 _ = room.tick(), if self.room.is_some() => {
                     self.check_room().await;
                     Ok(())
@@ -608,20 +612,16 @@ impl Connection {
         Ok(())
     }
 
-    /// Assume at first that the network takes the whole stream: the encoder
-    /// needs seconds to get over a first picture that was far too big for a
-    /// low rate. Then keep an eye on it.
-    fn make_room(&mut self, quality: Quality) -> anyhow::Result<()> {
-        let needs = quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
+    /// What WebRTC may assume that the network takes: at least `least`, at
+    /// most `most`, and `now` to begin with.
+    fn assume(&self, least: Option<u64>, now: Option<u64>, most: u64) -> anyhow::Result<()> {
         self.pc
             .set_bitrate(BitrateSettings {
-                min_bitrate_bps: None,
-                start_bitrate_bps: Some(needs),
-                max_bitrate_bps: Some(needs * 2),
+                min_bitrate_bps: least,
+                start_bitrate_bps: now,
+                max_bitrate_bps: Some(most),
             })
-            .map_err(|e| anyhow!("bitrate: {e:?}"))?;
-        self.room = Some(Room::new(needs, Instant::now()));
-        Ok(())
+            .map_err(|e| anyhow!("bitrate: {e:?}"))
     }
 
     /// Send what is shared once the server knows the section it comes on and
@@ -635,37 +635,58 @@ impl Connection {
         let Some(outgoing) = &self.outgoing else {
             return Ok(());
         };
-        let sender = outgoing.picture.sender();
-        let shared = self.encoding.as_ref().map(|e| (e.way.clone(), e.quality));
+        let shared = self.encoding.as_ref().map(|e| e.way.clone());
         let wanted = shared.filter(|_| outgoing.known && self.watched);
-        if wanted.is_some() == self.outlet.is_open() {
+        if wanted.is_some() == self.outlet.is_wanted() {
             return Ok(());
         }
         log::info!(
             "sending the screen: {}",
             if wanted.is_some() { "on" } else { "off" }
         );
-        let switch = |on| {
-            let mut params = sender.parameters();
-            for encoding in &mut params.encodings {
-                encoding.active = on;
-            }
-            sender
-                .set_parameters(params)
-                .map_err(|e| anyhow!("switching the picture: {e:?}"))
-        };
-        let Some((way, quality)) = wanted else {
-            self.outlet.set_open(false);
+        let Some(way) = wanted else {
+            self.outlet.set(Stage::Closed);
             // Measuring the network takes some of it.
-            self.room = None;
-            return switch(false);
+            if let Some(room) = self.room.take() {
+                self.assume(None, None, room.needs() * 2)?;
+            }
+            return self.encode(false);
         };
-        self.make_room(quality)?;
-        switch(true)?;
-        if let Way::Own(own) = &mut *way.lock().unwrap() {
+        self.outlet.set(Stage::Opening);
+        let ours = matches!(&*way.lock().unwrap(), Way::Own(_));
+        // WebRTC's encoder needs a picture first; see `copies`.
+        if ours { self.start_sending() } else { Ok(()) }
+    }
+
+    /// Whether WebRTC encodes the pictures it's given.
+    fn encode(&self, on: bool) -> anyhow::Result<()> {
+        let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
+        let sender = outgoing.picture.sender();
+        let mut params = sender.parameters();
+        for encoding in &mut params.encodings {
+            encoding.active = on;
+        }
+        sender
+            .set_parameters(params)
+            .map_err(|e| anyhow!("switching the picture: {e:?}"))
+    }
+
+    /// Everything is prepared: from now on pictures go out.
+    fn start_sending(&mut self) -> anyhow::Result<()> {
+        let Some(encoding) = &self.encoding else {
+            return Ok(());
+        };
+        let needs = encoding.quality.max_bitrate + SCREEN_SOUND_BITRATE + VOICE_BITRATE;
+        // Take for granted at first that the network takes the whole stream:
+        // the encoder needs seconds to get over a first picture that was far
+        // too big for a low rate. Then `check_room` keeps an eye on it.
+        self.assume(Some(needs), Some(needs), needs * 2)?;
+        self.encode(true)?;
+        if let Way::Own(own) = &mut *encoding.way.lock().unwrap() {
             own.start_over();
         }
-        self.outlet.set_open(true);
+        self.room = Some(Room::new(needs, Instant::now()));
+        self.outlet.set(Stage::Open);
         Ok(())
     }
 
@@ -822,8 +843,24 @@ impl Connection {
 
     /// Have WebRTC measure the network if the stream gets too little of it.
     async fn check_room(&mut self) {
-        let (Some(room), Ok(stats)) = (&mut self.room, self.pc.get_stats().await) else {
+        let Some(room) = &mut self.room else {
             return;
+        };
+        let result = match room.start_is_over(Instant::now()) {
+            true => {
+                let needs = room.needs();
+                self.assume(None, None, needs * 2)
+            }
+            false => self.measure_if_needed().await,
+        };
+        if let Err(err) = result {
+            log::warn!("the network's limits: {err:#}");
+        }
+    }
+
+    async fn measure_if_needed(&mut self) -> anyhow::Result<()> {
+        let (Some(room), Ok(stats)) = (&mut self.room, self.pc.get_stats().await) else {
+            return Ok(());
         };
         let estimate = stats.iter().find_map(|s| match s {
             RtcStats::CandidatePair(p) if p.candidate_pair.nominated => {
@@ -832,20 +869,12 @@ impl Connection {
             _ => None,
         });
         let Some(limit) = estimate.and_then(|e| room.check(e, Instant::now())) else {
-            return;
+            return Ok(());
         };
         log::debug!("the stream gets {estimate:?} bit/s; measuring up to {limit}");
         // It measures when the limit goes up, so make sure it does.
-        for max in [limit, limit + 1] {
-            let result = self.pc.set_bitrate(BitrateSettings {
-                min_bitrate_bps: None,
-                start_bitrate_bps: None,
-                max_bitrate_bps: Some(max),
-            });
-            if let Err(err) = result {
-                log::warn!("measuring the network: {err:?}");
-            }
-        }
+        self.assume(None, None, limit)?;
+        self.assume(None, None, limit + 1)
     }
 
     async fn report_ping(&self) {
