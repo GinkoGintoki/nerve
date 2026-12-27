@@ -42,14 +42,27 @@ impl Playback {
         }
     }
 
-    /// The next `out.len()` samples (mono 48 kHz).
-    pub fn fill(&self, out: &mut [f32]) {
-        self.mixer.lock().unwrap().mix(out);
+    /// The next `out.len() / 2` frames (interleaved stereo, 48 kHz).
+    pub fn fill_stereo(&self, out: &mut [f32]) {
+        self.mixer.lock().unwrap().mix_stereo(out);
         let mut partial = self.partial.lock().unwrap();
-        partial.extend(out.iter().map(|s| (s * 32_767.0) as i16));
+        // The echo canceller listens to both sides at once.
+        partial.extend(
+            out.chunks_exact(2)
+                .map(|pair| ((pair[0] + pair[1]) * 0.5 * 32_767.0) as i16),
+        );
         while partial.len() >= FRAME {
             let frame = partial.drain(..FRAME).collect();
             let _ = self.blocks.send(Block::Played(frame));
+        }
+    }
+
+    /// The next `out.len()` samples (mono 48 kHz), both sides averaged.
+    pub fn fill(&self, out: &mut [f32]) {
+        let mut stereo = vec![0.0; out.len() * 2];
+        self.fill_stereo(&mut stereo);
+        for (o, pair) in out.iter_mut().zip(stereo.chunks_exact(2)) {
+            *o = (pair[0] + pair[1]) / 2.0;
         }
     }
 }
@@ -192,16 +205,9 @@ fn open_speakers(
         sample_rate: RATE,
         buffer_size: cpal::BufferSize::Default,
     };
-    let mut mono = Vec::new();
     let stream = device.build_output_stream::<f32, _, _>(
         config,
-        move |out, _| {
-            mono.resize(out.len() / 2, 0.0);
-            playback.fill(&mut mono);
-            for (pair, sample) in out.chunks_exact_mut(2).zip(&mono) {
-                pair.fill(*sample);
-            }
-        },
+        move |out, _| playback.fill_stereo(out),
         on_error("speakers", failed),
         None,
     )?;

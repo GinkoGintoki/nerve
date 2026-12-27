@@ -144,7 +144,7 @@ pub struct Invite {
 
 /// Someone's presence in a voice channel. Everybody sees these, also people
 /// outside the channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceState {
     pub user_id: UserId,
     pub channel_id: ChannelId,
@@ -152,14 +152,53 @@ pub struct VoiceState {
     pub muted: bool,
     /// They hear nobody (and their microphone is off too).
     pub deafened: bool,
+    /// What they share, if anything; the others in the channel may watch it.
+    #[serde(default)]
+    pub stream: Option<StreamInfo>,
 }
 
-/// Which person's voice the client wants to hear on one media section (`mid`)
-/// of its WebRTC offer.
+/// A screen or window someone shares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamInfo {
+    /// What is shared, e.g. "Screen 1" or a program's name. At most
+    /// [`StreamInfo::MAX_TITLE`] characters.
+    pub title: String,
+    /// The computer's sound comes along.
+    pub sound: bool,
+}
+
+impl StreamInfo {
+    pub const MAX_TITLE: usize = 100;
+}
+
+/// What one media section carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    /// Someone's microphone.
+    #[default]
+    Voice,
+    /// The picture of a shared screen or window.
+    Screen,
+    /// The computer sound shared along with it.
+    ScreenSound,
+}
+
+/// Whose voice or stream the client wants on one of its receiving media
+/// sections (`mid`) of its WebRTC offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceTrack {
     pub mid: String,
     pub user_id: UserId,
+    #[serde(default)]
+    pub kind: TrackKind,
+}
+
+/// What the client sends on one of its sending media sections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingTrack {
+    pub mid: String,
+    pub kind: TrackKind,
 }
 
 // ---------------------------------------------------------------------------
@@ -288,14 +327,17 @@ pub enum ClientEvent {
         muted: bool,
         deafened: bool,
     },
-    /// WebRTC offer, without ICE candidates: one audio section the client
-    /// sends on, plus one it receives on per entry in `tracks`. Send a new
-    /// offer on the same peer connection whenever `tracks` changes.
+    /// WebRTC offer, without ICE candidates: the sections the client sends on
+    /// (`sending`; when empty, its one audio section is its voice), plus one
+    /// it receives on per entry in `tracks`. Send a new offer on the same peer
+    /// connection whenever either changes.
     VoiceOffer {
         /// Client-chosen, echoed in the answer.
         id: u32,
         sdp: String,
         tracks: Vec<VoiceTrack>,
+        #[serde(default)]
+        sending: Vec<OutgoingTrack>,
     },
     VoiceUpdate {
         muted: bool,
@@ -304,6 +346,11 @@ pub enum ClientEvent {
     /// The microphone gate opened or closed (voice detected, or push-to-talk).
     VoiceSpeaking {
         speaking: bool,
+    },
+    /// Start or stop sharing (`None`), or change what's shared. The picture
+    /// and sound go on the `sending` sections of the offer.
+    VoiceStream {
+        stream: Option<StreamInfo>,
     },
     VoiceLeave,
 }
@@ -440,6 +487,27 @@ mod tests {
             serde_json::to_string(&ClientEvent::VoiceLeave).unwrap(),
             r#"{"op":"voice_leave"}"#
         );
+    }
+
+    #[test]
+    fn voice_messages_from_before_screen_sharing_still_parse() {
+        let state = r#"{"t":"voice_state","d":{"state":{"user_id":2,"channel_id":3,
+            "muted":false,"deafened":false}}}"#;
+        let ServerEvent::VoiceState { state } = serde_json::from_str(state).unwrap() else {
+            panic!("not a voice state");
+        };
+        assert_eq!(state.stream, None);
+
+        let offer = r#"{"op":"voice_offer","d":{"id":1,"sdp":"v=0",
+            "tracks":[{"mid":"1","user_id":4}]}}"#;
+        let ClientEvent::VoiceOffer {
+            tracks, sending, ..
+        } = serde_json::from_str(offer).unwrap()
+        else {
+            panic!("not an offer");
+        };
+        assert_eq!(tracks[0].kind, TrackKind::Voice);
+        assert!(sending.is_empty());
     }
 
     #[test]

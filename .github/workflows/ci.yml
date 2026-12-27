@@ -28,7 +28,11 @@ env:
 jobs:
   checks:
     name: Format, lints, tests (Linux)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    env:
+      # Line numbers only: full debug info for every test program (each
+      # carries all of WebRTC) costs this small machine disk and memory.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux libraries
@@ -41,7 +45,57 @@ jobs:
       - run: cargo fmt --all --check
       # media-spike is a local test app (and needs macOS's ScreenCaptureKit).
       - run: cargo clippy --workspace --exclude media-spike --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude media-spike
+      # Building and running are separate steps, with a time limit and a
+      # memory watch: on PR #15 the machine stopped responding 54 minutes
+      # into this and took the log with it.
+      - name: Build tests
+        timeout-minutes: 40
+        run: |
+          .github/watch-machine.sh & trap "kill $!" EXIT
+          cargo test --workspace --exclude media-spike --no-run
+      - name: Run tests
+        timeout-minutes: 20
+        run: |
+          nproc; free -h; df -h /
+          .github/watch-machine.sh & trap "kill $!" EXIT
+          cargo test --workspace --exclude media-spike
+      - name: Computer sound check
+        timeout-minutes: 5
+        run: |
+          cargo build -p nerve-capture --example sound_check
+          .github/check-linux-sound.sh target/debug/examples/sound_check
+
+  # Records another program's sound, but not its own, on a real Windows. A
+  # job of its own because the virtual sound card comes from a third party
+  # (pinned): nothing it touches ends up in the downloads.
+  sound-windows:
+    name: Computer sound check (Windows)
+    if: >-
+      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') ||
+      contains(github.event.pull_request.labels.*.name, 'build')
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build
+        run: cargo build -p nerve-capture --example sound_check
+      - name: Install a virtual sound card
+        uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a
+      - name: Check
+        shell: bash
+        env:
+          RUST_LOG: info
+        run: |
+          check=./target/debug/examples/sound_check.exe
+          $check play 440 20 & sleep 2
+          $check check 440
 
   build:
     name: Build ${{ matrix.name }}
@@ -54,7 +108,7 @@ jobs:
       matrix:
         include:
           - { name: windows-x64, os: windows-2022, exe: ".exe" }
-          - { name: linux-x64, os: ubuntu-22.04, exe: "" }
+          - { name: linux-x64, os: ubuntu-24.04, exe: "" }
           - { name: macos-arm64, os: macos-latest, exe: "" }
     runs-on: ${{ matrix.os }}
     steps:
@@ -70,6 +124,48 @@ jobs:
           key: release
       - name: Build app and server
         run: cargo build --release -p nerve-app -p nerve-server
+
+      # Lists what can be shared and captures the first screen for 3 s
+      # (macOS has its own check below).
+      - name: Screen capture check (Linux)
+        if: runner.os == 'Linux'
+        run: >-
+          xvfb-run -a -s "-screen 0 1400x900x24"
+          cargo run --release -p nerve-voice --example capture_check
+      - name: Screen capture check (Windows)
+        if: runner.os == 'Windows'
+        run: cargo run --release -p nerve-voice --example capture_check
+
+      # There's no graphics card, so this is Windows' own encoder, through the
+      # same code. The program is a download of its own: on a friend's PC it
+      # tells what the graphics card can do.
+      - name: Encoder check (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: |
+          cargo build --release -p nerve-capture --example encoder_check
+          .\target\release\examples\encoder_check.exe processor
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: nerve-encoder-check-windows-x64
+          path: target/release/examples/encoder_check.exe
+
+      # Picture and sound come together on macOS. launchd starts the other
+      # program: to macOS, whatever this shell starts is all one program, and
+      # leaving out our own sound would leave out both.
+      - name: Screen and sound check (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          RUST_LOG: info
+        run: |
+          cargo build --release -p nerve-capture --example sound_check
+          check=$PWD/target/release/examples/sound_check
+          launchctl submit -l nerve.other-program -- "$check" play 440 60
+          sleep 2
+          "$check" check 440
+          launchctl remove nerve.other-program
 
       # Smoke test: start the real app, let it draw its window, screenshot
       # the (otherwise empty) CI desktop, and require a clean exit.
@@ -120,6 +216,11 @@ jobs:
         run: |
           mkdir -p dist/app dist/server
           if [ "$RUNNER_OS" = Windows ]; then
+            # Not there on some European Windows ("N" editions), where the
+            # app then wouldn't start at all: it must only be loaded by hand.
+            if grep -aqi "mfplat\.dll" target/release/nerve.exe; then
+              echo "nerve.exe needs mfplat.dll to start"; exit 1
+            fi
             cp target/release/nerve.exe dist/app/
             cp target/release/nerve-server.exe dist/server/
           else

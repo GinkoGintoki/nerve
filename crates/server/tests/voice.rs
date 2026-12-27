@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use common::{Gateway, Server};
 use nerve_proto::{
-    AuthResponse, ChannelId, ClientEvent, ServerEvent, UserId, VoiceEnd, VoiceState, VoiceTrack,
+    AuthResponse, ChannelId, ClientEvent, ServerEvent, TrackKind, UserId, VoiceEnd, VoiceState,
+    VoiceTrack,
 };
 use serde_json::json;
 use str0m::change::SdpAnswer;
@@ -103,6 +104,7 @@ impl Talker {
             .map(|(user, mid)| VoiceTrack {
                 mid: mid.to_string(),
                 user_id: *user,
+                kind: TrackKind::Voice,
             })
             .collect();
         self.offers += 1;
@@ -111,6 +113,7 @@ impl Talker {
                 id: self.offers,
                 sdp: offer.to_sdp_string(),
                 tracks,
+                sending: vec![],
             })
             .await;
         let answer = self
@@ -333,6 +336,7 @@ async fn everyone_sees_who_is_in_voice() {
         channel_id: voice,
         muted,
         deafened,
+        stream: None,
     };
 
     // Joining something that isn't a voice channel is refused.
@@ -431,6 +435,43 @@ async fn one_voice_session_per_person() {
     assert_eq!(ended, ServerEvent::VoiceEnded { reason });
 }
 
+/// The answer tells streamers' encoders how much they may send, whatever
+/// level they offered: Apple's plans for it (at 3.1 for 7 fps in 1440p).
+#[tokio::test]
+async fn streams_may_be_as_big_as_1440p60() {
+    let s = common::start().await;
+    let owner = s.owner().await;
+    let voice = voice_channel(&s, &owner.token).await;
+    let mut t = Talker::new(&s, &owner, voice).await;
+    let mut builder = Rtc::builder()
+        .set_crypto_provider(std::sync::Arc::new(str0m::crypto::from_feature_flags()))
+        .set_rtp_mode(true)
+        .clear_codecs();
+    let (h264, resent, mode_1, level_3_1) = (96.into(), Some(97.into()), true, 0x42e01f);
+    builder
+        .codec_config()
+        .add_h264(h264, resent, mode_1, level_3_1);
+    t.rtc = builder.build(Instant::now());
+    let mut change = t.rtc.sdp_api();
+    change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, _) = change.apply().unwrap();
+    let (id, sdp, tracks, sending) = (1, offer.to_sdp_string(), vec![], vec![]);
+    t.gw.send(&ClientEvent::VoiceOffer {
+        id,
+        sdp,
+        tracks,
+        sending,
+    })
+    .await;
+    let answer = |e: &ServerEvent| matches!(e, ServerEvent::VoiceAnswer { .. });
+    let ServerEvent::VoiceAnswer { sdp, .. } = t.gw.expect(answer).await else {
+        unreachable!()
+    };
+    let (_, level) = sdp.split_once("profile-level-id=42e0").expect("H.264");
+    let level = u8::from_str_radix(&level[..2], 16).unwrap();
+    assert!(level >= 51, "level {}.{}", level / 10, level % 10);
+}
+
 #[tokio::test]
 async fn broken_and_silent_connections_are_ended() {
     let s = common::start().await;
@@ -440,8 +481,14 @@ async fn broken_and_silent_connections_are_ended() {
     let ended = |e: &ServerEvent| matches!(e, ServerEvent::VoiceEnded { .. });
 
     gw.send(&join(voice)).await;
-    let (id, sdp, tracks) = (1, "not sdp".into(), vec![]);
-    gw.send(&ClientEvent::VoiceOffer { id, sdp, tracks }).await;
+    let (id, sdp, tracks, sending) = (1, "not sdp".into(), vec![], vec![]);
+    gw.send(&ClientEvent::VoiceOffer {
+        id,
+        sdp,
+        tracks,
+        sending,
+    })
+    .await;
     let reason = VoiceEnd::Failed;
     assert_eq!(gw.expect(ended).await, ServerEvent::VoiceEnded { reason });
 

@@ -2,16 +2,17 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    AppContext, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::Disableable;
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{Sizable, Size};
 use nerve_app::client::Api;
 use nerve_app::config::SavedSession;
 
-use super::{Session, on_tokio, palette, save_session};
+use super::art::{Landscape, landscape};
+use super::widgets::{accent, choice, choices, text_button};
+use super::{Session, frame, on_tokio, palette, save_session};
 
 pub enum LoginEvent {
     SignedIn(Session),
@@ -89,13 +90,7 @@ impl LoginView {
                 window,
                 cx,
             ),
-            display_name: field(
-                "how friends see you (optional)",
-                String::new(),
-                false,
-                window,
-                cx,
-            ),
+            display_name: field("optional", String::new(), false, window, cx),
             busy: false,
             error: None,
             notice: None,
@@ -204,120 +199,241 @@ impl LoginView {
         .detach();
     }
 
-    fn tab(&self, mode: Mode, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.mode == mode;
-        div()
-            .id(label)
-            .flex_1()
-            .py_1p5()
-            .rounded_md()
-            .text_center()
-            .text_sm()
-            .cursor_pointer()
-            .when(active, |d| {
-                d.bg(palette::selected()).text_color(palette::text())
-            })
-            .when(!active, |d| {
-                d.text_color(palette::muted())
-                    .hover(|d| d.text_color(palette::text()))
-            })
+    fn tab(
+        &self,
+        mode: Mode,
+        name: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        choice(name, label, self.mode == mode)
             .on_click(cx.listener(move |this, _, window, cx| this.switch(mode, window, cx)))
-            .child(label)
     }
 }
 
-fn labeled(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+/// Below this height of the window, the form gets smaller to fit.
+const ROOM_FOR_FORM: f32 = 650.;
+
+fn labeled(label: &'static str, input: &Entity<InputState>, tight: bool) -> Div {
     div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(5.))
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::muted())
+                .text_size(px(14.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette::soft())
                 .child(label),
         )
-        .child(Input::new(input))
+        .child(
+            // Its own `h` is for text with several lines only.
+            Input::new(input)
+                .with_size(if tight { Size::Medium } else { Size::Large })
+                .text_size(px(15.))
+                .px(px(14.))
+                .rounded(px(13.))
+                .bg(palette::card()),
+        )
 }
 
 impl Render for LoginView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let joining = self.mode == Mode::Join;
-        let action = if joining { "Create account" } else { "Sign in" };
+        let (welcome, action) = if joining {
+            (
+                "Join your friends' server with an invite code.",
+                "Create account",
+            )
+        } else {
+            ("Welcome back.", "Sign in")
+        };
+        let tight = window.viewport_size().height < px(ROOM_FOR_FORM);
+        let action = if self.busy { "One moment…" } else { action };
+        let submit = accent(text_button("submit", action))
+            .h(px(if tight { 42. } else { 48. }))
+            .mt(px(4.))
+            .text_size(px(16.))
+            .when(self.busy, |d| d.opacity(0.6).cursor_default())
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
 
-        let card = div()
-            .w(px(380.))
-            .p_6()
-            .rounded_xl()
-            .bg(palette::panel())
-            .border_1()
-            .border_color(palette::border())
+        let form = div()
+            .id("sign-in")
+            .debug_selector(|| "sign-in".into())
+            .occlude()
+            .w(px(400.))
+            .max_h_full()
+            .overflow_y_scroll()
+            .px(px(30.))
+            .py(px(if tight { 14. } else { 26. }))
+            .rounded(px(28.))
+            .bg(palette::glass())
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(if tight { 8. } else { 14. }))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                    .flex_none()
                     .child(
                         div()
-                            .text_size(px(28.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette::accent())
+                            .text_size(px(if tight { 26. } else { 34. }))
+                            .line_height(px(if tight { 32. } else { 40. }))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(gpui::white())
                             .child("Nerve"),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette::muted())
-                            .child(if joining {
-                                "Join your friends' server with an invite code."
-                            } else {
-                                "Welcome back."
-                            }),
-                    ),
+                    .when(!tight, |d| {
+                        d.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(palette::soft())
+                                .child(welcome),
+                        )
+                    }),
+            )
+            .child(
+                choices()
+                    .flex_none()
+                    .child(self.tab(Mode::SignIn, "tab-sign-in", "Sign in", cx))
+                    .child(self.tab(Mode::Join, "tab-join", "Join with invite", cx)),
+            )
+            .when_some(self.notice.clone(), |d, notice| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(palette::accent())
+                        .child(notice),
+                )
+            })
+            .child(labeled("Server", &self.server, tight).flex_none())
+            .when(joining, |d| {
+                d.child(labeled("Invite code", &self.invite, tight).flex_none())
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(12.))
+                    .child(labeled("Username", &self.username, tight))
+                    .when(joining, |d| {
+                        d.child(labeled("Display name", &self.display_name, tight))
+                    }),
+            )
+            .child(labeled("Password", &self.password, tight).flex_none())
+            .when_some(self.error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "error".into())
+                        .text_color(palette::danger())
+                        .child(error),
+                )
+            })
+            .child(submit);
+
+        div()
+            .relative()
+            .size_full()
+            .bg(palette::night())
+            .child(landscape(Landscape::Tall))
+            .child(
+                frame::moves_window(div().id("title-bar"))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(60.)),
             )
             .child(
                 div()
-                    .flex()
-                    .gap_1()
-                    .p_1()
-                    .rounded_lg()
-                    .bg(palette::sidebar())
-                    .child(self.tab(Mode::SignIn, "Sign in", cx))
-                    .child(self.tab(Mode::Join, "Join with invite", cx)),
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(10.))
+                    .children(frame::buttons(window)),
             )
-            .when_some(self.notice.clone(), |d, notice| {
-                d.child(div().text_sm().text_color(palette::muted()).child(notice))
-            })
-            .child(labeled("SERVER", &self.server))
-            .when(joining, |d| d.child(labeled("INVITE CODE", &self.invite)))
-            .child(labeled("USERNAME", &self.username))
-            .when(joining, |d| {
-                d.child(labeled("DISPLAY NAME", &self.display_name))
-            })
-            .child(labeled("PASSWORD", &self.password))
-            .when_some(self.error.clone(), |d, error| {
-                d.child(div().text_sm().text_color(palette::danger()).child(error))
-            })
             .child(
-                Button::new("submit")
-                    .primary()
-                    .label(action)
-                    .loading(self.busy)
-                    .disabled(self.busy)
-                    .w_full()
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-            );
+                div()
+                    .size_full()
+                    .px(px(28.))
+                    .py(px(10.))
+                    .flex()
+                    .items_center()
+                    // Always as high as the longer of the two forms, so that
+                    // choosing one doesn't move what the mouse points at.
+                    .child(
+                        div()
+                            .h(px(616.))
+                            .max_h_full()
+                            .flex()
+                            .items_start()
+                            .child(form),
+                    ),
+            )
+    }
+}
 
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(palette::bg())
-            .child(card)
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, size};
+    use gpui_component::Root;
+
+    use super::*;
+
+    fn open(cx: &mut TestAppContext) -> (Entity<LoginView>, &mut VisualTestContext) {
+        cx.update(gpui_component::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let login = AppContext::new(cx, |cx| LoginView::new(None, window, cx));
+            view = Some(login.clone());
+            Root::new(login, window, cx)
+        });
+        (view.unwrap(), cx)
+    }
+
+    fn place(cx: &mut VisualTestContext, what: &'static str) -> Bounds<Pixels> {
+        cx.debug_bounds(what).expect(what)
+    }
+
+    fn click(cx: &mut VisualTestContext, what: &'static str) {
+        let place = place(cx, what).center();
+        cx.simulate_click(place, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// In every window, down to the smallest one.
+    #[gpui::test]
+    fn both_forms_fit_and_the_choice_stays_in_place(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        for (width, height) in [(1180., 760.), (760., 480.), (1024., 660.), (1920., 1080.)] {
+            let whole = size(px(width), px(height));
+            cx.simulate_resize(whole);
+            let mut tabs = Vec::new();
+            for tab in ["tab-join", "tab-sign-in"] {
+                click(cx, tab);
+                let what = format!("{tab}, {width}×{height}");
+                let form = place(cx, "sign-in");
+                let inside = Bounds::new(gpui::Point::default(), whole);
+                assert!(form.is_contained_within(&inside), "{what}: {form:?}");
+                let submit = place(cx, "submit");
+                assert!(submit.is_contained_within(&form), "{what}: {submit:?}");
+                tabs.push(place(cx, "tab-join"));
+            }
+            assert_eq!(tabs[0], tabs[1], "{width}×{height}: the choice moves");
+        }
+        assert!(view.read_with(cx, |view, _| view.mode == Mode::SignIn));
+    }
+
+    #[gpui::test]
+    fn what_is_missing_is_said(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        click(cx, "submit");
+        assert!(view.read_with(cx, |view, _| view.error.is_some()));
+        let (error, submit) = (place(cx, "error"), place(cx, "submit"));
+        assert!(error.bottom() <= submit.top());
+        // Typing takes it back.
+        cx.simulate_input("nova");
+        assert!(view.read_with(cx, |view, _| view.error.is_none()));
     }
 }

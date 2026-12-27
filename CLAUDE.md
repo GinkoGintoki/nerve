@@ -31,17 +31,42 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Cargo.lock pins `libc` 0.2.189 and `mio` 1.2.4: gpui 0.2.2 pulls `xattr` 0.2.3 (via
   gpui_http_client → zed-async-tar), which doesn't compile on Linux with libc ≥ 0.2.190
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
-- The app logs warnings/errors to stderr (env_logger; `RUST_LOG=info` for more). GPUI reports GPU
-  and windowing trouble only through this log.
+- Look: "Twilight" (chosen by the owner 2026-12-26). One landscape for every channel: nothing may
+  depend on a channel's name. Everything about a watched stream is at the bottom, next to the
+  microphone. Animals are handed out by user id (`ui/art.rs`); own photos come with profiles (#12).
+  Texts are English for now; Russian comes later, as a switch in the settings.
+- `ui/art.rs` draws the SVGs of `assets/` in the size they're shown in and keeps the result;
+  `ui/frame.rs` is the window's own title bar (none from the system: the top of each screen moves
+  the window); `ui/widgets.rs` has the shared buttons, strips and panels. The font (Nunito, OFL) is
+  cut down to Latin and Cyrillic: other letters come from the system's fonts.
+- Window tests (`ui/chat/tests.rs`, `ui/login.rs`) use GPUI's simulated window (dev-dependency
+  feature `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never
+  forgets elements that went away, and keeps two copies that take turns; use `shown()`. On Windows
+  the app's 1180×760 window has 1164×751 inside. Keys only reach the window while something focused
+  is drawn: the message field, or `stream_focus` where a stream leaves no room for messages.
+- GPUI layout traps: a row of `list()` needs `w_full()`, or it gets as wide as its text wants;
+  `truncate()` adds "…" only if something else decides the width (`widgets::shortened` otherwise);
+  a row with negative margins inside gets too narrow; gpui-component's `Input::h` is for text with
+  several lines only (use `with_size`).
+- The app logs to stderr and `nerve.log` in its config folder (`logging.rs`; `RUST_LOG` changes
+  how much). GPUI reports GPU and windowing trouble only through this log.
 - Linux smoke test under Xvfb (CI): GPUI's X11 frame loop starts only after an X event wakes it (no
   window manager there), and the Composite extension makes its window screenshot black. CI runs
   Xvfb with `-extension Composite` and nudges the mouse with xdotool.
+- On Windows, build in a folder with a short path (`CARGO_TARGET_DIR=C:/…/nt`): with a long one,
+  webrtc-sys fails with "No such file" for headers (paths over 260 characters). A server for the
+  app on the same computer must listen on 0.0.0.0 there, or voice never connects.
 - Don't build Nerve in the owner's local Docker. Its VM (10 GB RAM, 79 GB disk) is shared with
   their work containers and nearly full; on 2026-12-02 our builds filled the disk and crashed
   their databases. Use GitHub Actions for Linux, or ask first.
 - reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
-  (a 10-line Swift tool) and `screencapture -l<id>`. Never capture the whole screen.
+  (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
+  Never capture the whole screen. macOS doesn't draw hidden windows or a locked screen: the picture
+  then shows the window's first moment. A throwaway build with `WindowKind::PopUp`, `focus: false`
+  and fake sound devices can be looked at without disturbing the owner. Build it in its own folder
+  *and* target folder, without `--example` (that turns on GPUI's `test-support`).
+- Watching 1440p60 costs the app 34% of one core and 95 MB on an M1 Pro, drawn at 60 fps.
 
 ## Voice (crates/voice, crates/server/src/voice)
 - Server: str0m in RTP mode, ICE-lite, one UDP socket on the HTTP port number. Opus packets are
@@ -62,6 +87,102 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   non-empty push-to-talk key in tests: it opens macOS's Accessibility question.
 - Linux builds need clang >= 21 (`.github/install-linux-packages.sh`); Windows needs the static C
   runtime (`.cargo/config.toml`).
+
+## Screen sharing (same connection as voice; `crates/voice/src/stream.rs`)
+- Every media section has a `TrackKind` (Voice, Screen, ScreenSound). The offer names the client's
+  sending sections (`sending`) and, per receiving section, whose voice or stream it wants
+  (`tracks`). Watching is opt-in: only watchers get video. `VoiceState.stream` says who shares.
+- One video format end to end: H.264 constrained baseline (profile `42e0`, any level; macOS lists
+  `42e034` for receiving), packetization mode 1. The server asks the streamer for a full picture
+  (PLI) when someone starts watching and when a viewer asks, at most every 300 ms.
+- The server's answer names H.264 level 5.2 (`H264_PROFILE` in relay.rs). Encoders plan for that
+  level: with 3.1, VideoToolbox was told to expect 13 fps at 1080p and 7 at 1440p.
+- 1440p60 is too much for OpenH264 (37 fps with `film` on an M1 Pro, 60 when little moves), so
+  there's 1440p30 too (28.5 fps). VideoToolbox does 1440p60 at 60 fps, 43 ms delay (1080p: 21).
+- WebRTC's bandwidth estimate falls to ~0.85x of what was just sent on any overuse signal: with only
+  voice going out that's 50-90 kbps, and it then grows only 8%/s while a stream uses all it gets
+  (the owner's second share: 6 fps for 12 s, 30 s to recover; same on loopback). So every share
+  starts the estimate high (`set_bitrate` with a start does work at any time), and `room.rs` raises
+  the max bitrate whenever the stream gets too little, which makes WebRTC probe. Starting low and
+  only probing isn't enough: the encoder needs seconds to get over an oversized first picture.
+- The relay stamps packets when they *arrive* (`Datagram.at`), not when it handles them: the
+  streamer's WebRTC takes a queue in our server for a congested network.
+- Opus decoders take their channel count from our *own* description: receiving sections need
+  `stereo=1` or a stereo stream plays as mono (`stereo_receiving`).
+- Dev builds optimize all dependencies (`[profile.dev.package."*"]`): unoptimized str0m crypto is
+  too slow for media tests. Screen tests take the `MACHINE` lock exclusively.
+- Linux: libwebrtc's screen capture calls GIO (the desktop portal over D-Bus) but doesn't link it;
+  `crates/voice/build.rs` links gio/gobject/glib. Only programs that use capture fail without it,
+  and `cargo clippy` never links: run `cargo test --no-run` (CI's "Build tests") to catch it.
+- CI's Linux machine has ~9 GB free disk after the toolchain; test programs each carry all of
+  WebRTC, so CI builds them with line-table debug info only (with full debug info, the first PR #15
+  run lost its runner, most likely to a full disk).
+- Linux hardware H.264: webrtc-sys compiles in VAAPI (Intel/AMD) when libva's headers exist at
+  build time, and NVENC when `$CUDA_HOME/include/cuda.h` does; both are loaded at run time, so the
+  app still starts without them. Without either, Linux encodes with OpenH264.
+- OpenH264 in WebRTC's screen mode (`is_screencast`) takes big movement for a new page: it sends a
+  full picture and skips the next ones (detailed movement at 720p30: 4 fps, 67 of 68 pictures full;
+  the "burst of full pictures" of PR #15). So software-encoded streams are marked as video and may
+  not be scaled (`MaintainFramerateAndResolution`; Balanced goes to 540p at 20 fps). Hardware
+  encoders keep screen mode: as video, VideoToolbox sent nothing for seconds. What's left: scene
+  detection still sends ~2 full pictures a second in extreme 720p30 movement, each a 60-130 ms
+  hitch, and still text looks worse than from VideoToolbox (27 vs 39 dB). WebRTC has no setting for
+  either; our own encoder (part 3) should end both.
+- `NERVE_VIDEO_ENCODER=software` makes a Mac share like Windows does. Run the voice tests both ways.
+- Measure streams with `cargo run --release -p nerve-app --example stream_check -- 720p30 film 10`:
+  frames per second, spacing, delay. `film` is the hard case; stripes hide encoder trouble.
+  Screen tests on < 4 cores only check that the stream works (`expected_fps` = 10).
+- WebRTC logs reach `log` under target `libwebrtc`, info as Debug: `RUST_LOG=libwebrtc=debug`.
+  It reports a BUNDLE payload-type collision (Opus 111 with voice vs stereo settings); harmless
+  so far, but give the stereo Opus its own payload type if a libwebrtc update rejects it.
+- The macOS libwebrtc build has no FFmpeg H.264 decoder (VideoToolbox decodes); Linux CI decodes
+  fine, and the owner watched a Mac's 1080p60 stream on Windows.
+- Windows: this libwebrtc build has only software video encoders there. `nerve_capture::encoder`
+  drives the graphics card through Media Foundation, and `crates/voice/src/encoder.rs` hands the
+  finished pictures to WebRTC (`NativeVideoSource::new_encoded`, backend `PreEncoded`) and passes
+  back its wishes (full picture, bitrate). If there's no such encoder, or it breaks mid-stream,
+  `Connection::switch_outgoing` gives the section a raw source again: new track *and* encoder
+  backend, never `Auto` (WebRTC then keeps the pass-through and drops everything).
+- NVIDIA's encoder (owner's RTX 5070 Ti, driver 616.64) takes a buffer of ~4 s unless told
+  otherwise (`AVEncCommonBufferSize`, in *bytes*, fixed once open): 23 Mbit/s instead of 10 for
+  seconds at 1440p60. With 250 ms it keeps within a few percent and full pictures stay big enough;
+  Windows' own encoder goes to the worst quality (QP 51) with such a buffer, so it keeps its own.
+  It can't go below ~5.4 Mbit/s at 1440p60 with `film`. WebRTC never drops pre-encoded pictures,
+  so `Budget` (voice/encoder.rs) leaves some out *before* encoding when too much comes out.
+- WebRTC hands over its wishes only while it's given a finished picture. So never hold pictures
+  back for long: right after a full one it wants 30 kbit/s for a moment, and `Budget` once waited
+  7 s for that to cover the full picture, deaf to viewers who came meanwhile (now 0.5 s at most).
+- `NERVE_VIDEO_ENCODER=windows` takes Windows' own encoder (processor) through that whole path:
+  that's how CI, which has no graphics card, can run it. It does *not* cover the event-driven part
+  of `encoder/windows.rs`, which only graphics cards use. Tests on all systems use a pretended card
+  that plays `crates/app/tests/clip.h264` (`Share.encoders`).
+- `mfplat.dll` is loaded by hand: European "N" editions of Windows lack it, and the app wouldn't
+  start there if it were linked (CI looks for it in nerve.exe).
+- The line next to "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`).
+  Ask the owner for that line, and for `nerve.log` (next to `session.json`; `logging.rs`).
+
+## Computer sound (crates/capture: all system interfaces that WebRTC's capturer lacks)
+- Rule: viewers hear everything the sharer hears, except Nerve itself (or they'd hear themselves).
+  If sound fails, the picture is still shared and `StreamInfo.sound` is corrected (`ShareSilent`).
+- Windows: WASAPI process loopback excluding our process *tree*, so a browser started by clicking a
+  link in Nerve would be silent too. Needs Windows 10 2004.
+- Linux: an unconnected PipeWire stream, linked by hand to every `Stream/Output/Audio` node that
+  isn't ours and has no `node.link-group` (effects pass on other programs' sound). The `pipewire`
+  crate needs headers newer than Ubuntu 22.04's, hence ubuntu-24.04 in CI (glibc 2.39).
+- macOS: one ScreenCaptureKit stream gives picture and sound (`mac.rs`), already scaled to 1080p;
+  the system picker spares the "screen recording" permission. A window comes with its program's
+  sound only. A still screen delivers no pictures, so the last one is repeated for new viewers.
+- Sound that stops must be filled with silence (`Blocks`): gaps make viewers' jitter buffers grow.
+- `sound_check` plays a tone itself and records another process's. CI runs it on every push on Linux
+  (`.github/check-linux-sound.sh`, pretended speaker) and, with the `build` label, on Windows
+  (virtual sound card, in a job of its own) and macOS.
+- macOS counts everything started by the same parent ("responsible process") as our own sound:
+  with Nerve started from a terminal, whatever else that terminal's program plays is left out.
+  Started from Finder, only Nerve is. CI's check starts its other program with `launchctl submit`.
+- To type-check nerve-capture for Windows on a Mac:
+  `cargo clippy -p nerve-capture --all-targets --target x86_64-pc-windows-msvc`.
+- Sound arrives ~40 ms after its picture (`picture_and_sound_arrive_together`), without the sound
+  cards' and capture's own delay.
 
 ## Conventions
 - `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass.

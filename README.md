@@ -42,6 +42,10 @@ Enter the server address (e.g. `127.0.0.1:7878`), then either sign in or pick
 separately signed-in copy on the same computer, give it its own folder:
 `NERVE_CONFIG_DIR=/tmp/nerve-2 cargo run --release -p nerve-app`.
 
+If something goes wrong, `nerve.log` in the same folder tells what happened (Windows:
+`%APPDATA%\Nerve`, Linux: `~/.config/nerve`); `nerve-previous.log` is from the run before.
+Nothing in it is sent anywhere.
+
 What works so far: sign in / join with invite / sign out, text channels, live messages,
 history that loads as you scroll up, "… is typing", who's online, deleting your messages,
 admins create channels and one-time invite codes (copied to the clipboard), automatic
@@ -55,10 +59,10 @@ cargo run --release -p nerve-app --example friend -- http://127.0.0.1:7878 <user
 
 ## Voice
 
-Click a voice channel to join. The panel above your name mutes, deafens and leaves;
-**Audio** opens the settings: send by voice (with a level slider) or push-to-talk, echo
-cancellation, noise suppression and automatic volume. Click someone in the channel to
-change how loud you hear them. The system's default microphone and speakers are used.
+Click a voice channel to join: everyone in it appears over the messages. The round buttons
+there are microphone, headphones, screen sharing, audio settings and leaving. The settings:
+send by voice (with a level slider) or push-to-talk, echo cancellation, noise suppression
+and automatic volume. Click someone to change how loud you hear them. The system's default microphone and speakers are used.
 
 Push-to-talk works while a game is in front on Windows and on Linux with X11. macOS asks
 for the Accessibility permission first. On Wayland it works while Nerve is in front, and
@@ -83,6 +87,52 @@ Measured on an Apple Silicon Mac, everything on one machine:
 
 Repeat the server numbers with a throwaway server and
 `cargo run --release -p nerve-app --example crowd -- http://127.0.0.1:7900 <owner invite> 30 3 20`.
+
+## Screen sharing (in progress)
+
+In a voice channel, the button with the screen picks a screen or window (on macOS the system's
+own picker), a quality, and whether the computer's sound goes along. Anyone sharing has a
+**Live** mark; click it to watch. The text channel stays next to the stream if the window is at
+least 1000 pixels wide; volume and **Stop watching** are at the bottom, next to the microphone.
+Only people watching receive the picture and its sound.
+
+| Quality | Up to, per viewer | |
+|---|---|---|
+| 1440p 60 fps | 10 Mbit/s | needs a graphics card that encodes |
+| 1440p 30 fps | 7 Mbit/s | |
+| 1080p 60 fps | 6 Mbit/s | chosen at first |
+| 720p 30 fps | 2.5 Mbit/s | |
+
+Smaller screens and windows are sent as they are, never enlarged.
+
+Every graphics card of the last ten years can do the hard part, encoding the picture, and Nerve
+uses it on Windows (NVIDIA, AMD, Intel) and macOS. If there is none, or it fails, the processor
+takes over, even in the middle of a stream. While you share, the line next to **Stop sharing** says
+what goes out and what makes it: "1440p · 60 fps · graphics card".
+
+Trying it alone: a stand-in streamer joins the voice channel and shares a moving 1080p60 test
+picture with stereo sound (a low tone left, a high tone right, taking turns):
+
+```sh
+cargo run --release -p nerve-app --example streamer -- http://127.0.0.1:7878 stella password1 <invite code>
+```
+
+Measured with the real app engine and server on one Mac (tests in `crates/app/tests/voice.rs`,
+640×360 at 30 fps):
+
+| | |
+|---|---|
+| Pictures per second reaching the viewer | 30 of 30 |
+| Capture → shown on the viewer's screen | median 7 ms, 95% under 18 ms |
+| Clicking Live → first picture | 87–370 ms |
+| Starting to watch long after the stream began → first picture | 39–106 ms |
+| Stream sound | stereo kept: left and right arrive separately |
+
+`cargo run --release -p nerve-voice --example capture_check` lists what can be shared and
+captures the first screen for 3 s (Windows and Linux; CI runs it).
+
+On Windows, `cargo run --release -p nerve-capture --example encoder_check` tries every graphics
+card encoder in all four qualities and says how fast, how late and how big the pictures come out.
 
 ## API (v1, so far)
 

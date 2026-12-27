@@ -16,6 +16,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Libraries are optimized even in development builds: the tests send real
+# sound and video through the real server, and unoptimized encryption and
+# codecs are too slow for that. Our own crates stay quick to compile.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Password hashing is deliberately expensive; unoptimized it makes tests crawl.
 [profile.dev.package.argon2]
 opt-level = 3
