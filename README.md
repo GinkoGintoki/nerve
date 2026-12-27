@@ -165,6 +165,17 @@ Measured with the real app engine and server on one Mac (tests in `crates/app/te
 | Starting to watch long after the stream began → first picture | 39–106 ms |
 | Stream sound | stereo kept: left and right arrive separately |
 
+What a stream costs, on one of GitHub's Linux computers with 4 cores and no graphics card (two apps
+and the server together, 1080p at 60 fps, `stream_check -- 1080p60 slide`):
+
+| | Processor | Network, there and back |
+|---|---|---|
+| Only talking | 5% of a core | 25 kbit/s |
+| Sharing, nobody watches | 9% of a core | 26 kbit/s |
+| Sharing, one viewer | 55% of a core | 5.2 Mbit/s |
+
+The first viewer sees the first picture after 110 to 250 ms, and from then on all of them.
+
 `cargo run --release -p nerve-voice --example capture_check` lists what can be shared and
 captures the first screen for 3 s (Windows and Linux; CI runs it).
 

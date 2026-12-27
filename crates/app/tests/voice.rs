@@ -919,7 +919,7 @@ async fn nothing_is_sent_while_nobody_watches() {
         let alone = |people: &[&mut Person]| call(people[0]).0 == Some(0) && wanted.count() > 0;
         run_until(&mut [&mut ana, &mut bob], "nobody watches", alone).await;
 
-        let mut firsts = Vec::new();
+        let (mut firsts, mut sounds) = (Vec::new(), Vec::new());
         for visit in ["first", "second"] {
             // What was in the works when the last viewer went may still count.
             run(&mut [&mut ana, &mut bob], MS(300)).await;
@@ -940,6 +940,11 @@ async fn nothing_is_sent_while_nobody_watches() {
             );
             firsts.push(first.as_millis());
             run(&mut [&mut ana, &mut bob], MS(500)).await;
+            // It came 0.8 s after the picture once it had paused twice.
+            let sound = bob.devices.first_heard(TONES[0], asked);
+            let sound = sound.expect("the stream's sound") - asked;
+            assert!(sound < MS(500), "{visit} visit: sound after {sound:?}");
+            sounds.push(sound.as_millis());
             let from = Instant::now();
             run(&mut [&mut ana, &mut bob], MS(2500)).await;
             let (fps, heard) = (seen.fps(from), bob.devices.heard(TONES[0], from));
@@ -961,7 +966,9 @@ async fn nothing_is_sent_while_nobody_watches() {
             let alone = |people: &[&mut Person]| call(people[0]).0 == Some(0);
             run_until(&mut [&mut ana, &mut bob], "nobody watches", alone).await;
         }
-        println!("own encoder {own_encoder}: first pictures after {firsts:?} ms");
+        println!(
+            "own encoder {own_encoder}: first pictures after {firsts:?} ms, sound after {sounds:?}"
+        );
         ana.stop_sharing();
         run(&mut [&mut ana, &mut bob], MS(300)).await;
     }

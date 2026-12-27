@@ -580,16 +580,24 @@ struct Clock {
     /// The smallest step between two packets of different sources: one
     /// 20 ms Opus packet, or one frame at 60 fps.
     min_step: u32,
+    /// Stands still while the sender has nothing to send: WebRTC counts sound
+    /// by how much of it there was, but pictures by the time.
+    stands_still: bool,
 }
+
+/// Sound that comes after this long without any was paused, not late.
+const PAUSED: Duration = Duration::from_millis(500);
 
 impl Clock {
     const OPUS: Clock = Clock {
         rate: 48_000,
         min_step: 960,
+        stands_still: true,
     };
     const VIDEO: Clock = Clock {
         rate: 90_000,
         min_step: 1_500,
+        stands_still: false,
     };
 
     fn of(kind: TrackKind) -> Clock {
@@ -627,6 +635,10 @@ impl Rewrite {
 
     /// Outgoing (sequence number, timestamp) for an incoming packet, or `None`
     /// for a straggler from before this source's first packet.
+    ///
+    /// A pause has to show in the timestamps. Otherwise the listener's WebRTC
+    /// takes the next packet for a very late one, and from then on plays
+    /// everything up to a second later, in case that happens again.
     fn map(
         &mut self,
         key: (SessionId, Ssrc),
@@ -634,7 +646,11 @@ impl Rewrite {
         time: u32,
         at: Instant,
     ) -> Option<(u64, u32)> {
-        if self.current.as_ref().is_none_or(|s| s.key != key) {
+        let continues = |s: &Source| {
+            let paused = at.saturating_duration_since(s.last_at) > PAUSED;
+            s.key == key && !(paused && self.clock.stands_still)
+        };
+        if !self.current.as_ref().is_some_and(continues) {
             let (next_seq, next_time) = match &self.current {
                 None => (1, 0),
                 Some(old) => {
@@ -696,5 +712,30 @@ mod tests {
         let bob_again = (3, Ssrc::from(20));
         let (seq, time) = r.map(bob_again, 1, 1, at(180)).unwrap();
         assert_eq!((seq, time), (7, 8_640 + 960), "at least one packet later");
+    }
+
+    #[test]
+    fn a_pause_takes_as_long_for_the_listener() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let ana = (1, Ssrc::from(10));
+
+        // The sender's clock for sound stood still for 1.5 s.
+        let mut sound = Rewrite::new(Clock::OPUS);
+        assert_eq!(sound.map(ana, 500, 9_000, at(0)), Some((1, 0)));
+        assert_eq!(sound.map(ana, 501, 9_960, at(1_500)), Some((2, 72_000)));
+        assert_eq!(sound.map(ana, 502, 10_920, at(1_520)), Some((3, 72_960)));
+        // One that was just late keeps its time.
+        assert_eq!(sound.map(ana, 503, 11_880, at(1_900)), Some((4, 73_920)));
+
+        // The one for pictures went on by itself, and lost packets that are
+        // sent again still fit in.
+        let mut picture = Rewrite::new(Clock::VIDEO);
+        assert_eq!(picture.map(ana, 500, 9_000, at(0)), Some((1, 0)));
+        assert_eq!(
+            picture.map(ana, 502, 144_000, at(1_500)),
+            Some((3, 135_000))
+        );
+        assert_eq!(picture.map(ana, 501, 9_000, at(1_510)), Some((2, 0)));
     }
 }

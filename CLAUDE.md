@@ -158,6 +158,9 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   - The first full picture goes out in a burst, WebRTC takes that for congestion, and for 0.1 s
     falls to 0.85x of what was sent until then: voice. Hence the lower limit during a stream's first
     second (`START` in room.rs); half of what the stream needs isn't enough.
+- WebRTC's timestamps for sound stand still while it's given none (those for pictures go on). The
+  relay puts the pause back in (`Rewrite::map`). Otherwise the listener's jitter buffer takes the next
+  packet for a very late one, and from then on plays the sound up to a second after the picture.
 - The server's answer names H.264 level 5.2 (`H264_PROFILE` in relay.rs). Encoders plan for that
   level: with 3.1, VideoToolbox was told to expect 13 fps at 1080p and 7 at 1440p.
 - 1440p60 is too much for OpenH264 (37 fps with `film` on an M1 Pro, 60 when little moves), so
