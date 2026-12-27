@@ -191,8 +191,8 @@ request. The files appear at the bottom of the finished run under **Artifacts**.
 starts the app once on that system and saves a screenshot (`smoke-screenshot-…`). These builds
 don't update themselves.
 
-Every pull request gets the cheaper checks only (format, lints, tests on Linux), because
-the repository is private and Actions minutes are limited (macOS minutes count 10×).
+Every pull request gets the quicker checks only (format, lints, tests on Linux), because
+full builds on all three systems take long.
 
 The builds aren't signed yet, so the first start shows a warning:
 - **Windows:** "Windows protected your PC" → **More info** → **Run anyway**.
