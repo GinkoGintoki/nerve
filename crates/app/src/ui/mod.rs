@@ -1,16 +1,19 @@
 //! The window: a sign-in screen, then the chat screen.
 
+mod art;
 mod chat;
+mod frame;
 mod login;
+mod widgets;
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Application, Bounds, Context, Entity, Global, Hsla, IntoElement, KeyBinding,
-    ParentElement, Render, SharedString, Styled, Window, WindowBounds, WindowOptions, div, hsla,
-    px, size,
+    App, AppContext, Application, Bounds, Context, Entity, FontWeight, Global, IntoElement,
+    KeyBinding, ParentElement, Render, SharedString, Styled, Window, WindowBounds, WindowOptions,
+    div, px, relative, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
 use nerve_app::client::Api;
@@ -56,77 +59,118 @@ fn saved_session(cx: &App) -> Option<SavedSession> {
     config::load(&cx.global::<Globals>().config_dir)
 }
 
-/// Colors used outside gpui-component's widgets.
+/// The app's colors.
 mod palette {
-    use gpui::{Hsla, rgb};
+    use gpui::{Hsla, rgb, rgba};
 
+    /// Behind messages.
     pub fn bg() -> Hsla {
-        rgb(0x1b1c21).into()
+        rgb(0x151a28).into()
     }
     pub fn sidebar() -> Hsla {
-        rgb(0x15161a).into()
+        rgb(0x10141f).into()
     }
-    pub fn panel() -> Hsla {
-        rgb(0x202127).into()
+    /// Voice channels, panels.
+    pub fn card() -> Hsla {
+        rgb(0x1b2134).into()
     }
-    pub fn hover() -> Hsla {
-        rgb(0x2a2c34).into()
+    /// The message box, the selected channel, what you point at.
+    pub fn field() -> Hsla {
+        rgb(0x232a3d).into()
     }
-    pub fn selected() -> Hsla {
-        rgb(0x33364a).into()
+    /// The chosen one of several, and the back of a switch that's off.
+    pub fn chosen() -> Hsla {
+        rgb(0x39425c).into()
     }
     pub fn border() -> Hsla {
-        rgb(0x2a2c33).into()
+        rgb(0x2f3852).into()
     }
     pub fn text() -> Hsla {
-        rgb(0xe8e9ed).into()
+        rgb(0xe6e9f2).into()
+    }
+    /// Channels that aren't selected, icons.
+    pub fn soft() -> Hsla {
+        rgb(0xaab2c5).into()
     }
     pub fn muted() -> Hsla {
-        rgb(0x8d909b).into()
+        rgb(0x9aa3b8).into()
     }
-    pub fn faint() -> Hsla {
-        rgb(0x5f626c).into()
-    }
+    /// The one color that stands for "on", "talking" and "do this".
     pub fn accent() -> Hsla {
-        rgb(0x7c8cff).into()
+        rgb(0x8ce5d0).into()
     }
-    pub fn online() -> Hsla {
-        rgb(0x3fbf7f).into()
+    pub fn accent_over() -> Hsla {
+        rgb(0xaeeede).into()
     }
+    pub fn on_accent() -> Hsla {
+        rgb(0x10142a).into()
+    }
+    /// Text about something that went wrong.
     pub fn danger() -> Hsla {
-        rgb(0xf06a6a).into()
+        rgb(0xffb3a8).into()
+    }
+    /// Behind such text.
+    pub fn alarm() -> Hsla {
+        rgb(0x4a2430).into()
+    }
+    pub fn leave() -> Hsla {
+        rgb(0xd23f52).into()
+    }
+    pub fn leave_over() -> Hsla {
+        rgb(0xe2586a).into()
+    }
+    pub fn live() -> Hsla {
+        rgb(0xffd3cb).into()
+    }
+    pub fn live_text() -> Hsla {
+        rgb(0x7a1f22).into()
     }
     pub fn owner() -> Hsla {
-        rgb(0xf2c46d).into()
+        rgb(0xffd98c).into()
+    }
+    /// The darkest part of the landscape.
+    pub fn night() -> Hsla {
+        rgb(0x12152a).into()
+    }
+    /// Buttons over the landscape.
+    pub fn disc() -> Hsla {
+        rgba(0x0f1220bd).into()
+    }
+    /// Whole columns over the landscape.
+    pub fn glass() -> Hsla {
+        rgba(0x101421ed).into()
     }
 }
 
-/// A stable, pleasant color per user for avatars.
-fn user_color(id: i64) -> Hsla {
-    let hue = ((id as u64).wrapping_mul(0x9E37_79B9) % 360) as f32 / 360.0;
-    hsla(hue, 0.55, 0.55, 1.0)
-}
-
-/// Round avatar with the person's initial.
-fn avatar(user_id: i64, name: &str, diameter: f32) -> impl IntoElement {
-    let initial: SharedString = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "?".into())
-        .into();
-    div()
-        .flex_none()
-        .size(px(diameter))
-        .rounded_full()
-        .bg(user_color(user_id))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(gpui::white())
-        .text_size(px(diameter * 0.45))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(initial)
+/// gpui-component's widgets in the app's colors.
+fn set_theme(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    let theme = Theme::global_mut(cx);
+    theme.font_family = art::FONT.into();
+    theme.font_size = px(15.);
+    theme.radius = px(13.);
+    theme.radius_lg = px(18.);
+    theme.background = palette::bg();
+    theme.foreground = palette::text();
+    theme.muted_foreground = palette::muted();
+    theme.border = palette::border();
+    theme.input = palette::chosen();
+    theme.ring = palette::accent();
+    theme.caret = palette::accent();
+    theme.selection = palette::accent().opacity(0.3);
+    theme.popover = palette::card();
+    theme.popover_foreground = palette::text();
+    theme.primary = palette::accent();
+    theme.primary_hover = palette::accent_over();
+    theme.primary_active = palette::accent();
+    theme.primary_foreground = palette::on_accent();
+    theme.success = palette::accent();
+    theme.danger = palette::danger();
+    theme.switch = palette::chosen();
+    theme.switch_thumb = gpui::white();
+    theme.slider_bar = palette::accent();
+    theme.slider_thumb = gpui::white();
+    theme.scrollbar_thumb = palette::chosen();
 }
 
 enum Screen {
@@ -214,27 +258,30 @@ impl Render for NerveApp {
             .bg(palette::bg())
             .text_color(palette::text())
             .font_family(cx.global::<Theme>().font_family.clone())
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(15.))
+            .line_height(relative(1.45))
             .child(screen)
-            .children(Root::render_notification_layer(window, cx))
+            // Below the window's buttons.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(52.))
+                    .right(px(8.))
+                    .children(Root::render_notification_layer(window, cx)),
+            )
     }
 }
 
 pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<Duration>) {
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new().with_assets(art::Assets);
+    app.run(move |cx: &mut App| {
         if let Some(stay) = smoke {
             run_smoke_test(stay, cx);
         }
         gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
-        {
-            let theme = Theme::global_mut(cx);
-            theme.primary = palette::accent();
-            theme.primary_hover = palette::accent().opacity(0.85);
-            theme.primary_active = palette::accent().opacity(0.7);
-            theme.primary_foreground = gpui::white();
-            theme.background = palette::bg();
-            theme.radius = px(6.);
-        }
+        art::load_fonts(cx);
+        set_theme(cx);
         cx.set_global(Globals {
             runtime,
             config_dir,
@@ -257,10 +304,7 @@ pub fn run(runtime: tokio::runtime::Handle, config_dir: PathBuf, smoke: Option<D
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Nerve".into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(frame::options()),
                 ..Default::default()
             },
             |window, cx| {

@@ -59,10 +59,10 @@ cargo run --release -p nerve-app --example friend -- http://127.0.0.1:7878 <user
 
 ## Voice
 
-Click a voice channel to join. The panel above your name mutes, deafens and leaves;
-**Audio** opens the settings: send by voice (with a level slider) or push-to-talk, echo
-cancellation, noise suppression and automatic volume. Click someone in the channel to
-change how loud you hear them. The system's default microphone and speakers are used.
+Click a voice channel to join: everyone in it appears over the messages. The round buttons
+there are microphone, headphones, screen sharing, audio settings and leaving. The settings:
+send by voice (with a level slider) or push-to-talk, echo cancellation, noise suppression
+and automatic volume. Click someone to change how loud you hear them. The system's default microphone and speakers are used.
 
 Push-to-talk works while a game is in front on Windows and on Linux with X11. macOS asks
 for the Accessibility permission first. On Wayland it works while Nerve is in front, and
@@ -90,10 +90,11 @@ Repeat the server numbers with a throwaway server and
 
 ## Screen sharing (in progress)
 
-In a voice channel, **Share screen** under the call buttons picks a screen or window (on macOS
-the system's own picker), a quality, and whether the computer's sound goes along. Anyone sharing
-has a red **LIVE** mark in the channel; click it to watch, and again (or **Stop watching**) to
-stop. Only people watching receive the picture and its sound.
+In a voice channel, the button with the screen picks a screen or window (on macOS the system's
+own picker), a quality, and whether the computer's sound goes along. Anyone sharing has a
+**Live** mark; click it to watch. The text channel stays next to the stream if the window is at
+least 1000 pixels wide; volume and **Stop watching** are at the bottom, next to the microphone.
+Only people watching receive the picture and its sound.
 
 | Quality | Up to, per viewer | |
 |---|---|---|
@@ -106,7 +107,7 @@ Smaller screens and windows are sent as they are, never enlarged.
 
 Every graphics card of the last ten years can do the hard part, encoding the picture, and Nerve
 uses it on Windows (NVIDIA, AMD, Intel) and macOS. If there is none, or it fails, the processor
-takes over, even in the middle of a stream. While you share, the line above **Stop sharing** says
+takes over, even in the middle of a stream. While you share, the line next to **Stop sharing** says
 what goes out and what makes it: "1440p · 60 fps · graphics card".
 
 Trying it alone: a stand-in streamer joins the voice channel and shares a moving 1080p60 test
@@ -123,7 +124,7 @@ Measured with the real app engine and server on one Mac (tests in `crates/app/te
 |---|---|
 | Pictures per second reaching the viewer | 30 of 30 |
 | Capture → shown on the viewer's screen | median 7 ms, 95% under 18 ms |
-| Clicking LIVE → first picture | 87–370 ms |
+| Clicking Live → first picture | 87–370 ms |
 | Starting to watch long after the stream began → first picture | 39–106 ms |
 | Stream sound | stereo kept: left and right arrive separately |
 

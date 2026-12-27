@@ -1,6 +1,10 @@
-//! The main screen: channels on the left, messages in the middle, members on
-//! the right.
+//! The main screen: channels on the left; on the right the voice channel
+//! you're in, with the messages of a text channel below it. A watched stream
+//! takes the whole window, with the messages next to it.
 
+mod people;
+mod scene;
+mod sidebar;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -11,23 +15,25 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, list, px,
+    AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
+    FontWeight, HighlightStyle, InteractiveElement, IntoElement, ListAlignment, ListState,
+    MouseButton, MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Window, div, list, px,
 };
-use gpui_component::Sizable;
 use gpui_component::WindowExt;
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::notification::Notification;
 use nerve_app::client::{Api, Gateway, GatewayUpdate, PAGE_SIZE, Page, new_nonce};
 use nerve_app::config::SavedSession;
 use nerve_app::state::{Change, Chat, continues, splice_between};
 use nerve_proto::{
-    ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, Role, User,
+    ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, User, UserId,
 };
 
-use super::{avatar, on_tokio, palette, save_session, saved_session};
+use super::art::{avatar, fade};
+use super::widgets::{Look, remark, round_button};
+use super::{frame, on_tokio, palette, save_session, saved_session};
+use people::name_color;
 
 gpui::actions!(chat, [Send]);
 
@@ -51,6 +57,39 @@ enum Row {
     Pending(String),
 }
 
+/// What can open over the page; one at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    /// How you're heard.
+    Audio,
+    /// What to share.
+    Share,
+    /// Everyone on the server.
+    People,
+    /// How loud this person is for you.
+    Volume(UserId),
+}
+
+/// Where a panel goes, from the edges of the window.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    right: f32,
+    top: Option<f32>,
+    bottom: Option<f32>,
+    most_height: f32,
+}
+
+impl Place {
+    fn put(self, panel: Div) -> Div {
+        panel
+            .absolute()
+            .right(px(self.right))
+            .when_some(self.top, |d, top| d.top(px(top)))
+            .when_some(self.bottom, |d, bottom| d.bottom(px(bottom)))
+            .max_h(px(self.most_height))
+    }
+}
+
 pub struct ChatView {
     api: Api,
     gateway: Option<Gateway>,
@@ -68,11 +107,16 @@ pub struct ChatView {
     last_typing_sent: Option<Instant>,
     shown_typing: usize,
     voice: voice::VoiceUi,
-    /// Has the keyboard while a stream takes the composer's place, so the
-    /// push-to-talk key still works.
+    /// Has the keyboard while there's no composer (a stream takes its
+    /// place), so the push-to-talk key still works.
     stream_focus: FocusHandle,
-    /// Whether the stream was showing when last drawn.
-    stream_shown: bool,
+    /// Whether the composer was there when last drawn.
+    composer_shown: bool,
+    /// The list of everyone is open.
+    people_open: bool,
+    /// The panel that a press of the mouse just closed. If that press was on
+    /// the panel's own button, the click must not open it again.
+    clicked_away: Option<(Panel, Instant)>,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -121,7 +165,9 @@ impl ChatView {
             shown_typing: 0,
             voice: voice::VoiceUi::new(cx),
             stream_focus: cx.focus_handle(),
-            stream_shown: false,
+            composer_shown: true,
+            people_open: false,
+            clicked_away: None,
         };
         view.connect(cx);
 
@@ -500,6 +546,85 @@ impl ChatView {
         self.notify(Notification::error(message), cx);
     }
 
+    // ── Panels ──────────────────────────────────────────────────────────
+
+    fn is_open(&self, panel: Panel) -> bool {
+        match panel {
+            Panel::Audio => self.voice.panel.is_some(),
+            Panel::Share => self.voice.share_panel.is_some(),
+            Panel::People => self.people_open,
+            Panel::Volume(id) => self.voice.volume.as_ref().is_some_and(|(u, _)| *u == id),
+        }
+    }
+
+    /// Returns whether one was open.
+    fn close_panels(&mut self) -> bool {
+        let open = [
+            self.voice.panel.take().is_some(),
+            self.voice.share_panel.take().is_some(),
+            self.voice.volume.take().is_some(),
+            std::mem::take(&mut self.people_open),
+        ];
+        open.contains(&true)
+    }
+
+    fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        let was_open = self.is_open(panel)
+            || self.clicked_away.take().is_some_and(|(closed, at)| {
+                closed == panel && at.elapsed() < Duration::from_millis(500)
+            });
+        self.close_panels();
+        if !was_open {
+            match panel {
+                Panel::Audio => self.open_audio_panel(cx),
+                Panel::Share => self.open_share_panel(),
+                Panel::People => self.people_open = true,
+                Panel::Volume(user) => self.open_volume(user, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Clicking next to a panel closes it.
+    fn click_outside(
+        &self,
+        panel: Panel,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            if event.button == MouseButton::Left && this.is_open(panel) {
+                this.close_panels();
+                this.clicked_away = Some((panel, Instant::now()));
+                cx.notify();
+            }
+        })
+    }
+
+    fn panel_title(
+        &self,
+        title: SharedString,
+        panel: Panel,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .flex_none()
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(gpui::white())
+                    .child(title),
+            )
+            .child(
+                round_button("close-panel", "close", "Close", Look::Plain, 36.)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(panel, cx))),
+            )
+    }
+
     fn typing_names(&self) -> Vec<String> {
         let Some(channel) = self.current else {
             return Vec::new();
@@ -512,192 +637,6 @@ impl ChatView {
     }
 
     // ── Rendering ───────────────────────────────────────────────────────
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_admin = self.chat.me.as_ref().is_some_and(|me| me.role.is_admin());
-        let channel_row = |channel: &nerve_proto::Channel, cx: &mut Context<Self>| {
-            let id = channel.id;
-            let selected = self.current == Some(id) && !self.shows_stream();
-            div()
-                .id(("channel", id as u64))
-                .debug_selector(|| format!("channel-{id}"))
-                .mx_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .when(selected, |d| {
-                    d.bg(palette::selected()).text_color(palette::text())
-                })
-                .when(!selected, |d| {
-                    d.text_color(palette::muted())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(palette::hover()).text_color(palette::text()))
-                })
-                .child(
-                    div()
-                        .w(px(18.))
-                        .flex_none()
-                        .text_center()
-                        .text_color(palette::faint())
-                        .child("#"),
-                )
-                .child(channel.name.clone())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.hide_stream(cx);
-                    this.select(id, cx);
-                    this.composer
-                        .update(cx, |input, cx| input.focus(window, cx));
-                }))
-        };
-        let section = |title: &'static str| {
-            div()
-                .px_4()
-                .pt_4()
-                .pb_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::faint())
-                .child(title)
-        };
-
-        let text_channels: Vec<_> = self
-            .chat
-            .channels()
-            .iter()
-            .filter(|c| c.kind == ChannelKind::Text)
-            .map(|c| channel_row(c, cx).into_any_element())
-            .collect();
-        let voice_channels: Vec<_> = self
-            .chat
-            .channels()
-            .iter()
-            .filter(|c| c.kind == ChannelKind::Voice)
-            .map(|c| self.render_voice_channel(c, cx))
-            .collect();
-
-        div()
-            .w(px(240.))
-            .flex_none()
-            .h_full()
-            .bg(palette::sidebar())
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(48.))
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(palette::border())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.server_name.clone()),
-            )
-            .child(
-                div()
-                    .id("channels")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .pr_3()
-                            .child(section("TEXT CHANNELS"))
-                            .when(is_admin, |d| {
-                                d.child(
-                                    div()
-                                        .id("new-channel")
-                                        .ml_auto()
-                                        .mt_3()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_color(palette::faint())
-                                        .cursor_pointer()
-                                        .hover(|d| d.text_color(palette::text()))
-                                        .child("+")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.start_new_channel(window, cx)
-                                        })),
-                                )
-                            }),
-                    )
-                    .children(text_channels)
-                    .when_some(self.new_channel.clone(), |d, input| {
-                        d.child(div().mx_2().mt_1().child(Input::new(&input).small()))
-                    })
-                    .child(section("VOICE CHANNELS"))
-                    .children(voice_channels),
-            )
-            .children(self.render_voice_settings(cx))
-            .children(self.render_share_panel(cx))
-            .children(self.render_call(cx))
-            .child(self.render_me(is_admin, cx))
-    }
-
-    fn render_me(&self, is_admin: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(me) = &self.chat.me else {
-            return div().h(px(56.));
-        };
-        let (dot, status) = match &self.connection {
-            Connection::Online => (palette::online(), "online".to_string()),
-            Connection::Connecting { .. } => (palette::owner(), "connecting…".into()),
-            Connection::Lost { .. } => (palette::danger(), "offline".into()),
-        };
-        div()
-            .h(px(56.))
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_2()
-            .bg(palette::panel())
-            .child(avatar(me.id, &me.display_name, 32.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(me.display_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(palette::muted())
-                            .child(div().size(px(7.)).rounded_full().bg(dot))
-                            .child(status),
-                    ),
-            )
-            .when(is_admin, |d| {
-                d.child(
-                    Button::new("invite")
-                        .ghost()
-                        .xsmall()
-                        .label("Invite")
-                        .tooltip("Create a one-time invite code and copy it")
-                        .on_click(cx.listener(|this, _, _, cx| this.create_invite(cx))),
-                )
-            })
-            .child(
-                Button::new("sign-out")
-                    .ghost()
-                    .xsmall()
-                    .label("Sign out")
-                    .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-            )
-    }
 
     fn render_row(
         &mut self,
@@ -712,6 +651,8 @@ impl ChatView {
             return div().into_any_element();
         };
         let log = self.chat.log(channel);
+        let narrow = self.shows_stream();
+        let side = if narrow { 18. } else { 26. };
         match row {
             Row::Header => {
                 let name = self
@@ -723,31 +664,31 @@ impl ChatView {
                 let loaded = log.is_some_and(|l| l.loaded);
                 let content = if !loaded || older {
                     div()
-                        .py_4()
-                        .text_sm()
-                        .text_color(palette::faint())
+                        .py(px(16.))
+                        .text_color(palette::muted())
                         .child("Loading messages…")
                 } else {
                     div()
-                        .pt_8()
-                        .pb_4()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
+                        .pt(px(28.))
+                        .pb(px(12.))
                         .child(
                             div()
-                                .text_size(px(24.))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(if narrow { 20. } else { 24. }))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(gpui::white())
                                 .child(format!("Welcome to #{name}")),
                         )
                         .child(
                             div()
-                                .text_sm()
                                 .text_color(palette::muted())
                                 .child(format!("This is the start of #{name}.")),
                         )
                 };
-                div().px_4().child(content).into_any_element()
+                div()
+                    .w_full()
+                    .px(px(side))
+                    .child(content)
+                    .into_any_element()
             }
             Row::Message(id) => {
                 let Some(log) = log else {
@@ -762,7 +703,7 @@ impl ChatView {
                 let me = self.chat.me.as_ref();
                 let can_delete =
                     me.is_some_and(|me| me.id == message.author_id || me.role.is_admin());
-                self.message_row(message, grouped, can_delete, cx)
+                self.message_row(message, grouped, can_delete, narrow, cx)
             }
             Row::Pending(nonce) => {
                 let Some(pending) = log.and_then(|l| l.pending.iter().find(|p| p.nonce == nonce))
@@ -770,50 +711,53 @@ impl ChatView {
                     return div().into_any_element();
                 };
                 let failed = pending.error.clone();
-                div()
-                    .px_4()
-                    .py_0p5()
-                    .pl(px(16. + 40. + 12.))
-                    .flex()
-                    .flex_col()
-                    .child(
+                let color = if failed.is_some() {
+                    palette::danger()
+                } else {
+                    palette::muted()
+                };
+                let note = match failed {
+                    None => div().child("sending…"),
+                    Some(error) => {
+                        let nonce = nonce.clone();
                         div()
-                            .text_color(if failed.is_some() {
-                                palette::danger()
-                            } else {
-                                palette::muted()
-                            })
-                            .child(pending.content.clone()),
-                    )
-                    .child(match failed {
-                        None => div()
-                            .text_xs()
-                            .text_color(palette::faint())
-                            .child("sending…"),
-                        Some(error) => {
-                            let nonce = nonce.clone();
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(palette::danger())
-                                .child(format!("Not sent: {error}"))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("dismiss-{nonce}")))
-                                        .text_color(palette::muted())
-                                        .cursor_pointer()
-                                        .hover(|d| d.text_color(palette::text()))
-                                        .child("Dismiss")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.chat.dismiss_pending(channel, &nonce);
-                                            this.sync_rows();
-                                            cx.notify();
-                                        })),
-                                )
-                        }
-                    })
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(format!("Not sent: {error}"))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("dismiss-{nonce}")))
+                                    .debug_selector(|| "dismiss".into())
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .rounded_full()
+                                    .bg(palette::field())
+                                    .flex()
+                                    .items_center()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette::text())
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(palette::chosen()))
+                                    .child("Dismiss")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.chat.dismiss_pending(channel, &nonce);
+                                        this.sync_rows();
+                                        cx.notify();
+                                    })),
+                            )
+                    }
+                };
+                let (avatar, gap) = avatar_and_gap(narrow);
+                div()
+                    .w_full()
+                    .py(px(2.))
+                    .pl(px(side + avatar + gap))
+                    .pr(px(side))
+                    .text_color(color)
+                    .child(div().whitespace_normal().child(pending.content.clone()))
+                    .child(note.text_size(px(13.)))
                     .into_any_element()
             }
         }
@@ -824,172 +768,121 @@ impl ChatView {
         message: &Message,
         grouped: bool,
         can_delete: bool,
+        narrow: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let author = self.chat.user(message.author_id);
         let name = author
             .map(|u| u.display_name.clone())
             .unwrap_or_else(|| "unknown".into());
-        let name_color = match author.map(|u| u.role) {
-            Some(Role::Owner) => palette::owner(),
-            Some(Role::Admin) => palette::accent(),
-            _ => palette::text(),
-        };
         let id = message.id;
+        let small = |text: String| {
+            div()
+                .flex_none()
+                .text_size(px(13.))
+                .text_color(palette::muted())
+                .child(text)
+        };
+        let mut text = message.content.clone();
+        let written = text.len();
+        if message.edited_at.is_some() {
+            text.push_str("  (edited)");
+        }
+        let edited = HighlightStyle::color(palette::muted());
         let body = div()
-            .flex()
-            .flex_wrap()
-            .items_end()
-            .gap_1()
-            .child(div().whitespace_normal().child(message.content.clone()))
-            .when(message.edited_at.is_some(), |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette::faint())
-                        .child("(edited)"),
-                )
-            });
+            .debug_selector(|| format!("text-{id}"))
+            .max_w(px(820.))
+            .whitespace_normal()
+            .child(StyledText::new(text.clone()).with_highlights([(written..text.len(), edited)]));
 
-        let actions = div()
-            .absolute()
-            .top_0()
-            .right_4()
-            .invisible()
-            .group_hover("message", |s| s.visible())
-            .when(can_delete, |d| {
-                d.child(
-                    Button::new(SharedString::from(format!("delete-{id}")))
-                        .ghost()
-                        .xsmall()
-                        .label("Delete")
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete(id, cx))),
-                )
-            });
-
-        let row = div()
-            .id(("message", id as u64))
-            .group("message")
-            .relative()
-            .px_4()
-            .hover(|d| d.bg(palette::panel()))
-            .flex()
-            .gap_3();
-        let row = if grouped {
-            row.py_0p5()
+        let delete = can_delete.then(|| {
+            div()
+                .absolute()
+                .top(px(2.))
+                .right(px(16.))
+                .invisible()
+                .group_hover("message", |s| s.visible())
                 .child(
                     div()
-                        .w(px(40.))
+                        .id(SharedString::from(format!("delete-{id}")))
+                        .debug_selector(|| format!("delete-{id}"))
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(palette::chosen())
+                        .flex()
+                        .items_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::BOLD)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(palette::leave()).text_color(gpui::white()))
+                        .child("Delete")
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete(id, cx))),
+                )
+        });
+
+        let (size, gap) = avatar_and_gap(narrow);
+        let row = div()
+            .id(("message", id as u64))
+            .debug_selector(|| format!("message-{id}"))
+            .group("message")
+            .relative()
+            // The list takes rows as wide as they want to be.
+            .w_full()
+            .px(px(if narrow { 18. } else { 26. }))
+            .hover(|d| d.bg(palette::card().opacity(0.6)))
+            .flex()
+            .gap(px(gap));
+        let row = if grouped {
+            row.py(px(2.))
+                .child(
+                    div()
+                        .w(px(size))
                         .flex_none()
-                        .pt_0p5()
-                        .text_xs()
-                        .text_color(palette::faint())
+                        .pt(px(3.))
                         .invisible()
                         .group_hover("message", |s| s.visible())
-                        .child(short_time(message.created_at)),
+                        .child(
+                            small(short_time(message.created_at)).text_size(px(if narrow {
+                                11.
+                            } else {
+                                12.
+                            })),
+                        ),
                 )
                 .child(div().flex_1().min_w_0().child(body))
         } else {
-            row.pt_3()
-                .pb_0p5()
-                .child(avatar(message.author_id, &name, 40.))
+            let time = if narrow {
+                short_time(message.created_at)
+            } else {
+                long_time(message.created_at)
+            };
+            row.pt(px(12.))
+                .pb(px(2.))
+                .child(avatar(message.author_id, size))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
                         .child(
                             div()
                                 .flex()
                                 .items_baseline()
-                                .gap_2()
+                                .gap(px(9.))
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(name_color)
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(name_color(author.map(|u| u.role)))
                                         .child(name),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette::faint())
-                                        .child(long_time(message.created_at)),
-                                ),
+                                .child(small(time)),
                         )
                         .child(body),
                 )
         };
-        row.child(actions).into_any_element()
-    }
-
-    fn render_members(&self) -> impl IntoElement {
-        let (online, offline) = self.chat.members();
-        let entry = |user: &User, online: bool| {
-            let name_color = match user.role {
-                Role::Owner => palette::owner(),
-                Role::Admin => palette::accent(),
-                Role::Member => palette::text(),
-            };
-            div()
-                .mx_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when(!online, |d| d.opacity(0.45))
-                .child(
-                    div()
-                        .relative()
-                        .child(avatar(user.id, &user.display_name, 28.))
-                        .when(online, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(-1.))
-                                    .right(px(-1.))
-                                    .size(px(10.))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(palette::sidebar())
-                                    .bg(palette::online()),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .truncate()
-                        .text_color(name_color)
-                        .child(user.display_name.clone()),
-                )
-        };
-        let heading = |text: String| {
-            div()
-                .px_4()
-                .pt_4()
-                .pb_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette::faint())
-                .child(text)
-        };
-        div()
-            .id("members")
-            .debug_selector(|| "members".into())
-            .w(px(220.))
-            .flex_none()
-            .h_full()
-            .bg(palette::sidebar())
-            .overflow_y_scroll()
-            .child(heading(format!("ONLINE — {}", online.len())))
-            .children(online.iter().map(|u| entry(u, true)))
-            .when(!offline.is_empty(), |d| {
-                d.child(heading(format!("OFFLINE — {}", offline.len())))
-                    .children(offline.iter().map(|u| entry(u, false)))
-            })
+        row.children(delete).into_any_element()
     }
 
     fn render_banner(&self) -> Option<impl IntoElement> {
@@ -1001,131 +894,293 @@ impl ChatView {
             Connection::Connecting { .. } => "Reconnecting…".to_string(),
             Connection::Lost { reason, retry_at } => {
                 let secs = retry_at.saturating_duration_since(Instant::now()).as_secs() + 1;
-                format!("Connection lost ({reason}). Retrying in {secs} s…")
+                // The reason can be long, and be cut off.
+                format!("Connection lost. Retrying in {secs} s… ({reason})")
             }
         };
         Some(
             div()
-                .px_4()
-                .py_1()
-                .text_sm()
-                .bg(palette::danger().opacity(0.18))
-                .text_color(palette::text())
-                .child(text),
+                .debug_selector(|| "banner".into())
+                .flex_none()
+                .h(px(BANNER - 8.))
+                .mx(px(16.))
+                .mb(px(8.))
+                .px(px(16.))
+                .rounded(px(13.))
+                .bg(palette::alarm())
+                .text_color(palette::danger())
+                .text_size(px(14.))
+                .font_weight(FontWeight::BOLD)
+                .flex()
+                .items_center()
+                .child(div().min_w_0().truncate().child(text)),
         )
     }
-}
 
-impl Render for ChatView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let channel_name = self
+    /// Above the messages when you're in no voice channel.
+    fn render_no_call(&self, window: &Window) -> Div {
+        div()
+            .debug_selector(|| "no-call".into())
+            .flex_none()
+            .h(px(NO_CALL))
+            .pl(px(26.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .child(
+                frame::moves_window(div().id("no-call"))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        remark("You're not in voice. Pick a channel on the left to join")
+                            .text_size(px(14.)),
+                    ),
+            )
+            .children(frame::buttons(window))
+    }
+
+    /// The text channel: messages and the field to write in. `narrow` is
+    /// next to a stream.
+    fn render_text_channel(
+        &self,
+        narrow: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = self
             .current
             .and_then(|id| self.chat.channel(id))
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        if self.placeholder_for != self.current {
-            self.placeholder_for = self.current;
-            let placeholder = format!("Message #{channel_name}");
-            self.composer.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx)
-            });
-        }
-
         let typing = self.typing_names();
-        self.shown_typing = typing.len();
-        let typing_text = match typing.as_slice() {
+        let typing = match typing.as_slice() {
             [] => String::new(),
             [one] => format!("{one} is typing…"),
             [a, b] => format!("{a} and {b} are typing…"),
             _ => "Several people are typing…".into(),
         };
+        let typing = div()
+            .debug_selector(|| "typing".into())
+            .min_w_0()
+            .truncate()
+            .text_size(px(14.))
+            .text_color(palette::muted())
+            .child(typing);
+        let title = div()
+            .flex_none()
+            .max_w(px(320.))
+            .truncate()
+            .text_size(px(if narrow { 17. } else { 18. }))
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .text_color(gpui::white())
+            .child(format!("# {name}"));
 
-        // A stream takes the place of the text channel and the member list.
-        let shows_stream = self.shows_stream();
-        if self.stream_shown != shows_stream {
-            self.stream_shown = shows_stream;
-            if shows_stream {
-                window.focus(&self.stream_focus);
-            } else {
-                self.composer
-                    .update(cx, |input, cx| input.focus(window, cx));
-            }
-        }
-        if shows_stream && let Some(stream) = self.render_stream(cx) {
-            let stream = div()
-                .debug_selector(|| "stream".into())
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(stream);
-            return self
-                .with_voice_keys(div().track_focus(&self.stream_focus), cx)
-                .size_full()
-                .flex()
-                .when(!self.theater(), |d| d.child(self.render_sidebar(cx)))
-                .child(stream)
-                .into_any_element();
-        }
+        let header = div().flex_none().h(px(48.)).flex().items_center();
+        let (header, typing_below) = if narrow {
+            let header = header
+                .h(px(54.))
+                .pl(px(20.))
+                .pr(px(6.))
+                .child(
+                    frame::moves_window(div().id("chat-title"))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .child(title.flex_shrink()),
+                )
+                .children(frame::buttons(window));
+            (header, Some(typing.h(px(22.)).px(px(20.))))
+        } else {
+            let header = header
+                .pl(px(26.))
+                .pr(px(16.))
+                .gap(px(10.))
+                .child(title)
+                .child(div().flex_1().min_w_0().child(typing))
+                .child(self.render_people_button(cx));
+            (header, None)
+        };
 
         let messages = list(
             self.list.clone(),
             cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)),
         )
         .size_full();
-
-        let center = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+        let composer = div()
+            .debug_selector(|| "composer".into())
+            .key_context("Composer")
+            .on_action(cx.listener(|this, _: &Send, window, cx| this.send(window, cx)))
+            .p(px(6.))
+            .rounded(px(18.))
+            .bg(palette::field())
             .flex()
-            .flex_col()
+            .items_end()
+            .gap(px(6.))
             .child(
                 div()
-                    .h(px(48.))
-                    .flex_none()
-                    .px_4()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(40.))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(palette::border())
-                    .child(div().text_color(palette::faint()).child("#"))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(channel_name)),
+                    .child(Input::new(&self.composer).appearance(false)),
             )
-            .children(self.render_banner())
-            .children(self.render_hidden_stream(cx))
-            .child(div().flex_1().min_h_0().child(messages))
             .child(
-                div()
-                    .px_4()
-                    .pb_1()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .debug_selector(|| "composer".into())
-                            .key_context("Composer")
-                            .on_action(
-                                cx.listener(|this, _: &Send, window, cx| this.send(window, cx)),
-                            )
-                            .child(Input::new(&self.composer)),
-                    )
-                    .child(
-                        div()
-                            .h(px(20.))
-                            .text_xs()
-                            .text_color(palette::muted())
-                            .child(typing_text),
-                    ),
+                round_button("send", "send", "Send", Look::Accent, 40.)
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             );
 
-        self.with_voice_keys(div(), cx)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(messages)
+                    .when(!narrow, |d| d.child(fade(palette::bg(), 24., true))),
+            )
+            .children(typing_below)
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(if narrow { 10. } else { 16. }))
+                    .pt(px(6.))
+                    .pb(px(if narrow { 10. } else { 14. }))
+                    .child(composer),
+            )
+            .into_any_element()
+    }
+
+    fn render_panels(
+        &self,
+        place: Place,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let panels = [
+            self.render_voice_settings(place, cx),
+            self.render_share_panel(place, window, cx),
+        ];
+        panels.into_iter().flatten().collect()
+    }
+
+    /// Give the keyboard to the composer, or to the stream while there's
+    /// none: without anything focused, the push-to-talk key isn't seen.
+    fn move_keyboard(&mut self, composer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_shown == composer {
+            return;
+        }
+        self.composer_shown = composer;
+        if composer {
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            window.focus(&self.stream_focus);
+        }
+    }
+}
+
+/// The bar above the messages when you're in no voice channel.
+const NO_CALL: f32 = 52.;
+/// "Connection lost", with the space around it.
+const BANNER: f32 = 48.;
+
+/// The size of avatars next to messages.
+fn avatar_and_gap(narrow: bool) -> (f32, f32) {
+    if narrow { (32., 11.) } else { (40., 14.) }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.placeholder_for != self.current {
+            self.placeholder_for = self.current;
+            let channel = self.current.and_then(|id| self.chat.channel(id));
+            let placeholder = format!("Message #{}", channel.map_or("", |c| c.name.as_str()));
+            self.composer.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
+        self.shown_typing = self.typing_names().len();
+        self.check_theater(window, cx);
+
+        let size = window.viewport_size();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let shows_stream = self.shows_stream();
+        let theater = self.theater();
+        let chat_shown = !shows_stream || !theater && width >= stream::ROOM_FOR_CHAT;
+        self.move_keyboard(chat_shown, window, cx);
+        let root = self
+            .with_voice_keys(div().track_focus(&self.stream_focus), cx)
+            .relative()
+            .size_full();
+
+        if shows_stream {
+            let page = if theater {
+                self.render_theater(cx)
+            } else {
+                let chat = chat_shown.then(|| self.render_text_channel(true, window, cx));
+                self.render_stream(chat, window, cx)
+            };
+            let place = self.place_over_stream(chat_shown, height);
+            return root
+                .children(page)
+                .children(self.render_panels(place, window, cx));
+        }
+
+        let scene = self.scene(window);
+        let top = scene.map_or(NO_CALL, |scene| scene.height);
+        let banner = self.render_banner();
+        let place = Place {
+            right: 24.,
+            top: Some(top - 14.),
+            bottom: None,
+            most_height: height - top,
+        };
+        let list_top = top + 46. + if banner.is_some() { BANNER } else { 0. };
+        let people = Place {
+            right: 16.,
+            top: Some(list_top),
+            bottom: None,
+            most_height: height - list_top - 12.,
+        };
+        let above = match scene {
+            Some(scene) => self.render_scene(scene, window, cx),
+            None => Some(self.render_no_call(window).into_any_element()),
+        };
+        let page = div()
             .size_full()
             .flex()
             .child(self.render_sidebar(cx))
-            .child(center)
-            .child(self.render_members())
-            .into_any_element()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .children(above)
+                    .children(banner)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_text_channel(false, window, cx)),
+                    ),
+            );
+        root.child(page)
+            .children(self.render_panels(place, window, cx))
+            .when(self.people_open, |d| {
+                d.child(self.render_people(people, cx))
+            })
     }
 }
 

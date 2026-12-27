@@ -1,15 +1,17 @@
 //! What the window shows, checked in GPUI's simulated window: nothing
 //! appears on the screen, and nothing is sent or recorded.
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
+use std::sync::LazyLock;
+
+use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use nerve_app::client::Api;
-use nerve_proto::{Channel, ChannelKind, Role, ServerEvent, StreamInfo, User, VoiceState};
+use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
 use nerve_voice::stream::Quality;
 
 use super::super::Globals;
-use super::ChatView;
 use super::stream::SharePanel;
+use super::{ChatView, Panel, sidebar};
 
 const ME: i64 = 1;
 const STELLA: i64 = 2;
@@ -35,6 +37,11 @@ fn channel(id: i64, name: &str, kind: ChannelKind) -> Channel {
     }
 }
 
+/// A friend with this id, for channels with many people.
+fn friend(id: i64) -> User {
+    user(id, &format!("friend {id:02}"))
+}
+
 fn in_voice(user_id: i64, stream: Option<&str>) -> VoiceState {
     VoiceState {
         user_id,
@@ -51,18 +58,20 @@ fn in_voice(user_id: i64, stream: Option<&str>) -> VoiceState {
 /// The main screen, in a voice channel with stella, who shares her screen.
 struct Window {
     view: Entity<ChatView>,
-    _runtime: tokio::runtime::Runtime,
     _config: tempfile::TempDir,
 }
 
 impl Window {
     fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // One for all tests and never stopped: Windows takes seconds to find out
+        // that nothing listens (below), longer than a test runs.
+        static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+            LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
         let config = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_global(Globals {
-                runtime: runtime.handle().clone(),
+                runtime: RUNTIME.handle().clone(),
                 config_dir: config.path().to_owned(),
             });
         });
@@ -76,9 +85,10 @@ impl Window {
             view = Some(chat.clone());
             Root::new(chat, window, cx)
         });
+        // As big as the app opens.
+        cx.simulate_resize(size(px(1180.), px(760.)));
         let window = Self {
             view: view.unwrap(),
-            _runtime: runtime,
             _config: config,
         };
         window.update(cx, |view, cx| {
@@ -104,8 +114,22 @@ impl Window {
         cx: &mut VisualTestContext,
         f: impl FnOnce(&mut ChatView, &mut gpui::Context<ChatView>),
     ) {
-        self.view.update(cx, f);
+        self.view.update(cx, |view, cx| {
+            f(view, cx);
+            cx.notify();
+        });
         cx.run_until_parked();
+    }
+
+    /// This many people in the channel, with you and stella.
+    fn fill_channel(&self, cx: &mut VisualTestContext, people: i64) {
+        self.update(cx, |view, cx| {
+            for id in 3..=people {
+                view.apply_event(ServerEvent::UserJoined { user: friend(id) }, cx);
+                let state = in_voice(id, None);
+                view.apply_event(ServerEvent::VoiceState { state }, cx);
+            }
+        });
     }
 
     fn watch_stella(&self, cx: &mut VisualTestContext) {
@@ -116,75 +140,126 @@ impl Window {
 }
 
 /// Whether `what` is on screen now. GPUI's test window also remembers where
-/// things were before they went away, so make the window wider: only what is
-/// still there (and reaches towards the right side) moves along.
+/// things were before they went away, and that in two copies, one for every
+/// other picture. So make the window bigger a few times: what is still there
+/// moves along each time. (That's everything but the channel list, which keeps
+/// its place.) Afterwards the window is as big as before.
 fn shown(cx: &mut VisualTestContext, what: &'static str) -> bool {
-    let mut size = cx.update(|window, _| window.viewport_size());
-    size.width += px(300.);
-    cx.simulate_resize(size);
-    cx.run_until_parked();
-    cx.debug_bounds(what)
-        .is_some_and(|b| size.width - b.right() < px(300.))
+    let whole = cx.update(|window, _| window.viewport_size());
+    let mut places = Vec::new();
+    for step in [3., 2., 1., 0.] {
+        cx.simulate_resize(whole + size(px(60. * step), px(40. * step)));
+        cx.run_until_parked();
+        if let Some(place) = cx.debug_bounds(what)
+            && !places.contains(&place)
+        {
+            places.push(place);
+        }
+    }
+    places.len() > 2
+}
+
+fn place(cx: &mut VisualTestContext, what: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(what).expect(what)
 }
 
 fn click(cx: &mut VisualTestContext, what: &'static str) {
-    let place = cx.debug_bounds(what).expect(what).center();
+    let place = place(cx, what).center();
     cx.simulate_click(place, Modifiers::default());
     cx.run_until_parked();
 }
 
-#[gpui::test]
-fn a_stream_takes_the_place_of_the_text_channel(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
-    assert!(shown(cx, "composer") && shown(cx, "members"));
-    assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
+fn resize(cx: &mut VisualTestContext, width: f32, height: f32) {
+    cx.simulate_resize(size(px(width), px(height)));
+    cx.run_until_parked();
+}
 
-    window.watch_stella(cx);
-    assert!(!shown(cx, "composer"), "the text channel is still there");
-    assert!(!shown(cx, "members"), "the member list is still there");
-    // Everything right of the channel list, top to bottom.
-    assert!(shown(cx, "stream"));
-    let stream = cx.debug_bounds("stream").unwrap();
-    let whole = cx.update(|window, _| window.viewport_size());
-    assert_eq!(f32::from(stream.origin.x), 240.);
-    assert_eq!(stream.size.height, whole.height);
-    assert_eq!(stream.origin.x + stream.size.width, whole.width);
+fn overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
+    a.intersects(&b)
 }
 
 #[gpui::test]
-fn reading_a_text_channel_keeps_the_stream_for_later(cx: &mut TestAppContext) {
+fn a_stream_has_the_text_channel_next_to_it(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(shown(cx, "composer") && shown(cx, "scene"));
+    assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
+
+    window.watch_stella(cx);
+    assert!(shown(cx, "stream") && !shown(cx, "scene"));
+    assert!(shown(cx, "composer"), "no messages next to the stream");
+    let (stream, composer) = (place(cx, "stream"), place(cx, "composer"));
+    assert!(stream.right() < composer.left(), "{stream:?} {composer:?}");
+    // The channel list made room for the stream.
+    assert!(f32::from(stream.left()) < sidebar::WIDTH, "{stream:?}");
+}
+
+/// The owner wants everything about a stream in one place: at the bottom,
+/// next to the microphone.
+#[gpui::test]
+fn a_streams_buttons_are_below_it_next_to_the_microphone(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    for (width, height) in [(1180., 760.), (760., 480.), (1920., 1080.)] {
+        resize(cx, width, height);
+        let whole = format!("{width}×{height}");
+        let stream = place(cx, "stream");
+        assert!(f32::from(stream.size.height) > 150., "{whole}: {stream:?}");
+        for name in ["stop-watching", "stream-volume", "mute", "leave-voice"] {
+            let button = place(cx, name);
+            assert!(button.top() >= stream.bottom(), "{whole}: {name}");
+            assert!(button.bottom() <= px(height), "{whole}: {name}");
+            assert!(button.right() <= px(width), "{whole}: {name}");
+        }
+        let (stop, mute) = (place(cx, "stop-watching"), place(cx, "mute"));
+        assert!((stop.top() - mute.top()).abs() < px(60.), "{whole}");
+        assert!(!overlap(
+            place(cx, "stream-controls"),
+            place(cx, "call-buttons")
+        ));
+        assert!(!overlap(
+            place(cx, "people-in-voice"),
+            place(cx, "call-buttons")
+        ));
+    }
+}
+
+#[gpui::test]
+fn looking_at_the_channels_keeps_the_stream_for_later(cx: &mut TestAppContext) {
     let (window, cx) = Window::open(cx);
     window.watch_stella(cx);
 
-    click(cx, "channel-1");
-    assert!(shown(cx, "composer") && shown(cx, "hidden-stream"));
+    click(cx, "show-channels");
+    assert!(shown(cx, "scene") && shown(cx, "hidden-stream"));
     assert!(!shown(cx, "stream"));
 
+    // Two ways back.
+    click(cx, "back-to-stream");
+    assert!(shown(cx, "stream") && !shown(cx, "hidden-stream"));
+    click(cx, "show-channels");
     click(cx, "live-2");
-    assert!(shown(cx, "stream") && !shown(cx, "composer"));
+    assert!(shown(cx, "stream") && !shown(cx, "scene"));
 
-    // Once more on LIVE: stop watching.
-    click(cx, "live-2");
-    assert!(shown(cx, "composer"));
+    click(cx, "stop-watching");
+    assert!(shown(cx, "scene"));
     assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
 }
 
 #[gpui::test]
-fn the_text_channel_returns_when_the_stream_ends(cx: &mut TestAppContext) {
+fn the_channels_return_when_the_stream_ends(cx: &mut TestAppContext) {
     let (window, cx) = Window::open(cx);
     window.watch_stella(cx);
     window.update(cx, |view, cx| {
         let state = in_voice(STELLA, None);
         view.apply_event(ServerEvent::VoiceState { state }, cx);
     });
-    assert!(shown(cx, "composer") && shown(cx, "members"));
+    assert!(shown(cx, "composer") && shown(cx, "scene"));
     assert!(!shown(cx, "stream") && !shown(cx, "hidden-stream"));
 }
 
 /// The window's own keys (push-to-talk where it can't be read system-wide)
 /// only arrive while something in the window has the keyboard.
 #[gpui::test]
-fn the_keyboard_follows_the_stream_and_comes_back(cx: &mut TestAppContext) {
+fn the_keyboard_goes_to_the_stream_only_without_a_text_field(cx: &mut TestAppContext) {
     let (window, cx) = Window::open(cx);
     let on_stream = |cx: &mut VisualTestContext| {
         let focus = window
@@ -192,16 +267,48 @@ fn the_keyboard_follows_the_stream_and_comes_back(cx: &mut TestAppContext) {
             .read_with(cx, |view, _| view.stream_focus.clone());
         cx.update(|window, _| focus.is_focused(window))
     };
+    let typed = |cx: &mut VisualTestContext| {
+        let read = |view: &ChatView, cx: &gpui::App| view.composer.read(cx).value().to_string();
+        window.view.read_with(cx, read)
+    };
     window.watch_stella(cx);
-    assert!(on_stream(cx));
-
-    click(cx, "channel-1");
     assert!(!on_stream(cx));
     cx.simulate_input("hi");
-    let typed = window
-        .view
-        .read_with(cx, |view, cx| view.composer.read(cx).value().to_string());
-    assert_eq!(typed, "hi");
+    assert_eq!(typed(cx), "hi", "the text field next to the stream");
+
+    // Too narrow for messages next to a stream.
+    resize(cx, 900., 700.);
+    assert!(on_stream(cx));
+    resize(cx, 1180., 760.);
+    assert!(!on_stream(cx));
+    cx.simulate_input(" there");
+    assert_eq!(typed(cx), "hi there");
+
+    // Full screen: nothing but the stream.
+    window.update(cx, |view, cx| {
+        view.voice.theater = true;
+        cx.notify();
+    });
+    assert!(on_stream(cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!on_stream(cx) && !window.view.read_with(cx, |v, _| v.theater()));
+}
+
+/// If the stream ends in full screen, the window must not stay that way: it
+/// has no title bar there.
+#[gpui::test]
+fn full_screen_ends_with_the_stream(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    click(cx, "theater");
+    assert!(cx.update(|window, _| window.is_fullscreen()));
+    window.update(cx, |view, cx| {
+        let state = in_voice(STELLA, None);
+        view.apply_event(ServerEvent::VoiceState { state }, cx);
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| window.is_fullscreen()));
 }
 
 /// A silent stream says so, instead of leaving viewers to search for the
@@ -228,14 +335,14 @@ fn the_computers_sound_is_shared_unless_switched_off(cx: &mut TestAppContext) {
         cx.notify();
     });
     let on = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.voice.share_sound);
-    assert!(on(cx));
-    // It all fits into the channel list, 240 wide.
+    assert!(on(cx) && shown(cx, "sound-hint"));
+    let panel = place(cx, "share-panel");
     for part in ["share-sound", "sound-hint"] {
-        let place = cx.debug_bounds(part).expect(part);
-        assert!(f32::from(place.right()) <= 240. - 12., "{part}: {place:?}");
+        let place = place(cx, part);
+        assert!(place.is_contained_within(&panel), "{part}: {place:?}");
     }
     click(cx, "share-sound");
-    assert!(!on(cx));
+    assert!(!on(cx) && !shown(cx, "sound-hint"));
     click(cx, "share-sound");
     assert!(on(cx));
 }
@@ -249,16 +356,181 @@ fn every_quality_can_be_chosen(cx: &mut TestAppContext) {
     });
     let chosen = |cx: &mut VisualTestContext| window.view.read_with(cx, |v, _| v.voice.quality);
     assert_eq!(chosen(cx), Quality::FULL_HD_60);
+    let panel = place(cx, "share-panel");
     for (label, quality) in [
         ("1440p 60 fps", Quality::QUAD_HD_60),
         ("1440p 30 fps", Quality::QUAD_HD_30),
         ("720p 30 fps", Quality::HD_30),
         ("1080p 60 fps", Quality::FULL_HD_60),
     ] {
-        let place = cx.debug_bounds(label).expect(label);
-        assert!(f32::from(place.right()) <= 240. - 12., "{label}: {place:?}");
+        let place = place(cx, label);
+        assert!(place.is_contained_within(&panel), "{label}: {place:?}");
         assert!(f32::from(place.size.width) >= 100., "{label}: {place:?}");
         click(cx, label);
         assert_eq!(chosen(cx), quality, "{label}");
+    }
+}
+
+#[gpui::test]
+fn panels_open_and_close_with_their_buttons(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let open = |cx: &mut VisualTestContext, panel| {
+        let view = &window.view;
+        view.read_with(cx, |v, _| v.is_open(panel))
+    };
+    for (button, panel, name) in [
+        ("voice-settings", Panel::Audio, "audio-panel"),
+        ("people", Panel::People, "members"),
+        ("person-2", Panel::Volume(STELLA), "volume"),
+    ] {
+        click(cx, button);
+        assert!(open(cx, panel), "{button} doesn't open anything");
+        let whole = cx.update(|window, _| window.viewport_size());
+        let shown = place(cx, name);
+        let inside = Bounds::new(gpui::Point::default(), whole);
+        assert!(shown.is_contained_within(&inside), "{name}: {shown:?}");
+
+        click(cx, button);
+        assert!(!open(cx, panel), "{button} doesn't close it");
+        click(cx, button);
+        assert!(open(cx, panel), "{button} works only once");
+        // Next to it.
+        cx.simulate_click(gpui::point(px(600.), px(20.)), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!open(cx, panel), "{name} stays");
+        click(cx, button);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!open(cx, panel), "{name}: Escape doesn't close it");
+    }
+
+    // Only one at a time.
+    click(cx, "people");
+    click(cx, "voice-settings");
+    assert!(open(cx, Panel::Audio) && !open(cx, Panel::People));
+}
+
+/// Nobody's place depends on who is speaking: otherwise people would jump
+/// around all the time.
+#[gpui::test]
+fn speaking_moves_nobody(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.fill_channel(cx, 4);
+    const EVERYONE: [&str; 4] = ["person-1", "person-2", "person-3", "person-4"];
+    let before = EVERYONE.map(|person| place(cx, person));
+    let speaking = ServerEvent::VoiceSpeaking {
+        user_id: STELLA,
+        speaking: true,
+    };
+    window.update(cx, |view, cx| {
+        view.apply_event(speaking, cx);
+        cx.notify();
+    });
+    let people = window
+        .view
+        .read_with(cx, |v, _| v.chat.in_voice(VOICE)[3].speaking);
+    assert!(people, "stella isn't speaking");
+    assert_eq!(EVERYONE.map(|person| place(cx, person)), before);
+}
+
+#[gpui::test]
+fn a_full_channel_covers_neither_buttons_nor_messages(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    for people in [2, 5, 6, 14, 15, 30] {
+        window.fill_channel(cx, people);
+        for (width, height) in [(1180., 760.), (760., 480.), (1920., 1080.)] {
+            resize(cx, width, height);
+            let what = format!("{people} people, {width}×{height}");
+            let crowd = place(cx, "people-in-voice");
+            let scene = place(cx, "scene");
+            assert!(crowd.is_contained_within(&scene), "{what}: {crowd:?}");
+            for part in ["call-buttons", "voice-status", "composer"] {
+                let part_at = place(cx, part);
+                assert!(!overlap(crowd, part_at), "{what}: {crowd:?} over {part}");
+            }
+            let buttons = place(cx, "call-buttons");
+            assert!(buttons.is_contained_within(&scene), "{what}: {buttons:?}");
+        }
+    }
+    // In a window as it opens (on Windows, its invisible frame takes a bit),
+    // everyone can be seen without scrolling.
+    resize(cx, 1164., 751.);
+    let crowd = place(cx, "people-in-voice");
+    for person in ["person-1", "person-2", "person-3", "person-17", "person-30"] {
+        let place = place(cx, person);
+        assert!(place.is_contained_within(&crowd), "{person}: {place:?}");
+    }
+}
+
+/// The landscape is the same for every channel; only the name changes.
+#[gpui::test]
+fn without_a_call_the_messages_get_all_the_room(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let with_call = place(cx, "scene").size.height;
+    assert!(with_call > px(200.));
+    window.update(cx, |view, cx| view.leave_voice(cx));
+    assert!(shown(cx, "no-call") && !shown(cx, "scene"));
+    assert!(place(cx, "no-call").size.height < px(60.));
+    assert!(shown(cx, "composer") && shown(cx, "people"));
+}
+
+/// Long messages take several lines instead of leaving the window, next to a
+/// stream too.
+#[gpui::test]
+fn long_messages_wrap(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let message = |id, content: String| Message {
+        id,
+        channel_id: TEXT,
+        author_id: STELLA,
+        content,
+        reply_to: None,
+        created_at: 0,
+        edited_at: Some(1),
+    };
+    window.update(cx, |view, _| {
+        let page = vec![
+            message(1, "https://example.org/".to_string() + &"long".repeat(35)),
+            message(2, "a long story ".repeat(12)),
+            message(3, "short".into()),
+        ];
+        view.chat.latest_loaded(TEXT, page, 50);
+        view.sync_rows();
+    });
+    for watching in [false, true] {
+        if watching {
+            window.watch_stella(cx);
+        }
+        for (width, height) in [(1180., 760.), (1920., 1080.)] {
+            resize(cx, width, height);
+            let line = place(cx, "text-3").size.height;
+            for long in ["text-1", "text-2"] {
+                let text = place(cx, long);
+                let what = format!("{long}, {width}×{height}, stream: {watching}");
+                assert!(text.right() <= px(width - 16.), "{what}: {text:?}");
+                assert!(text.size.height >= line * 2., "{what}: {text:?}");
+            }
+        }
+    }
+}
+
+/// Who is in a voice channel is shown inside of its card, whether it's one
+/// person or thirty.
+#[gpui::test]
+fn everyones_faces_stay_on_the_channels_card(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    const FACES: [&str; 4] = ["in-2-0", "in-2-1", "in-2-2", "in-2-3"];
+    let mut before = None;
+    for people in [2, 3, 4, 12, 30] {
+        window.fill_channel(cx, people);
+        let card = place(cx, "voice-channel-2");
+        let faces = FACES.map(|face| cx.debug_bounds(face));
+        let mut parts: Vec<_> = faces.into_iter().flatten().collect();
+        parts.extend(cx.debug_bounds("more-in-2"));
+        assert!(parts.len() > 1, "{people} people");
+        for part in &parts {
+            assert!(part.is_contained_within(&card), "{people}: {part:?}");
+        }
+        assert_ne!(before.replace(parts.clone()), Some(parts), "{people}");
     }
 }

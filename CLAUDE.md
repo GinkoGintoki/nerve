@@ -31,15 +31,31 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Cargo.lock pins `libc` 0.2.189 and `mio` 1.2.4: gpui 0.2.2 pulls `xattr` 0.2.3 (via
   gpui_http_client → zed-async-tar), which doesn't compile on Linux with libc ≥ 0.2.190
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
-- Window tests (`ui/chat/tests.rs`) use GPUI's simulated window (dev-dependency feature
-  `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never forgets
-  elements that went away; use `shown()`. A watched stream replaces the text channel and members;
-  keys only reach the window while something focused is drawn (`stream_focus`).
+- Look: "Twilight" (chosen by the owner 2026-12-26). One landscape for every channel: nothing may
+  depend on a channel's name. Everything about a watched stream is at the bottom, next to the
+  microphone. Animals are handed out by user id (`ui/art.rs`); own photos come with profiles (#12).
+  Texts are English for now; Russian comes later, as a switch in the settings.
+- `ui/art.rs` draws the SVGs of `assets/` in the size they're shown in and keeps the result;
+  `ui/frame.rs` is the window's own title bar (none from the system: the top of each screen moves
+  the window); `ui/widgets.rs` has the shared buttons, strips and panels. The font (Nunito, OFL) is
+  cut down to Latin and Cyrillic: other letters come from the system's fonts.
+- Window tests (`ui/chat/tests.rs`, `ui/login.rs`) use GPUI's simulated window (dev-dependency
+  feature `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never
+  forgets elements that went away, and keeps two copies that take turns; use `shown()`. On Windows
+  the app's 1180×760 window has 1164×751 inside. Keys only reach the window while something focused
+  is drawn: the message field, or `stream_focus` where a stream leaves no room for messages.
+- GPUI layout traps: a row of `list()` needs `w_full()`, or it gets as wide as its text wants;
+  `truncate()` adds "…" only if something else decides the width (`widgets::shortened` otherwise);
+  a row with negative margins inside gets too narrow; gpui-component's `Input::h` is for text with
+  several lines only (use `with_size`).
 - The app logs to stderr and `nerve.log` in its config folder (`logging.rs`; `RUST_LOG` changes
   how much). GPUI reports GPU and windowing trouble only through this log.
 - Linux smoke test under Xvfb (CI): GPUI's X11 frame loop starts only after an X event wakes it (no
   window manager there), and the Composite extension makes its window screenshot black. CI runs
   Xvfb with `-extension Composite` and nudges the mouse with xdotool.
+- On Windows, build in a folder with a short path (`CARGO_TARGET_DIR=C:/…/nt`): with a long one,
+  webrtc-sys fails with "No such file" for headers (paths over 260 characters). A server for the
+  app on the same computer must listen on 0.0.0.0 there, or voice never connects.
 - Don't build Nerve in the owner's local Docker. Its VM (10 GB RAM, 79 GB disk) is shared with
   their work containers and nearly full; on 2026-12-02 our builds filled the disk and crashed
   their databases. Use GitHub Actions for Linux, or ask first.
@@ -142,7 +158,7 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   that plays `crates/app/tests/clip.h264` (`Share.encoders`).
 - `mfplat.dll` is loaded by hand: European "N" editions of Windows lack it, and the app wouldn't
   start there if it were linked (CI looks for it in nerve.exe).
-- The line over "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`).
+- The line next to "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`).
   Ask the owner for that line, and for `nerve.log` (next to `session.json`; `logging.rs`).
 
 ## Computer sound (crates/capture: all system interfaces that WebRTC's capturer lacks)
