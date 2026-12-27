@@ -37,7 +37,7 @@ use crate::devices::Playback;
 use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
 use crate::stream::{
-    Audience, FrameSink, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us,
+    FrameSink, Outlet, Picture, Quality, Sending, Share, SoundSink, Way, wall_clock_us,
 };
 use crate::{Controls, RATE, Update, VoiceSettings};
 
@@ -107,7 +107,10 @@ pub struct Connection {
     /// WebRTC's own encoder for screens is the graphics card's.
     hardware: bool,
     encoding: Option<Encoding>,
-    audience: Audience,
+    /// Somebody watches what is shared. Assumed until the server says
+    /// otherwise: older ones never say.
+    watched: bool,
+    outlet: Outlet,
     /// Screen and sound capture while sharing; dropping them stops it.
     sharing: Mutex<Vec<Box<dyn Send>>>,
     watching: Option<UserId>,
@@ -175,7 +178,8 @@ impl Connection {
             outgoing: None,
             hardware,
             encoding: None,
-            audience: Audience::new(),
+            watched: true,
+            outlet: Outlet::default(),
             sharing: Mutex::default(),
             watching: None,
             pictures,
@@ -276,10 +280,14 @@ impl Connection {
                 }
                 self.offer_if_needed().await
             }
-            Command::Watched(watched) => self.watched(watched),
+            Command::Watched(watched) => {
+                self.watched = watched;
+                self.send_if_watched()
+            }
             Command::Answer { id, sdp, port } if self.waiting && id == self.last_offer => {
                 self.waiting = false;
                 self.accept(&sdp, port).await?;
+                self.send_if_watched()?;
                 self.offer_if_needed().await
             }
             Command::Answer { .. } => Ok(()),
@@ -465,6 +473,8 @@ impl Connection {
                     direction: RtpTransceiverDirection::SendOnly,
                     stream_ids: vec!["screen".into()],
                     send_encodings: vec![RtpEncodingParameters {
+                        // See `send_if_watched`.
+                        active: false,
                         max_bitrate: Some(quality.max_bitrate),
                         max_framerate: Some(quality.fps as f64),
                         ..Default::default()
@@ -560,9 +570,6 @@ impl Connection {
         let finished = own.is_some();
         let frames = self.switch_outgoing(finished)?;
         self.adapt_to(quality, finished)?;
-        if self.audience.is_there() {
-            self.make_room(quality)?;
-        }
 
         let (tell_broken, broken) = mpsc::unbounded_channel();
         let on_graphics_card = own.as_ref().map_or(self.hardware, |o| o.on_graphics_card());
@@ -570,20 +577,21 @@ impl Connection {
             Some(encoders) => Way::Own(Own::new(encoders, frames, quality, tell_broken)),
             None => Way::WebRtc(frames),
         }));
-        let audience = self.audience.clone();
-        let sink = FrameSink::new(way.clone(), audience, quality, self.updates.clone());
+        let outlet = self.outlet.clone();
+        let sink = FrameSink::new(way.clone(), outlet, quality, self.updates.clone());
         self.encoding = Some(Encoding {
             way,
             quality,
             broken,
             on_graphics_card,
         });
+        self.send_if_watched()?;
         let outgoing = self.outgoing.as_ref().context("no outgoing sections")?;
         let screen = share.screen.start(sink)?;
         let mut sharing = self.sharing.lock().unwrap();
         sharing.push(screen);
         if let Some(sound) = share.sound {
-            let samples = SoundSink::new(outgoing.samples.clone(), self.audience.clone());
+            let samples = SoundSink::new(outgoing.samples.clone(), self.outlet.clone());
             match sound.start(samples) {
                 Ok(sound) => sharing.push(sound),
                 // Better a silent stream than none.
@@ -613,29 +621,49 @@ impl Connection {
         Ok(())
     }
 
-    /// Start sending when the first viewer comes, stop when the last one goes.
-    fn watched(&mut self, watched: bool) -> anyhow::Result<()> {
-        if watched == self.audience.is_there() {
+    /// Send what is shared once the server knows the section it comes on and
+    /// somebody watches; stop when either ends.
+    ///
+    /// WebRTC mustn't encode anything before that: it gives the first pictures
+    /// what it believes the network takes, next to nothing while only voice
+    /// goes out. The software encoder then needs seconds to make up for a full
+    /// picture that was a hundred times too big. Switched on, it starts anew.
+    fn send_if_watched(&mut self) -> anyhow::Result<()> {
+        let Some(outgoing) = &self.outgoing else {
+            return Ok(());
+        };
+        let sender = outgoing.picture.sender();
+        let known = outgoing.picture.current_direction().is_some();
+        let shared = self.encoding.as_ref().map(|e| (e.way.clone(), e.quality));
+        let wanted = shared.filter(|_| known && self.watched);
+        if wanted.is_some() == self.outlet.is_open() {
             return Ok(());
         }
-        if let Some(encoding) = &self.encoding {
-            log::info!(
-                "the shared screen {} watched",
-                if watched { "is" } else { "isn't" }
-            );
-            if watched {
-                let (way, quality) = (encoding.way.clone(), encoding.quality);
-                // The estimate sank while only voice went out.
-                self.make_room(quality)?;
-                if let Way::Own(own) = &mut *way.lock().unwrap() {
-                    own.start_over();
-                }
-            } else {
-                // Measuring the network takes some of it.
-                self.room = None;
+        log::info!(
+            "sending the screen: {}",
+            if wanted.is_some() { "on" } else { "off" }
+        );
+        let switch = |on| {
+            let mut params = sender.parameters();
+            for encoding in &mut params.encodings {
+                encoding.active = on;
             }
+            sender
+                .set_parameters(params)
+                .map_err(|e| anyhow!("switching the picture: {e:?}"))
+        };
+        let Some((way, quality)) = wanted else {
+            self.outlet.set_open(false);
+            // Measuring the network takes some of it.
+            self.room = None;
+            return switch(false);
+        };
+        self.make_room(quality)?;
+        switch(true)?;
+        if let Way::Own(own) = &mut *way.lock().unwrap() {
+            own.start_over();
         }
-        self.audience.set(watched);
+        self.outlet.set_open(true);
         Ok(())
     }
 
@@ -663,12 +691,14 @@ impl Connection {
     }
 
     fn stop_sharing(&mut self) {
-        self.room = None;
         // Taken out first: the capture threads stop while being dropped.
         let running = std::mem::take(&mut *self.sharing.lock().unwrap());
         drop(running);
         if let Some(encoding) = self.encoding.take() {
             *encoding.way.lock().unwrap() = Way::Closed;
+        }
+        if let Err(err) = self.send_if_watched() {
+            log::warn!("{err:#}");
         }
     }
 

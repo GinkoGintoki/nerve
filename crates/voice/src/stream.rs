@@ -86,23 +86,18 @@ pub struct Sending {
     pub on_graphics_card: bool,
 }
 
-/// Whether anybody watches what is shared. While nobody does, nothing is
-/// captured, encoded or sent. Assumed until the server says otherwise: older
-/// ones never say.
-#[derive(Clone)]
-pub(crate) struct Audience(Arc<AtomicBool>);
+/// Whether what is shared goes out. While nobody watches it doesn't: then
+/// there's no need to capture or encode anything either.
+#[derive(Clone, Default)]
+pub(crate) struct Outlet(Arc<AtomicBool>);
 
-impl Audience {
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
-    }
-
-    pub fn is_there(&self) -> bool {
+impl Outlet {
+    pub fn is_open(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 
-    pub fn set(&self, there: bool) {
-        self.0.store(there, Ordering::Relaxed);
+    pub fn set_open(&self, open: bool) {
+        self.0.store(open, Ordering::Relaxed);
     }
 }
 
@@ -118,9 +113,10 @@ pub(crate) enum Way {
 #[derive(Clone)]
 pub struct FrameSink {
     way: Arc<Mutex<Way>>,
-    audience: Audience,
-    /// The first picture is through. It always goes: opening the encoder
-    /// takes a moment, which the first viewer then doesn't wait for.
+    outlet: Outlet,
+    /// The first picture is through. It always goes as far as the encoder:
+    /// opening our own takes a moment, which no viewer then waits for, and
+    /// libwebrtc makes up black pictures until it's given one.
     ready: Arc<AtomicBool>,
     max_height: u32,
     started: Instant,
@@ -130,13 +126,13 @@ pub struct FrameSink {
 impl FrameSink {
     pub(crate) fn new(
         way: Arc<Mutex<Way>>,
-        audience: Audience,
+        outlet: Outlet,
         quality: Quality,
         updates: UnboundedSender<Update>,
     ) -> Self {
         Self {
             way,
-            audience,
+            outlet,
             ready: Arc::default(),
             max_height: quality.max_height,
             started: Instant::now(),
@@ -152,7 +148,7 @@ impl FrameSink {
 
     /// Whether pictures are of any use now. Those pushed anyway are dropped.
     pub fn wants_pictures(&self) -> bool {
-        self.audience.is_there() || !self.ready.load(Ordering::Relaxed)
+        self.outlet.is_open() || !self.ready.load(Ordering::Relaxed)
     }
 
     /// A captured picture, 4 bytes per pixel in B, G, R, A order (what
@@ -218,17 +214,17 @@ impl FrameSink {
 #[derive(Clone)]
 pub struct SoundSink {
     source: NativeAudioSource,
-    audience: Audience,
+    outlet: Outlet,
 }
 
 impl SoundSink {
-    pub(crate) fn new(source: NativeAudioSource, audience: Audience) -> Self {
-        Self { source, audience }
+    pub(crate) fn new(source: NativeAudioSource, outlet: Outlet) -> Self {
+        Self { source, outlet }
     }
 
     /// 10 ms of sound: 480 left/right pairs, interleaved.
     pub fn push(&self, stereo: &[i16]) {
-        if !self.audience.is_there() {
+        if !self.outlet.is_open() {
             return;
         }
         let frame = AudioFrame {

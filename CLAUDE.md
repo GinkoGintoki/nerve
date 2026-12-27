@@ -139,6 +139,18 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - One video format end to end: H.264 constrained baseline (profile `42e0`, any level; macOS lists
   `42e034` for receiving), packetization mode 1. The server asks the streamer for a full picture
   (PLI) when someone starts watching and when a viewer asks, at most every 300 ms.
+- Like on Discord, a stream is only sent while somebody watches. The server tells whoever shares who
+  watches (`VoiceViewers`, only to that connection, on change); servers up to 0.2.0 never say, so
+  "watched" is what the app assumes. `Outlet` (stream.rs) is what capture and sound look at; a
+  capturer that isn't wanted still looks once a second whether its window exists. The first picture
+  always goes as far as the encoder: it opens our own one, and stops libwebrtc's black pictures
+  (`NativeVideoSource` makes them up until it gets one).
+- The switch is `active` of the video section's encoding (`send_if_watched`), and it's off until the
+  server's answer is there. Never let WebRTC encode before `make_room` raised the estimate: the
+  first pictures got 30 kbit/s, and after a full one OpenH264's own rate control skipped up to 2 s of
+  pictures to make up for it ("iContinualSkipFrames is large" on stderr). That was the jerky start
+  on computers without a graphics card, and CI's flaky stream test. Going from inactive to active
+  resets the encoder, so it carries no debt from before.
 - The server's answer names H.264 level 5.2 (`H264_PROFILE` in relay.rs). Encoders plan for that
   level: with 3.1, VideoToolbox was told to expect 13 fps at 1080p and 7 at 1440p.
 - 1440p60 is too much for OpenH264 (37 fps with `film` on an M1 Pro, 60 when little moves), so

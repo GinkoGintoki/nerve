@@ -129,7 +129,8 @@ In a voice channel, the button with the screen picks a screen or window (on macO
 own picker), a quality, and whether the computer's sound goes along. Anyone sharing has a
 **Live** mark; click it to watch. The text channel stays next to the stream if the window is at
 least 1000 pixels wide; volume and **Stop watching** are at the bottom, next to the microphone.
-Only people watching receive the picture and its sound.
+Only people watching receive the picture and its sound, and while nobody does, nothing is captured,
+encoded or sent at all.
 
 | Quality | Up to, per viewer | |
 |---|---|---|
@@ -143,7 +144,8 @@ Smaller screens and windows are sent as they are, never enlarged.
 Every graphics card of the last ten years can do the hard part, encoding the picture, and Nerve
 uses it on Windows (NVIDIA, AMD, Intel) and macOS. If there is none, or it fails, the processor
 takes over, even in the middle of a stream. While you share, the line next to **Stop sharing** says
-what goes out and what makes it: "1440p · 60 fps · graphics card".
+what goes out and what makes it, "1440p · 60 fps · graphics card", after an eye with the number of
+viewers (point at it for their names). Without any it says "Nobody is watching".
 
 Trying it alone: a stand-in streamer joins the voice channel and shares a moving 1080p60 test
 picture with stereo sound (a low tone left, a high tone right, taking turns):
