@@ -80,6 +80,8 @@ struct Section {
 struct Outgoing {
     picture: RtpTransceiver,
     sound: RtpTransceiver,
+    /// The server has answered an offer with them.
+    known: bool,
     /// Where pictures go in: raw ones, or encoded ones if `finished`.
     frames: NativeVideoSource,
     finished: bool,
@@ -515,6 +517,7 @@ impl Connection {
         self.outgoing = Some(Outgoing {
             picture,
             sound,
+            known: false,
             frames,
             finished,
             trailer,
@@ -633,9 +636,8 @@ impl Connection {
             return Ok(());
         };
         let sender = outgoing.picture.sender();
-        let known = outgoing.picture.current_direction().is_some();
         let shared = self.encoding.as_ref().map(|e| (e.way.clone(), e.quality));
-        let wanted = shared.filter(|_| known && self.watched);
+        let wanted = shared.filter(|_| outgoing.known && self.watched);
         if wanted.is_some() == self.outlet.is_open() {
             return Ok(());
         }
@@ -769,6 +771,11 @@ impl Connection {
             .set_remote_description(answer)
             .await
             .map_err(|e| anyhow!("applying the voice answer: {e:?}"))?;
+        if let Some(outgoing) = &mut self.outgoing {
+            // They got a name with the offer. (`current_direction` says it
+            // too, but takes the whole app down as long as there's none.)
+            outgoing.known = outgoing.picture.mid().is_some();
+        }
         if self.found_server {
             return Ok(());
         }
