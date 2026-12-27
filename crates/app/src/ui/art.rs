@@ -1,5 +1,5 @@
-//! The pictures built into the app: icons, the animals people get as their
-//! avatars, and the landscape behind voice channels.
+//! The pictures built into the app: icons, the characters people get as
+//! their avatars, and the landscape behind voice channels.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -15,7 +15,7 @@ use gpui_component::{Icon, Sizable};
 use image::RgbaImage;
 use image::imageops::{self, FilterType};
 
-/// `("fox", "<svg…")` for every named file in a folder of `assets`.
+/// `("elf", "<svg…")` for every named file in a folder of `assets`.
 macro_rules! drawings {
     ($folder:literal: $($name:literal),* $(,)?) => {
         [$((
@@ -34,23 +34,26 @@ const ICONS: &[(&str, &str)] = &drawings!("icons":
     "voice", "window",
 );
 
-const ANIMALS: [(&str, &str); 16] = drawings!("animals":
-    "fox", "cat", "panda", "rabbit", "bear", "owl", "frog", "penguin",
-    "koala", "dog", "lion", "raccoon", "pig", "chick", "sheep", "mouse",
+/// The heroes and monsters of a game that doesn't exist: those of real ones
+/// belong to somebody.
+const CHARACTERS: [(&str, &str); 16] = drawings!("characters":
+    "knight", "wizard", "elf", "dragon", "pirate", "robot", "ninja", "witch",
+    "viking", "slime", "astronaut", "vampire", "goblin", "ghost", "skeleton", "mimic",
 );
 
-/// Backgrounds for the animals.
+/// Backgrounds for the characters.
 const COLORS: [u32; 8] = [
     0xf6cf86, 0x8fd6c6, 0xf0a6b4, 0x9dbdea, 0xb7d79a, 0xcbb8ee, 0xf2c1a0, 0xa9d9c0,
 ];
 
-/// Animals that would get lost on one of the backgrounds.
-const LOST_ON: [(&str, usize); 5] = [
-    ("chick", 0),
-    ("pig", 2),
-    ("frog", 4),
-    ("fox", 6),
-    ("koala", 7),
+/// Characters that would get lost on one of the backgrounds.
+const LOST_ON: [(&str, usize); 6] = [
+    ("dragon", 2),
+    ("slime", 4),
+    ("goblin", 4),
+    ("ghost", 5),
+    ("witch", 6),
+    ("viking", 6),
 ];
 
 const FONTS: [&[u8]; 4] = [
@@ -95,25 +98,25 @@ pub fn icon(name: &'static str, size: f32) -> Icon {
         .with_size(px(size))
 }
 
-/// Whoever has this id always gets the same animal, on the same background.
+/// Whoever has this id always gets the same character, on the same background.
 /// Ids count up, so the first 112 people all look different.
 fn look(user: i64) -> (usize, usize) {
-    let id = user.rem_euclid((ANIMALS.len() * COLORS.len()) as i64) as usize;
-    let animal = id % ANIMALS.len();
+    let id = user.rem_euclid((CHARACTERS.len() * COLORS.len()) as i64) as usize;
+    let character = id % CHARACTERS.len();
     let lost_on = LOST_ON
         .iter()
-        .find(|(name, _)| *name == ANIMALS[animal].0)
+        .find(|(name, _)| *name == CHARACTERS[character].0)
         .map(|(_, color)| *color);
     let colors: Vec<_> = (0..COLORS.len()).filter(|c| Some(*c) != lost_on).collect();
-    let color = colors[(animal + id / ANIMALS.len() * 3) % colors.len()];
-    (animal, color)
+    let color = colors[(character + id / CHARACTERS.len() * 3) % colors.len()];
+    (character, color)
 }
 
 /// Pictures drawn at the size they're shown in, kept for the next frame.
 #[derive(Default)]
 struct Drawn {
-    /// By animal and width in screen pixels.
-    animals: HashMap<(usize, u32), Arc<RenderImage>>,
+    /// By character and width in screen pixels.
+    characters: HashMap<(usize, u32), Arc<RenderImage>>,
     /// By person.
     photos: HashMap<i64, Photo>,
     /// Not shown any more, but still on the graphics card.
@@ -122,7 +125,7 @@ struct Drawn {
     landscapes: HashMap<Landscape, (u32, Arc<RenderImage>)>,
 }
 
-/// The picture someone chose instead of their animal.
+/// The picture someone chose instead of their character.
 struct Photo {
     name: String,
     picture: RgbaImage,
@@ -151,7 +154,7 @@ thread_local! {
     static DRAWN: RefCell<Drawn> = RefCell::default();
 }
 
-/// Which picture of someone is shown instead of their animal, if any.
+/// Which picture of someone is shown instead of their character, if any.
 pub fn photo_name(user: i64) -> Option<String> {
     DRAWN.with_borrow(|drawn| drawn.photos.get(&user).map(|p| p.name.clone()))
 }
@@ -206,14 +209,14 @@ fn draw(svg: &str, width: u32, height: u32, cx: &App) -> Option<Arc<RenderImage>
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
 }
 
-/// Someone's picture in a circle: the one they chose, or their animal.
+/// Someone's picture in a circle: the one they chose, or their character.
 pub fn avatar(user: i64, diameter: f32) -> Div {
     avatar_in_motion(user, diameter, diameter)
 }
 
 /// An avatar that changes its size: drawn once, for `largest`.
 pub fn avatar_in_motion(user: i64, diameter: f32, largest: f32) -> Div {
-    let (animal, color) = look(user);
+    let (character, color) = look(user);
     // Its color would shine through at the edge.
     let covered = DRAWN.with_borrow(|drawn| drawn.photos.get(&user).is_some_and(|p| p.solid));
     let picture = canvas(
@@ -227,10 +230,10 @@ pub fn avatar_in_motion(user: i64, diameter: f32, largest: f32) -> Div {
                 if let Some(photo) = drawn.photos.get_mut(&user) {
                     return Some(photo.draw(width));
                 }
-                let known = drawn.animals.get(&(animal, width)).cloned();
+                let known = drawn.characters.get(&(character, width)).cloned();
                 known.or_else(|| {
-                    let image = draw(ANIMALS[animal].1, width, width, cx)?;
-                    drawn.animals.insert((animal, width), image.clone());
+                    let image = draw(CHARACTERS[character].1, width, width, cx)?;
+                    drawn.characters.insert((character, width), image.clone());
                     Some(image)
                 })
             });
@@ -335,14 +338,14 @@ mod tests {
         // Everyone on a server for 30 friends, and then some.
         let looks: HashSet<_> = (1..=100).map(look).collect();
         assert_eq!(looks.len(), 100);
-        let animals: HashSet<_> = (1..=16).map(|id| look(id).0).collect();
-        assert_eq!(animals.len(), 16, "the first 16 are all different animals");
+        let characters: HashSet<_> = (1..=16).map(|id| look(id).0).collect();
+        assert_eq!(characters.len(), 16, "the first 16 are all different");
         assert_eq!(look(5), look(5));
         look(-1); // no panic
     }
 
     #[test]
-    fn a_chosen_picture_takes_the_animals_place() {
+    fn a_chosen_picture_takes_the_characters_place() {
         let orange = RgbaImage::from_pixel(256, 256, image::Rgba([250, 140, 20, 255]));
         assert_eq!(photo_name(7), None);
         set_photo(7, "first".into(), orange);
@@ -367,7 +370,7 @@ mod tests {
     #[gpui::test]
     fn everything_can_be_drawn(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            for (name, svg) in ANIMALS {
+            for (name, svg) in CHARACTERS {
                 let image = draw(svg, 80, 80, cx).expect(name);
                 let pixels = image.as_bytes(0).unwrap();
                 assert_eq!(pixels.len(), 80 * 80 * 4, "{name}");

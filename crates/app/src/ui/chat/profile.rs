@@ -106,7 +106,7 @@ impl ChatView {
         .detach();
     }
 
-    /// Show the picture in this file to everyone, or your animal again.
+    /// Show the picture in this file to everyone, or your character again.
     pub(super) fn use_picture(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.profile.busy, true) {
             return;
@@ -163,8 +163,8 @@ impl ChatView {
         .when(!busy, |d| {
             d.on_click(cx.listener(|this, _, _, cx| this.choose_picture(cx)))
         });
-        let animal = me.avatar.is_some().then(|| {
-            text_button("use-animal", "Back to the animal")
+        let character = me.avatar.is_some().then(|| {
+            text_button("use-character", "Back to the character")
                 .w_full()
                 .bg(palette::chosen())
                 .text_color(gpui::white())
@@ -196,7 +196,7 @@ impl ChatView {
                     .child(me.display_name.clone()),
             )
             .child(choose)
-            .children(animal)
+            .children(character)
             .child(remark("Everyone sees the middle of it"));
         Some(panel.into_any_element())
     }

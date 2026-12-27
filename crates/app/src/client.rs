@@ -291,7 +291,7 @@ impl Api {
     }
 
     /// Show this picture (from [`crate::avatar::from_file`]) to everyone
-    /// instead of your animal, or the animal again.
+    /// instead of your character, or the character again.
     pub async fn set_avatar(&self, picture: Option<Vec<u8>>) -> Result<User, ClientError> {
         let path = "/users/me/avatar";
         let request = match picture {

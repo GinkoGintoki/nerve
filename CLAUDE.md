@@ -33,7 +33,8 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   (ENOATTR removed). Don't `cargo update` those two until gpui moves on; CI catches it.
 - Look: "Twilight" (chosen by the owner 2026-12-26). One landscape for every channel: nothing may
   depend on a channel's name. Everything about a watched stream is at the bottom, next to the
-  microphone. Animals are handed out by user id (`ui/art.rs`), until someone chooses a picture.
+  microphone. New people get one of 16 characters by user id (`ui/art.rs`), until they choose a
+  picture: our own drawings, because this repository is public and real games' characters are not ours.
   Texts are English for now; Russian comes later, as a switch in the settings.
 - `ui/art.rs` draws the SVGs of `assets/` in the size they're shown in and keeps the result;
   `ui/frame.rs` is the window's own title bar (none from the system: the top of each screen moves
