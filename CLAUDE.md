@@ -39,6 +39,10 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   `ui/frame.rs` is the window's own title bar (none from the system: the top of each screen moves
   the window); `ui/widgets.rs` has the shared buttons, strips and panels. The font (Nunito, OFL) is
   cut down to Latin and Cyrillic: other letters come from the system's fonts.
+- Windows itself moves the window, but only if GPUI doesn't call the press handled. It does when
+  anything under the mouse has `track_focus`, as the whole main screen has: up to 0.2.1 the window
+  couldn't be moved once signed in. So `moves_window` occludes what's behind it. Every Windows build
+  drags a real window with a real mouse (`.github/check-window-moves.ps1`).
 - Window tests (`ui/chat/tests.rs`, `ui/login.rs`) use GPUI's simulated window (dev-dependency
   feature `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never
   forgets elements that went away, and keeps two copies that take turns; use `shown()`. On Windows

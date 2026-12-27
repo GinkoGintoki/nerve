@@ -82,8 +82,8 @@ impl Seats {
 }
 
 /// The call's round buttons.
-const BUTTON: f32 = 46.;
-const BUTTON_GAP: f32 = 8.;
+pub const BUTTON: f32 = 46.;
+pub const BUTTON_GAP: f32 = 8.;
 /// All five of them in a row.
 pub const BUTTONS_WIDTH: f32 = 5. * BUTTON + 4. * BUTTON_GAP;
 /// The widest strip over them ("Watching …", "You share …").
@@ -102,26 +102,49 @@ pub struct Scene {
     pub seats: Seats,
     people_width: f32,
     people_height: f32,
+    /// So many offers to watch someone's stream are in sight.
+    invitations: usize,
     /// The window is so narrow that the buttons go under the people.
     stacked: bool,
 }
 
 impl Scene {
     /// For a column of this `width` in a window of this height; `strips` is
-    /// how many strips there are over the buttons.
-    pub fn new(people: usize, width: f32, window_height: f32, strips: usize) -> Self {
+    /// how many strips there are over the buttons, and `streams` how many can
+    /// be watched. Those are only as wide as the buttons: nobody's face moves
+    /// when a stream starts.
+    pub fn new(
+        people: usize,
+        width: f32,
+        window_height: f32,
+        strips: usize,
+        streams: usize,
+    ) -> Self {
         let inside = width - LEFT - RIGHT;
         let right = if strips > 0 {
             STRIP_WIDTH.max(BUTTONS_WIDTH)
         } else {
             BUTTONS_WIDTH
         };
-        let buttons = BUTTON + strips as f32 * (BUTTON + BUTTON_GAP);
         let beside = inside - right - 14.;
         let stacked = beside < 2. * SEATS[0].cell;
+        let usual = (window_height * 0.46).min(358.);
+        let buttons = |strips: usize| BUTTON + strips as f32 * (BUTTON + BUTTON_GAP);
+        let room = if stacked {
+            1
+        } else {
+            let left = usual - TITLE - BOTTOM - buttons(strips);
+            ((left / (BUTTON + BUTTON_GAP)) as usize).max(1)
+        };
+        let invitations = streams.min(room);
+        let buttons = buttons(strips + invitations);
         let below = if stacked { buttons + BUTTON_GAP } else { 0. };
-        let smallest = TITLE + BOTTOM + below + SEATS[2].row.max(BUTTON);
-        let height = (window_height * 0.46).min(358.).max(smallest);
+        let content = if stacked {
+            below + SEATS[2].row
+        } else {
+            SEATS[2].row.max(buttons)
+        };
+        let height = usual.max(TITLE + BOTTOM + content);
         let people_width = if stacked { inside } else { beside };
         let people_height = height - TITLE - BOTTOM - below;
         Self {
@@ -129,6 +152,7 @@ impl Scene {
             seats: Seats::for_people(people, people_width, people_height),
             people_width,
             people_height,
+            invitations,
             stacked,
         }
     }
@@ -140,8 +164,10 @@ impl ChatView {
         let size = window.viewport_size();
         let width = f32::from(size.width) - sidebar::WIDTH;
         let strips = usize::from(self.watches_hidden()) + usize::from(self.sharing());
+        let streams = self.invited_by().len();
         let people = self.chat.in_voice(channel).len();
-        Some(Scene::new(people, width, f32::from(size.height), strips))
+        let height = f32::from(size.height);
+        Some(Scene::new(people, width, height, strips, streams))
     }
 
     /// The voice channel, over the text channel.
@@ -160,7 +186,7 @@ impl ChatView {
             window,
             cx,
         )?;
-        let title = frame::moves_window(div().id("voice-title"))
+        let title = frame::moves_window("voice-title")
             .flex_1()
             .min_w_0()
             .pt(px(6.))
@@ -219,6 +245,7 @@ impl ChatView {
                             .items_end()
                             .gap(px(BUTTON_GAP))
                             .children(self.render_hidden_stream(window, cx))
+                            .children(self.render_invitations(scene.invitations, window, cx))
                             .children(self.render_sharing(window, cx))
                             .child(self.render_call_buttons(cx)),
                     ),
@@ -517,13 +544,13 @@ mod tests {
 
     #[test]
     fn the_more_people_the_smaller_they_are() {
-        let avatar = |people| Scene::new(people, COLUMN, 760., 0).seats.avatar;
+        let avatar = |people| Scene::new(people, COLUMN, 760., 0, 0).seats.avatar;
         assert_eq!([1, 4, 5].map(avatar), [76., 76., 76.]);
         assert_eq!([6, 14].map(avatar), [54., 54.]);
         assert_eq!([15, 30].map(avatar), [42., 42.]);
         // Even the whole server in one channel.
         for people in 1..=30 {
-            let scene = Scene::new(people, COLUMN, 760., 0);
+            let scene = Scene::new(people, COLUMN, 760., 0, 0);
             assert!(everyone_fits(people, scene), "{people}: {scene:?}");
         }
     }
@@ -533,7 +560,7 @@ mod tests {
         for width in [760., 900., 1180., 2560.] {
             for height in [480., 600., 760., 1440.] {
                 for people in [1, 6, 30] {
-                    let scene = Scene::new(people, width - sidebar::WIDTH, height, 0);
+                    let scene = Scene::new(people, width - sidebar::WIDTH, height, 0, 0);
                     let what = format!("{people} people in {width}×{height}: {scene:?}");
                     // Messages: the channel's name, two lines, the text field.
                     assert!(height - scene.height >= 48. + 60. + 70., "{what}");
@@ -545,10 +572,28 @@ mod tests {
         }
     }
 
+    /// The seats stay as they are in windows with room beside them.
+    #[test]
+    fn a_new_stream_moves_nobody() {
+        for people in 1..=30 {
+            let scene = |streams| Scene::new(people, COLUMN, 760., 0, streams);
+            for streams in 1..=5 {
+                let (before, now) = (scene(0), scene(streams));
+                assert_eq!(now.invitations, streams.min(3));
+                assert_eq!((now.height, now.seats), (before.height, before.seats));
+                assert_eq!(now.people_width, before.people_width);
+            }
+        }
+        // The smallest window, while you share something, too.
+        let scene = Scene::new(4, 760. - sidebar::WIDTH, 480., 1, 5);
+        assert_eq!(scene.invitations, 1);
+        assert!(480. - scene.height >= 130., "{scene:?}");
+    }
+
     #[test]
     fn strips_never_cover_people() {
         for width in [760., 1180., 2560.] {
-            let scene = Scene::new(4, width - sidebar::WIDTH, 760., 2);
+            let scene = Scene::new(4, width - sidebar::WIDTH, 760., 2, 0);
             let taken = LEFT + scene.people_width + RIGHT;
             if !scene.stacked {
                 assert!(taken + STRIP_WIDTH <= width - sidebar::WIDTH, "{scene:?}");

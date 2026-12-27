@@ -53,6 +53,8 @@ pub struct VoiceSettings {
     pub sounds: bool,
     /// The one for new messages.
     pub message_sound: bool,
+    /// The text channel is shown next to a watched stream.
+    pub chat_beside_stream: bool,
 }
 
 impl Default for VoiceSettings {
@@ -72,6 +74,7 @@ impl Default for VoiceSettings {
             stream_volume: 1.0,
             sounds: true,
             message_sound: true,
+            chat_beside_stream: true,
         }
     }
 }

@@ -91,10 +91,11 @@ pub fn tip_on(element: Stateful<Div>, tip: impl Into<SharedString>) -> Stateful<
 }
 
 /// A button that says what it does. Colors come from the caller.
-pub fn text_button(name: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
+pub fn text_button(name: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let name = name.into();
     div()
-        .id(name)
-        .debug_selector(|| name.into())
+        .id(name.clone())
+        .debug_selector(move || name.to_string())
         .flex_none()
         .h(px(38.))
         .px(px(16.))
