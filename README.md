@@ -166,19 +166,19 @@ Wire types live in [`crates/proto`](crates/proto/src/lib.rs).
 
 **Making a release:** on GitHub, **Actions → Release → Run workflow**. Leave the version empty
 for the next one, or type one like `0.3.0`. GitHub runs all checks, builds the app (`nerve`) and
-the server (`nerve-server`) for Windows (x64), Linux (x64) and macOS (Apple Silicon), starts the
-app once on each system, and signs the result. If anything fails, there is no release.
-The files are then under **Releases**.
+the server (`nerve-server`) for Windows (x64), starts the app once, and signs the result. Tick
+**Linux and macOS, too** to build for Linux (x64) and macOS (Apple Silicon) as well. If anything
+fails, there is no release. The files are then under **Releases**.
 
-**How it gets to everyone:** friends can't see this private repository, so the Nerve server
-hands out new versions.
+**How it gets to everyone:** the Nerve server hands out new versions, so apps only talk to their
+own server and never get one that doesn't fit it.
 
-1. On GitHub, create a [fine-grained token](https://github.com/settings/personal-access-tokens/new)
-   for this repository only, with the permission **Contents: Read-only**.
-2. Start the server with it in the environment variable `NERVE_GITHUB_TOKEN`. It looks for a new
-   release every 10 minutes. (Without a token: copy `update.json` and the `nerve-….gz` files of a
-   release into the folder `updates` in the data directory.)
-3. Running apps download the new version in the background and show **Nerve 0.3.0 is ready ·
+1. The server looks for a new release every 10 minutes. (A private repository needs a
+   [fine-grained token](https://github.com/settings/personal-access-tokens/new) with the
+   permission **Contents: Read-only** in `NERVE_GITHUB_TOKEN`. A server without internet: copy
+   `update.json` and the `nerve-….gz` files of a release into the folder `updates` in the data
+   directory. To look nowhere, set `NERVE_GITHUB_REPO` to nothing.)
+2. Running apps download the new version in the background and show **Nerve 0.3.0 is ready ·
    Restart** above your name. Whoever doesn't click gets it with the next start.
 
 The first version that can do this has to be installed by hand, once. So does the server, always:

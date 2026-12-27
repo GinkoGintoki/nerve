@@ -54,6 +54,17 @@ struct Pretended {
     latest: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Files that were downloaded.
     fetched: Arc<Mutex<Vec<String>>>,
+    /// Anyone may see it, and nobody shows a token.
+    public: bool,
+}
+
+impl Pretended {
+    fn lets_in(&self, headers: &HeaderMap) -> bool {
+        match headers.get("authorization") {
+            Some(token) => !self.public && token == "Bearer right",
+            None => self.public,
+        }
+    }
 }
 
 async fn serve(router: Router) -> String {
@@ -63,11 +74,11 @@ async fn serve(router: Router) -> String {
     format!("http://{addr}")
 }
 
-/// GitHub's two sides: the API, which wants the token, and where it sends you
-/// for the files, which must not get it.
-async fn pretend() -> Pretended {
+/// GitHub's two sides: the API, which wants the token of a private repository,
+/// and where it sends you for the files, which must not get it.
+async fn pretend(public: bool) -> Pretended {
     async fn latest(State(github): State<Pretended>, headers: HeaderMap) -> Response {
-        if headers.get("authorization").unwrap() != "Bearer right" {
+        if !github.lets_in(&headers) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let Some(folder) = github.latest.lock().unwrap().clone() else {
@@ -83,7 +94,7 @@ async fn pretend() -> Pretended {
         UrlPath(name): UrlPath<String>,
         headers: HeaderMap,
     ) -> Response {
-        assert_eq!(headers.get("authorization").unwrap(), "Bearer right");
+        assert!(github.lets_in(&headers));
         assert_eq!(headers.get("accept").unwrap(), "application/octet-stream");
         Redirect::temporary(&format!("{}/{name}", github.storage)).into_response()
     }
@@ -100,7 +111,10 @@ async fn pretend() -> Pretended {
         github.fetched.lock().unwrap().push(name);
         content.into_response()
     }
-    let mut github = Pretended::default();
+    let mut github = Pretended {
+        public,
+        ..Pretended::default()
+    };
     let storage = Router::new().route("/{name}", get(stored));
     github.storage = serve(storage.with_state(github.clone())).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -123,8 +137,8 @@ async fn a_release_goes_from_github_to_everyone() {
     let owner = s.owner().await;
     let token = Some(owner.token.as_str());
     let (mut gateway, _) = s.gateway(&owner.token).await;
-    let pretended = pretend().await;
-    let github = GitHub::at(&pretended.api, "me/nerve", " right\n");
+    let pretended = pretend(false).await;
+    let github = GitHub::at(&pretended.api, "me/nerve", Some(" right\n"));
 
     // Nothing yet.
     check(&s.state, Some(&github)).await.unwrap();
@@ -190,8 +204,8 @@ async fn only_what_is_signed_and_fits_is_handed_out() {
     let updates = Updates::of(data.path().join("updates"), key.public(), 1000);
     let s = common::start_with(|state| state.with_updates(updates)).await;
     let owner = s.owner().await;
-    let pretended = pretend().await;
-    let github = GitHub::at(&pretended.api, "me/nerve", "right");
+    let pretended = pretend(false).await;
+    let github = GitHub::at(&pretended.api, "me/nerve", Some("right"));
     let offer = async |folder: &Path| {
         *pretended.latest.lock().unwrap() = Some(folder.to_owned());
         let result = check(&s.state, Some(&github)).await;
@@ -218,12 +232,32 @@ async fn only_what_is_signed_and_fits_is_handed_out() {
     std::fs::write(&file, packed).unwrap();
     assert!(offer(damaged.path()).await.contains("damaged"));
 
-    let wrong = GitHub::at(&pretended.api, "me/nerve", "wrong");
+    let wrong = GitHub::at(&pretended.api, "me/nerve", Some("wrong"));
     let why = check(&s.state, Some(&wrong)).await.unwrap_err();
     assert!(
         why.to_string().contains("doesn't accept the token"),
         "{why:#}"
     );
+}
+
+#[tokio::test]
+async fn a_public_repository_needs_no_token() {
+    let key = SecretKey::new().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let updates = Updates::of(data.path().join("updates"), key.public(), 1000);
+    let s = common::start_with(|state| state.with_updates(updates)).await;
+    let owner = s.owner().await;
+    let pretended = pretend(true).await;
+    let release = release(&key, "0.2.0", PROTOCOL_VERSION);
+    *pretended.latest.lock().unwrap() = Some(release.path().to_owned());
+
+    // An empty one is what an unset variable in a script gives.
+    for token in [None, Some(""), Some(" \n")] {
+        let github = GitHub::at(&pretended.api, "me/nerve", token);
+        check(&s.state, Some(&github)).await.unwrap();
+    }
+    let path = "/api/updates/0.2.0/windows-x64";
+    assert_eq!(s.download(path, &owner.token).await.0, 200);
 }
 
 #[tokio::test]

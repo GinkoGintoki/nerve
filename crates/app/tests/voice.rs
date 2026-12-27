@@ -784,7 +784,14 @@ async fn a_shared_screen_reaches_exactly_its_viewers() {
     let asked = Instant::now();
     let bob_sees = bob.watch(ana_id);
     let cat_sees = Seen::follow(cat.call.as_ref().unwrap().0.pictures());
+    // The software encoder pays for the large first picture by leaving out
+    // up to about a second of the next ones (GitHub's machine: 15 to 23 fps
+    // from 1.5 to 3.5 s in 3 of 7 runs). So the start is measured apart from
+    // what comes after it.
     run(&mut [&mut ana, &mut bob, &mut cat], MS(1500)).await;
+    let from = Instant::now();
+    run(&mut [&mut ana, &mut bob, &mut cat], MS(2000)).await;
+    let starting = bob_sees.fps(from);
     let from = Instant::now();
     run(&mut [&mut ana, &mut bob, &mut cat], MS(2000)).await;
 
@@ -792,10 +799,12 @@ async fn a_shared_screen_reaches_exactly_its_viewers() {
     let fps = bob_sees.fps(from);
     let (median, p95) = bob_sees.delays_ms();
     println!(
-        "first picture {} ms after asking; {fps:.1} fps; delay {median} ms (95%: {p95} ms)",
+        "first picture {} ms after asking; {starting:.1}, then {fps:.1} fps; \
+         delay {median} ms (95%: {p95} ms)",
         first.as_millis()
     );
     assert!(first < MS(1500), "first picture took {first:?}");
+    assert!(starting >= 10.0, "only {starting} fps at the start");
     assert!(fps >= expected_fps(), "only {fps} fps");
     assert_eq!(bob_sees.sizes(), [SCREEN], "full size throughout");
     assert!(median < 150, "delay {median} ms");

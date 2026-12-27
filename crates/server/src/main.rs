@@ -20,14 +20,15 @@ struct Args {
     #[arg(long, env = "NERVE_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
 
-    /// Lets the server fetch new versions of the app from GitHub and hand
-    /// them out. A fine-grained token that may read the repository's contents.
-    #[arg(long, env = "NERVE_GITHUB_TOKEN", hide_env_values = true)]
-    github_token: Option<String>,
-
-    /// Where on GitHub they are.
+    /// Where on GitHub the server looks for new versions of the app, to hand
+    /// them out. Nowhere if this is empty.
     #[arg(long, env = "NERVE_GITHUB_REPO", default_value = "GinkoGintoki/nerve")]
     github_repo: String,
+
+    /// Only for a private repository: a fine-grained token that may read its
+    /// contents.
+    #[arg(long, env = "NERVE_GITHUB_TOKEN", hide_env_values = true)]
+    github_token: Option<String>,
 
     /// How much of the connection new versions of the app may take while they
     /// go out, for everyone together, in Mbit/s.
@@ -69,10 +70,10 @@ async fn main() -> anyhow::Result<()> {
     let folder = args.data_dir.join("updates");
     let updates = Updates::of(folder, PublicKey::of_releases(), args.update_mbit);
     let state = AppState::new(db).with_updates(updates);
-    let token = args.github_token.filter(|token| !token.trim().is_empty());
-    let github = token.map(|token| GitHub::new(&args.github_repo, &token));
+    let github = (!args.github_repo.trim().is_empty())
+        .then(|| GitHub::new(&args.github_repo, args.github_token.as_deref()));
     if github.is_none() {
-        tracing::info!("NERVE_GITHUB_TOKEN isn't set: not looking for new versions on GitHub");
+        tracing::info!("NERVE_GITHUB_REPO is empty: not looking for new versions on GitHub");
     }
     tokio::spawn(updates::keep_checking(state.clone(), github));
 

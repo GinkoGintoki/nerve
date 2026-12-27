@@ -1,9 +1,9 @@
-//! Hands out new versions of the app, so that friends need no access to
-//! GitHub: the code there is private.
+//! Hands out new versions of the app, so that apps only ever talk to their
+//! own server, and never get one that doesn't fit it.
 //!
 //! What to hand out lies in the folder `updates` of the data directory:
-//! `update.json` and the files it names. With a GitHub token the server
-//! fetches the latest release by itself; without one, the owner can copy the
+//! `update.json` and the files it names. The server fetches the latest
+//! release from GitHub by itself; where it can't, the owner can copy the
 //! files of a release there.
 
 use std::collections::HashMap;
@@ -196,16 +196,17 @@ pub struct GitHub {
     http: ureq::Agent,
     api: String,
     repository: String,
-    token: String,
+    token: Option<String>,
 }
 
 impl GitHub {
-    /// `repository` as "owner/name". The token needs to read its contents.
-    pub fn new(repository: &str, token: &str) -> Self {
+    /// `repository` as "owner/name". Only a private one needs a token, which
+    /// must be allowed to read its contents.
+    pub fn new(repository: &str, token: Option<&str>) -> Self {
         Self::at("https://api.github.com", repository, token)
     }
 
-    pub fn at(api: &str, repository: &str, token: &str) -> Self {
+    pub fn at(api: &str, repository: &str, token: Option<&str>) -> Self {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = ureq::tls::TlsConfig::builder()
             .unversioned_rustls_crypto_provider(provider)
@@ -223,26 +224,30 @@ impl GitHub {
         Self {
             http,
             api: api.into(),
-            repository: repository.into(),
-            token: token.trim().into(),
+            repository: repository.trim().into(),
+            token: token
+                .map(|token| token.trim().to_owned())
+                .filter(|token| !token.is_empty()),
         }
     }
 
     fn get(&self, url: &str, accept: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let mut reply = self
-            .http
-            .get(url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", accept)
-            .call()
-            .context("asking GitHub")?;
+        let mut request = self.http.get(url).header("Accept", accept);
+        if let Some(token) = &self.token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let mut reply = request.call().context("asking GitHub")?;
         match reply.status().as_u16() {
             200 => {
                 let body = reply.body_mut().with_config().limit(LARGEST);
                 Ok(Some(body.read_to_vec().context("reading from GitHub")?))
             }
             404 => Ok(None),
-            401 | 403 => bail!("GitHub doesn't accept the token (it may have expired)"),
+            401 | 403 if self.token.is_some() => {
+                bail!("GitHub doesn't accept the token (it may have expired)")
+            }
+            // Without a token, it answers 60 questions an hour per address.
+            403 | 429 => bail!("GitHub wants to be asked less often"),
             status => bail!("GitHub answered with {status}"),
         }
     }
@@ -260,7 +265,7 @@ impl GitHub {
         }
         let url = format!("{}/repos/{}/releases/latest", self.api, self.repository);
         let Some(latest) = self.get(&url, "application/vnd.github+json")? else {
-            // Also what a token gets that may not see the repository.
+            // Also what one gets who may not see the repository.
             tracing::debug!("no release of {} on GitHub", self.repository);
             return Ok(HashMap::new());
         };

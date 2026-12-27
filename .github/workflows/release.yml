@@ -2,6 +2,9 @@
 # first (ci.yml); if one fails, there is no release. The Nerve server fetches
 # the release by itself, and the apps update themselves from there.
 #
+# For Windows only, unless "Linux and macOS, too" is ticked (the checks run on
+# Linux either way). Apps on a system that a release leaves out stay as they are.
+#
 # A tag like v0.2.0 does the same. One like v0.2.0-test.1 makes a test version,
 # which no server hands out.
 
@@ -14,6 +17,11 @@ on:
         description: Version, like 0.2.0. Leave it empty for the next one
         required: false
         type: string
+      all_systems:
+        description: Linux and macOS, too
+        required: false
+        default: false
+        type: boolean
   push:
     tags: ["v*"]
 
@@ -52,6 +60,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       version: ${{ needs.version.outputs.version }}
+      systems: ${{ !inputs.all_systems && '["windows-x64"]' || '' }}
 
   publish:
     name: Publish
@@ -69,11 +78,7 @@ jobs:
           toolchain: "1.92.0"
       - uses: actions/download-artifact@v4
         with:
-          pattern: nerve-app-*
-          path: built
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: nerve-server-*
+          pattern: nerve-{app,server}-*
           path: built
       - name: Build the packer
         run: cargo build --release -p nerve-update --bin sign-release
@@ -81,31 +86,11 @@ jobs:
         env:
           NERVE_UPDATE_KEY: ${{ secrets.NERVE_UPDATE_KEY }}
         run: |
-          mkdir release linux macos
-          tar xzf built/nerve-app-linux-x64/nerve-linux-x64.tar.gz -C linux
-          tar xzf built/nerve-app-macos-arm64/nerve-macos-arm64.tar.gz -C macos
-          # For the server to hand out.
-          ./target/release/sign-release pack "$VERSION" release \
-            windows-x64=built/nerve-app-windows-x64/nerve.exe \
-            linux-x64=linux/nerve macos-arm64=macos/nerve
-          # For people.
-          cp built/nerve-app-windows-x64/nerve.exe release/nerve-windows-x64.exe
-          cp built/nerve-server-windows-x64/nerve-server.exe release/nerve-server-windows-x64.exe
-          cp built/nerve-{app,server}-{linux-x64,macos-arm64}/*.tar.gz release/
-          ls -l release
+          .github/pack-release.sh "$VERSION" built release ./target/release/sign-release
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat > notes.md <<END
-          | | App | Server |
-          |---|---|---|
-          | Windows | \`nerve-windows-x64.exe\` | \`nerve-server-windows-x64.exe\` |
-          | Linux | \`nerve-linux-x64.tar.gz\` | \`nerve-server-linux-x64.tar.gz\` |
-          | macOS (Apple Silicon) | \`nerve-macos-arm64.tar.gz\` | \`nerve-server-macos-arm64.tar.gz\` |
-
-          The other files are for servers that hand out updates.
-          END
           test=(); case "$VERSION" in *-*) test=(--prerelease);; esac
           # Not visible before all files are there.
           gh release create "v$VERSION" release/* --draft --target "$GITHUB_SHA" \

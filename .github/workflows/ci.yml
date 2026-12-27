@@ -19,6 +19,10 @@ on:
         description: The version that is released, like 0.2.0
         required: true
         type: string
+      systems:
+        description: What to build for, as a JSON list. All if empty
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -114,11 +118,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: windows-x64, os: windows-2022, exe: ".exe" }
-          - { name: linux-x64, os: ubuntu-24.04, exe: "" }
-          - { name: macos-arm64, os: macos-latest, exe: "" }
-    runs-on: ${{ matrix.os }}
+        name: ${{ fromJSON(inputs.systems || '["windows-x64", "linux-x64", "macos-arm64"]') }}
+    runs-on: >-
+      ${{ matrix.name == 'windows-x64' && 'windows-2022' ||
+      matrix.name == 'linux-x64' && 'ubuntu-24.04' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux libraries
