@@ -1,10 +1,9 @@
-# Checks on every pull request (Linux only: cheap), plus downloadable builds
+# Checks on every pull request (Linux only: quicker), plus downloadable builds
 # of the app and server for Windows, Linux and macOS when started by hand
 # (Actions → CI → Run workflow), for a release (release.yml), or for a pull
 # request carrying the label "build".
 #
-# The repository is private, so Actions minutes are limited and macOS
-# minutes count 10×; that's why full builds don't run on every push.
+# Full builds take long, so they don't run on every push.
 
 name: CI
 
