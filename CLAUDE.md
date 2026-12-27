@@ -58,7 +58,6 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   app on the same computer must listen on 0.0.0.0 there, or voice never connects.
 - Don't build Nerve in the owner's local Docker: other containers share its small disk, and our
   builds have filled it before. Use GitHub Actions for Linux, or ask first.
-- reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
   Never capture the whole screen. macOS doesn't draw hidden windows or a locked screen: the picture
@@ -66,6 +65,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   and fake sound devices can be looked at without disturbing the owner. Build it in its own folder
   *and* target folder, without `--example` (that turns on GPUI's `test-support`).
 - Watching 1440p60 costs the app 34% of one core and 95 MB on an M1 Pro, drawn at 60 fps.
+
+## Encryption (crates/tls, server `tls.rs`, app `client.rs`)
+- No domain, no authority: the server makes its own certificate (`identity.pem` in the data folder)
+  and apps recognize it by `Identity`, 120 bits of its SHA-256. Invites carry it after the code
+  (`code-abcd-…`); the server ignores that part. Never make a new certificate for a damaged one.
+- With an identity the app accepts that certificate and nothing else. Without one it accepts what a
+  browser would, or fails with `Refused::Unknown` *before* anything is sent; only a person may
+  answer that (`LoginView::trust`). Never retry with the identity that was just seen.
+- One port for both: the first byte tells TLS from HTTP. Plain HTTP is for this computer only
+  (tests, examples, a web server in front). `normalize_server` makes everything else `https://`,
+  also what older versions saved. To test encryption on one computer, write `https://127.0.0.1:…`.
+- rustls has two providers built in here (aws-lc-rs and ring, through GPUI). Always pass
+  `nerve_tls::provider()`: `ClientConfig::builder()` and the like panic.
+- The tests in `crates/app/tests/encryption.rs` listen in on a connection, and try impostors.
 
 ## Voice (crates/voice, crates/server/src/voice)
 - Server: str0m in RTP mode, ICE-lite, one UDP socket on the HTTP port number. Opus packets are

@@ -63,6 +63,7 @@ async fn info(State(state): State<AppState>) -> Result<Json<ServerInfo>, Error> 
         name: state.server_name().await?,
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
+        identity: state.certificate.map(|c| c.identity().to_string()),
     }))
 }
 

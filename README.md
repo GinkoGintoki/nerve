@@ -24,11 +24,31 @@ cargo run --release -p nerve-server -- --listen 0.0.0.0:8080 --data-dir ./data
 On first start, while no accounts exist, the log prints a single-use **owner invite code**.
 Sign up with it first; that account becomes the owner and can create invites for friends.
 
-Everything the server stores lives in `--data-dir` (`nerve.db` plus uploads), so backing
-up that folder backs up the whole server. Logging is controlled by `NERVE_LOG`
+Everything the server stores lives in `--data-dir` (`nerve.db`, `identity.pem` and uploads), so
+backing up that folder backs up the whole server. Keep the backup private. Logging is controlled by `NERVE_LOG`
 (e.g. `NERVE_LOG=debug`).
 
 **Open the same port number twice in firewalls and routers: TCP for the app, UDP for voice.**
+
+### Encryption
+
+Everything between the app and the server is encrypted, without a domain name and without
+anything to set up. Voice and streams have WebRTC's own encryption.
+
+- At its first start, the server makes a certificate for itself, `identity.pem`. Its fingerprint
+  is the server's **identity**, like `abcd-efgh-ijkl-mnop-qrst-uvwx`. The log shows it at every start.
+- **Invites end with the identity**, so a friend's app knows the right server from the start. If
+  another one answers, it gets nothing: no password, no invite.
+- **Signing in on a new computer** without an invite, the app shows the identity and asks. It's the
+  right one if your invites end in the same letters.
+- If `identity.pem` gets lost, the server gets a new identity, and everyone's app warns and asks.
+- Plain HTTP only works on the server's own computer. Elsewhere an app from before encryption is
+  told that it needs a newer version, so **update the server and the apps together**. After
+  that, everyone signs in once more.
+
+With a domain name, a web server such as Caddy can stand in front of Nerve, on the same computer,
+with a certificate from an authority. Apps then accept it without asking. Create invites at that
+address. Voice doesn't go through it: open Nerve's own port for UDP, at the same address.
 
 ## Run the app
 
@@ -37,7 +57,7 @@ cargo run --release -p nerve-app
 ```
 
 Enter the server address (e.g. `127.0.0.1:7878`), then either sign in or pick
-**Join with invite** and use an invite code. The app remembers the sign-in
+**Join with invite** and paste the whole invite code. The app remembers the sign-in
 (macOS: `~/Library/Application Support/Nerve/session.json`). To run a second,
 separately signed-in copy on the same computer, give it its own folder:
 `NERVE_CONFIG_DIR=/tmp/nerve-2 cargo run --release -p nerve-app`.

@@ -190,7 +190,8 @@ impl NerveApp {
         let saved = saved_session(cx);
         let resume = saved.as_ref().and_then(|s| {
             let token = s.token.clone()?;
-            Some(Api::new(&s.server).ok()?.with_token(token))
+            let api = Api::known(&s.server, s.identity.clone()).ok()?;
+            Some(api.with_token(token))
         });
         match resume {
             // Signed in before: go straight to chat; it returns to the

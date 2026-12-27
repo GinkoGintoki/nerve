@@ -242,6 +242,16 @@ impl ChatView {
                 });
                 return;
             }
+            GatewayUpdate::Unknown(_) => {
+                // Usually the first start of a version that encrypts. The
+                // saved token stays: it wasn't refused, and wasn't sent.
+                self.voice.forget_call();
+                self.gateway = None;
+                cx.emit(ChatEvent::SignedOut {
+                    notice: Some("Connections are encrypted now. Please sign in once more.".into()),
+                });
+                return;
+            }
             GatewayUpdate::Event(event) => match self.apply_event(*event, cx) {
                 Change::Everything => {
                     self.connection = Connection::Online;
@@ -443,16 +453,15 @@ impl ChatView {
 
     fn create_invite(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
-        let request = on_tokio(cx, async move { api.create_invite().await });
+        let request = on_tokio(cx, async move { api.invite_text().await });
         cx.spawn(async move |this, cx| {
             let result = request.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(invite) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(invite.code.clone()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(invite.clone()));
                     this.notify(
                         Notification::success(format!(
-                            "Invite code {} copied. It works once, for 7 days.",
-                            invite.code
+                            "Invite code {invite} copied. It works once, for 7 days."
                         )),
                         cx,
                     );
@@ -529,6 +538,7 @@ impl ChatView {
                     server: self.api.base().to_owned(),
                     username: me.username.clone(),
                     token: None,
+                    identity: self.api.identity().cloned(),
                 },
             );
         }
