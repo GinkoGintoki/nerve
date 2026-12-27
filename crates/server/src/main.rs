@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::Parser;
 use nerve_server::updates::{self, GitHub, Updates};
-use nerve_server::{AppState, db::Db};
+use nerve_server::{AppState, db::Db, tls::Certificate};
 use nerve_update::PublicKey;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -16,7 +16,8 @@ struct Args {
     #[arg(long, env = "NERVE_LISTEN", default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
 
-    /// Directory holding nerve.db and uploaded files. Back this up.
+    /// Directory holding nerve.db, uploaded files and what apps recognize this
+    /// server by (identity.pem, which is secret). Back this up.
     #[arg(long, env = "NERVE_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
 
@@ -49,6 +50,8 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&args.data_dir)
         .with_context(|| format!("creating data dir {}", args.data_dir.display()))?;
     let db = Db::open(&args.data_dir.join("nerve.db"))?;
+    let certificate = Certificate::of(&args.data_dir)?;
+    let identity = certificate.identity().clone();
 
     let listener = TcpListener::bind(args.listen)
         .await
@@ -57,19 +60,23 @@ async fn main() -> anyhow::Result<()> {
         version = nerve_update::VERSION,
         addr = %listener.local_addr()?,
         data_dir = %args.data_dir.display(),
+        %identity,
         "nerve-server listening"
     );
 
     if let Some(code) = nerve_server::owner_invite_if_needed(&db).await? {
+        let invite = nerve_tls::invite_text(&code, Some(&identity));
         tracing::warn!(
-            "no accounts yet: create the owner account with invite code {code} \
+            "no accounts yet: create the owner account with invite code {invite} \
              (single use; a new one is printed on each start until someone signs up)"
         );
     }
 
     let folder = args.data_dir.join("updates");
     let updates = Updates::of(folder, PublicKey::of_releases(), args.update_mbit);
-    let state = AppState::new(db).with_updates(updates);
+    let state = AppState::new(db)
+        .with_certificate(certificate)
+        .with_updates(updates);
     let github = (!args.github_repo.trim().is_empty())
         .then(|| GitHub::new(&args.github_repo, args.github_token.as_deref()));
     if github.is_none() {

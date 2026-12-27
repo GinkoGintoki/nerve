@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use nerve_tls::Identity;
 use nerve_voice::VoiceSettings;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,10 @@ pub struct SavedSession {
     /// Absent after logging out: the server and name are remembered for
     /// the sign-in form, but nothing signs in automatically.
     pub token: Option<String>,
+    /// Who the server has to be. Absent if it has a certificate from an
+    /// authority, is on this computer, or was saved by an older version.
+    #[serde(default)]
+    pub identity: Option<Identity>,
 }
 
 pub fn default_dir() -> Option<PathBuf> {
@@ -81,7 +86,9 @@ mod tests {
             server: "http://127.0.0.1:7878".into(),
             username: "ana".into(),
             token: Some("secret".into()),
+            identity: "abcd-efgh-ijkl-mnop-qrst-uvwx".parse().ok(),
         };
+        assert!(session.identity.is_some());
         save(dir.path(), &session).unwrap();
         assert_eq!(load(dir.path()), Some(session));
         #[cfg(unix)]
@@ -93,6 +100,16 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_sign_in_from_an_older_version_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = r#"{"server":"http://192.168.10.3:7878","username":"ana","token":"t"}"#;
+        std::fs::write(dir.path().join("session.json"), old).unwrap();
+        let session = load(dir.path()).unwrap();
+        assert_eq!(session.username, "ana");
+        assert_eq!(session.identity, None);
     }
 
     #[test]

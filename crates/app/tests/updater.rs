@@ -9,7 +9,7 @@ use nerve_server::updates::{Updates, check};
 use nerve_server::{AppState, db::Db};
 use nerve_update::{Program, SecretKey, VERSION, Version, pack};
 
-const NEW: &str = env!("CARGO_BIN_EXE_stand-in");
+const NEW: &str = env!("CARGO_BIN_EXE_stand-in-app");
 
 struct Place {
     /// What the server hands out.

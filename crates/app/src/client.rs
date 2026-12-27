@@ -1,9 +1,11 @@
 //! Talking to a Nerve server: the HTTP API and the live gateway.
 //!
 //! Everything here runs on Tokio and knows nothing about the UI, so it is
-//! tested directly against a real server (tests/client.rs).
+//! tested directly against a real server (tests/client.rs, tests/encryption.rs).
 
 use std::fmt;
+use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -12,9 +14,15 @@ use nerve_proto::{
     CreateInviteRequest, CreateMessageRequest, Invite, InvitePreview, LoginRequest, Message,
     MessageId, RegisterRequest, ServerEvent, ServerInfo, SignedRelease, User, UserId, close_code,
 };
+use nerve_tls::rustls::ClientConfig;
+use nerve_tls::rustls::pki_types::ServerName;
+use nerve_tls::{Identity, Refused};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
@@ -31,6 +39,8 @@ pub enum ClientError {
     Network(String),
     /// The address typed in isn't usable.
     BadAddress(String),
+    /// Something answered, but not (surely) the right server. It got nothing.
+    Refused(Refused),
 }
 
 impl fmt::Display for ClientError {
@@ -39,6 +49,7 @@ impl fmt::Display for ClientError {
             ClientError::Api { message, .. } => f.write_str(message),
             ClientError::Network(detail) => write!(f, "can't reach the server ({detail})"),
             ClientError::BadAddress(detail) => f.write_str(detail),
+            ClientError::Refused(why) => why.fmt(f),
         }
     }
 }
@@ -55,30 +66,46 @@ impl ClientError {
 }
 
 /// Turn what someone typed ("myhost:7878", "http://1.2.3.4:7878/") into a
-/// base URL like `http://myhost:7878`.
+/// base URL like `https://myhost:7878`. Everything is encrypted, whatever was
+/// typed or saved by an older version, unless it stays on this computer.
 pub fn normalize_server(input: &str) -> Result<String, ClientError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(ClientError::BadAddress("enter the server address".into()));
     }
-    let (scheme, rest) = match trimmed.split_once("://") {
-        Some(("http", rest)) => ("http", rest),
-        Some(("https", rest)) => ("https", rest),
+    let (encrypted, rest) = match trimmed.split_once("://") {
+        Some(("http", rest)) => (false, rest),
+        Some(("https", rest)) => (true, rest),
         Some(_) => {
             return Err(ClientError::BadAddress(
                 "the address must start with http:// or https://".into(),
             ));
         }
-        None => ("http", trimmed),
+        None => (false, trimmed),
     };
     // Drop any path; the API lives at /api.
     let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() || host.contains(char::is_whitespace) {
+    // `127.0.0.1:x@nerve.example` would be nerve.example, not this computer.
+    if host.is_empty() || host.contains(|c: char| c.is_whitespace() || c == '@') {
         return Err(ClientError::BadAddress(
             "that doesn't look like an address".into(),
         ));
     }
+    let name = host_name(host);
+    let here = name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse()
+            .is_ok_and(|ip: IpAddr| ip.to_canonical().is_loopback());
+    let scheme = if here && !encrypted { "http" } else { "https" };
     Ok(format!("{scheme}://{host}"))
+}
+
+/// A name or IP address without brackets or port.
+fn host_name(host: &str) -> &str {
+    match host.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        Some((ipv6, _)) => ipv6,
+        None => host.split(':').next().unwrap_or(host),
+    }
 }
 
 /// HTTP API client. Cheap to clone.
@@ -87,6 +114,8 @@ pub struct Api {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
+    identity: Option<Identity>,
+    tls: Arc<ClientConfig>,
 }
 
 impl fmt::Debug for Api {
@@ -106,16 +135,30 @@ pub enum Page {
 pub const PAGE_SIZE: u32 = 50;
 
 impl Api {
+    /// For a server that this computer doesn't know: only one with a
+    /// certificate from an authority will do, or one on this computer.
     pub fn new(server: &str) -> Result<Self, ClientError> {
+        Self::known(server, None)
+    }
+
+    /// For the server with this identity and no other.
+    pub fn known(server: &str, identity: Option<Identity>) -> Result<Self, ClientError> {
+        let base = normalize_server(server)?;
+        let tls = nerve_tls::client_config(identity.clone());
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
+            .tls_backend_preconfigured(ClientConfig::clone(&tls))
+            // The API never sends anyone elsewhere.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ClientError::Network(e.to_string()))?;
         Ok(Self {
             http,
-            base: normalize_server(server)?,
+            base,
             token: None,
+            identity,
+            tls,
         })
     }
 
@@ -128,27 +171,30 @@ impl Api {
         &self.base
     }
 
+    /// Who the server has to be, if that was said.
+    pub fn identity(&self) -> Option<&Identity> {
+        self.identity.as_ref()
+    }
+
     /// The server's name or IP address alone, without brackets or port.
     pub fn host(&self) -> &str {
-        let rest = self.base.split_once("://").map_or("", |(_, rest)| rest);
-        match rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
-            Some((ipv6, _)) => ipv6,
-            None => rest.split(':').next().unwrap_or(rest),
-        }
+        host_name(self.base.split_once("://").map_or("", |(_, rest)| rest))
     }
 
     pub fn token(&self) -> Option<&str> {
         self.token.as_deref()
     }
 
-    /// The gateway address for this server (`ws://…/api/gateway`).
-    pub fn gateway_url(&self) -> String {
-        let ws = if let Some(rest) = self.base.strip_prefix("https://") {
-            format!("wss://{rest}")
-        } else {
-            format!("ws://{}", self.base.trim_start_matches("http://"))
+    /// The gateway address for this server (`wss://…/api/gateway`).
+    pub fn gateway_url(&self) -> GatewayUrl {
+        let (tls, host) = match self.base.strip_prefix("https://") {
+            Some(host) => (Some(self.tls.clone()), host),
+            None => (None, self.base.trim_start_matches("http://")),
         };
-        format!("{ws}/api/gateway")
+        GatewayUrl {
+            host: host.to_owned(),
+            tls,
+        }
     }
 
     async fn call<T: DeserializeOwned>(
@@ -183,15 +229,9 @@ impl Api {
 
     /// The whole body of a good reply.
     async fn reply(request: reqwest::RequestBuilder) -> Result<Vec<u8>, ClientError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ClientError::Network(short_error(&e)))?;
+        let response = request.send().await.map_err(failed)?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| ClientError::Network(short_error(&e)))?;
+        let bytes = response.bytes().await.map_err(failed)?;
         if status.is_success() {
             Ok(bytes.into())
         } else {
@@ -296,6 +336,22 @@ impl Api {
             .await
     }
 
+    /// A new invite as it goes to a friend, whose app will know the server by it.
+    pub async fn invite_text(&self) -> Result<String, ClientError> {
+        let identity = match &self.identity {
+            Some(identity) => Some(identity.clone()),
+            // Nobody is in between on this computer: the server may say it.
+            None if self.base.starts_with("http://") => {
+                let said = self.info().await?.identity;
+                said.and_then(|identity| identity.parse().ok())
+            }
+            // Friends' apps will trust the same authority as this one.
+            None => None,
+        };
+        let invite = self.create_invite().await?;
+        Ok(nerve_tls::invite_text(&invite.code, identity.as_ref()))
+    }
+
     pub async fn messages(
         &self,
         channel: ChannelId,
@@ -376,13 +432,12 @@ impl Api {
         size: u64,
     ) -> Result<Vec<u8>, ClientError> {
         const STALLED: Duration = Duration::from_secs(60);
-        let network = |e: reqwest::Error| ClientError::Network(short_error(&e));
         let url = format!("{}/api/updates/{version}/{platform}", self.base);
         let mut request = self.http.get(url).timeout(Duration::from_secs(2 * 3600));
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        let mut reply = request.send().await.map_err(network)?;
+        let mut reply = request.send().await.map_err(failed)?;
         if !reply.status().is_success() {
             let status = reply.status();
             return Err(ClientError::Network(format!("HTTP {status}")));
@@ -392,7 +447,7 @@ impl Api {
             let piece = tokio::time::timeout(STALLED, reply.chunk())
                 .await
                 .map_err(|_| ClientError::Network("the download stalled".into()))?;
-            let Some(piece) = piece.map_err(network)? else {
+            let Some(piece) = piece.map_err(failed)? else {
                 return Ok(content);
             };
             content.extend_from_slice(&piece);
@@ -400,6 +455,13 @@ impl Api {
                 return Err(ClientError::Network("more than was announced".into()));
             }
         }
+    }
+}
+
+fn failed(e: reqwest::Error) -> ClientError {
+    match nerve_tls::refused(&e) {
+        Some(why) => ClientError::Refused(why),
+        None => ClientError::Network(short_error(&e)),
     }
 }
 
@@ -436,6 +498,48 @@ pub enum GatewayUpdate {
     /// The session is no longer valid (logged out elsewhere or expired).
     /// The gateway stops; sign in again.
     Unauthorized,
+    /// This computer doesn't know the server (yet). The gateway stops; a
+    /// person has to decide while signing in.
+    Unknown(Identity),
+}
+
+/// Where the gateway is, and how to know that it's the right one.
+#[derive(Clone)]
+pub struct GatewayUrl {
+    /// With the port, if it isn't the usual one.
+    host: String,
+    /// `None` if nothing is encrypted.
+    tls: Option<Arc<ClientConfig>>,
+}
+
+impl fmt::Display for GatewayUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.tls.is_some() { "wss" } else { "ws" };
+        write!(f, "{scheme}://{}/api/gateway", self.host)
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+
+impl GatewayUrl {
+    async fn connect(&self) -> std::io::Result<Box<dyn Stream>> {
+        let name = host_name(&self.host);
+        let has_port = self.host.len() > name.len() && !self.host.ends_with(']');
+        let stream = if has_port {
+            TcpStream::connect(&self.host).await?
+        } else {
+            let usual = if self.tls.is_some() { 443 } else { 80 };
+            TcpStream::connect((name, usual)).await?
+        };
+        stream.set_nodelay(true)?;
+        let Some(tls) = &self.tls else {
+            return Ok(Box::new(stream));
+        };
+        let name = ServerName::try_from(name.to_owned()).map_err(std::io::Error::other)?;
+        let stream = TlsConnector::from(tls.clone()).connect(name, stream);
+        Ok(Box::new(stream.await?))
+    }
 }
 
 /// Handle to a running gateway connection. Dropping it closes the connection.
@@ -448,7 +552,7 @@ impl Gateway {
     /// with backoff until the handle is dropped or the session is rejected.
     pub fn spawn(
         runtime: &tokio::runtime::Handle,
-        url: String,
+        url: GatewayUrl,
         token: String,
     ) -> (Gateway, mpsc::UnboundedReceiver<GatewayUpdate>) {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -471,11 +575,12 @@ enum SessionEnd {
     /// The app dropped its handle; stop quietly.
     Closed,
     Unauthorized,
+    Unknown(Identity),
     Lost(String),
 }
 
 async fn run_gateway(
-    url: String,
+    url: GatewayUrl,
     token: String,
     mut outgoing: mpsc::UnboundedReceiver<ClientEvent>,
     updates: mpsc::UnboundedSender<GatewayUpdate>,
@@ -491,6 +596,10 @@ async fn run_gateway(
             SessionEnd::Closed => return,
             SessionEnd::Unauthorized => {
                 let _ = updates.send(GatewayUpdate::Unauthorized);
+                return;
+            }
+            SessionEnd::Unknown(identity) => {
+                let _ = updates.send(GatewayUpdate::Unknown(identity));
                 return;
             }
             SessionEnd::Lost(reason) => reason,
@@ -511,19 +620,28 @@ async fn run_gateway(
 }
 
 async fn session(
-    url: &str,
+    url: &GatewayUrl,
     token: &str,
     outgoing: &mut mpsc::UnboundedReceiver<ClientEvent>,
     updates: &mpsc::UnboundedSender<GatewayUpdate>,
     attempt: &mut u32,
 ) -> SessionEnd {
-    let connect = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(url),
-    );
-    let mut socket = match connect.await {
+    let connect = async {
+        let stream = url.connect().await.map_err(|e| {
+            match nerve_tls::refused(&e) {
+                Some(Refused::Unknown(identity)) => SessionEnd::Unknown(identity),
+                // Such as a hotel's Wi-Fi that wants a sign-in first: it may pass.
+                Some(why) => SessionEnd::Lost(why.to_string()),
+                None => SessionEnd::Lost(e.to_string()),
+            }
+        })?;
+        tokio_tungstenite::client_async(url.to_string(), stream)
+            .await
+            .map_err(|e| SessionEnd::Lost(e.to_string()))
+    };
+    let mut socket = match tokio::time::timeout(Duration::from_secs(10), connect).await {
         Ok(Ok((socket, _))) => socket,
-        Ok(Err(e)) => return SessionEnd::Lost(e.to_string()),
+        Ok(Err(end)) => return end,
         Err(_) => return SessionEnd::Lost("connection timed out".into()),
     };
     let identify = ClientEvent::Identify {
@@ -588,11 +706,7 @@ mod tests {
     #[test]
     fn server_addresses_are_normalized() {
         let ok = |s: &str| normalize_server(s).unwrap();
-        assert_eq!(ok("127.0.0.1:7878"), "http://127.0.0.1:7878");
-        assert_eq!(
-            ok("  http://nerve.example:7878/ "),
-            "http://nerve.example:7878"
-        );
+        assert_eq!(ok("  nerve.example:7878/ "), "https://nerve.example:7878");
         assert_eq!(
             ok("https://nerve.example/some/path"),
             "https://nerve.example"
@@ -603,11 +717,34 @@ mod tests {
     }
 
     #[test]
+    fn everything_is_encrypted_that_leaves_this_computer() {
+        let ok = |s: &str| normalize_server(s).unwrap();
+        // Also what older versions saved.
+        for server in ["192.168.10.3:7878", "nerve.example", "[2001:db8::1]:7878"] {
+            assert_eq!(ok(server), format!("https://{server}"));
+            assert_eq!(ok(&format!("http://{server}")), format!("https://{server}"));
+        }
+        for server in ["127.0.0.1:7878", "localhost:7878", "[::1]:7878"] {
+            assert_eq!(ok(server), format!("http://{server}"));
+            assert_eq!(
+                ok(&format!("https://{server}")),
+                format!("https://{server}")
+            );
+        }
+        // Only looks like this computer.
+        assert_eq!(ok("127.0.0.1.example"), "https://127.0.0.1.example");
+        assert_eq!(ok("localhost.example:80"), "https://localhost.example:80");
+        assert!(normalize_server("http://127.0.0.1:x@nerve.example").is_err());
+    }
+
+    #[test]
     fn gateway_url_follows_the_scheme() {
         let api = Api::new("127.0.0.1:7878").unwrap();
-        assert_eq!(api.gateway_url(), "ws://127.0.0.1:7878/api/gateway");
+        let url = api.gateway_url().to_string();
+        assert_eq!(url, "ws://127.0.0.1:7878/api/gateway");
         let api = Api::new("https://nerve.example").unwrap();
-        assert_eq!(api.gateway_url(), "wss://nerve.example/api/gateway");
+        let url = api.gateway_url().to_string();
+        assert_eq!(url, "wss://nerve.example/api/gateway");
     }
 
     #[test]

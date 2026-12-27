@@ -96,6 +96,7 @@ impl Window {
             server: "http://127.0.0.1:9".into(),
             username: "me".into(),
             token: Some("secret".into()),
+            identity: None,
         };
         config::save(config.path(), &remembered).unwrap();
         cx.update(|cx| {
