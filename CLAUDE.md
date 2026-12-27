@@ -166,6 +166,9 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   Windows' own encoder goes to the worst quality (QP 51) with such a buffer, so it keeps its own.
   It can't go below ~5.4 Mbit/s at 1440p60 with `film`. WebRTC never drops pre-encoded pictures,
   so `Budget` (voice/encoder.rs) leaves some out *before* encoding when too much comes out.
+- WebRTC hands over its wishes only while it's given a finished picture. So never hold pictures
+  back for long: right after a full one it wants 30 kbit/s for a moment, and `Budget` once waited
+  7 s for that to cover the full picture, deaf to viewers who came meanwhile (now 0.5 s at most).
 - `NERVE_VIDEO_ENCODER=windows` takes Windows' own encoder (processor) through that whole path:
   that's how CI, which has no graphics card, can run it. It does *not* cover the event-driven part
   of `encoder/windows.rs`, which only graphics cards use. Tests on all systems use a pretended card
