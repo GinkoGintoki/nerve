@@ -65,10 +65,7 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - Avatars: the app takes the middle of any picture (256×256, JPEG, or PNG if see-through), the
   server only checks size and format and keeps it in `nerve.db`. `User.avatar` is its hash, so a
   new picture has a new address. Database version 3: a server from before can't open it.
-- reqwest has no TLS yet (plain http to the home server); add rustls with the deployment work.
-  The server talks to GitHub with `ureq` instead: Cargo would turn reqwest's TLS on for the app too
-  when both are built together, and reqwest then panics unless told whose encryption to use.
-  ureq stays at 3.5 while Cargo.lock has rustls 0.23.46.
+- The server talks to GitHub with `ureq`, which stays at 3.5 while Cargo.lock has rustls 0.23.46.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
   Never capture the whole screen. macOS doesn't draw hidden windows or a locked screen: the picture
@@ -90,6 +87,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   after the next start. GPUI's own `restart` isn't used: on macOS it opens a plain program in
   Terminal. The new process waits for the end of its standard input, which the old one holds.
 - The Release button only shows up on GitHub once `release.yml` is on `main`.
+
+## Encryption (crates/tls, server `tls.rs`, app `client.rs`)
+- No domain, no authority: the server makes its own certificate (`identity.pem` in the data folder)
+  and apps recognize it by `Identity`, 120 bits of its SHA-256. Invites carry it after the code
+  (`code-abcd-…`); the server ignores that part. Never make a new certificate for a damaged one.
+- With an identity the app accepts that certificate and nothing else. Without one it accepts what a
+  browser would, or fails with `Refused::Unknown` *before* anything is sent; only a person may
+  answer that (`LoginView::trust`). Never retry with the identity that was just seen.
+- One port for both: the first byte tells TLS from HTTP. Plain HTTP is for this computer only
+  (tests, examples, a web server in front). `normalize_server` makes everything else `https://`,
+  also what older versions saved. To test encryption on one computer, write `https://127.0.0.1:…`.
+- rustls has two providers built in here (aws-lc-rs and ring, through GPUI). Always pass
+  `nerve_tls::provider()`: `ClientConfig::builder()` and the like panic.
+- The tests in `crates/app/tests/encryption.rs` listen in on a connection, and try impostors.
 
 ## Voice (crates/voice, crates/server/src/voice)
 - Server: str0m in RTP mode, ICE-lite, one UDP socket on the HTTP port number. Opus packets are

@@ -1,5 +1,5 @@
 //! Nerve server: HTTP API, live events and the voice relay, all in one process
-//! backed by one SQLite file. Voice uses UDP on the same port number as HTTP.
+//! backed by one SQLite file. Voice uses UDP on the same port number as HTTPS.
 
 pub mod api;
 pub mod auth;
@@ -7,6 +7,7 @@ pub mod db;
 pub mod gateway;
 pub mod hub;
 pub mod store;
+pub mod tls;
 pub mod updates;
 pub mod voice;
 
@@ -20,6 +21,8 @@ use tokio::net::TcpListener;
 #[derive(Clone)]
 pub struct AppState {
     pub db: db::Db,
+    /// Without one, nothing is encrypted: only for tests on one computer.
+    pub certificate: Option<Arc<tls::Certificate>>,
     pub hub: Arc<hub::Hub>,
     pub voice: Arc<voice::Voice>,
     pub login_throttle: Arc<auth::LoginThrottle>,
@@ -31,6 +34,7 @@ impl AppState {
         let hub: Arc<hub::Hub> = Arc::default();
         Self {
             db,
+            certificate: None,
             voice: Arc::new(voice::Voice::new(hub.clone())),
             hub,
             login_throttle: Arc::default(),
@@ -49,6 +53,12 @@ impl AppState {
             .setting("server_name")
             .await?
             .unwrap_or_else(|| "Nerve".into()))
+    }
+
+    /// Encrypt connections, and be recognized by this certificate.
+    pub fn with_certificate(mut self, certificate: tls::Certificate) -> Self {
+        self.certificate = Some(Arc::new(certificate));
+        self
     }
 }
 
@@ -81,6 +91,12 @@ pub async fn serve(
     state.voice.start(addr).map_err(|err| {
         std::io::Error::new(err.kind(), format!("binding UDP {addr} for voice: {err}"))
     })?;
+    let Some(certificate) = state.certificate.clone() else {
+        return axum::serve(listener, router(state))
+            .with_graceful_shutdown(shutdown)
+            .await;
+    };
+    let listener = tls::Encrypted::new(listener, &certificate)?;
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await

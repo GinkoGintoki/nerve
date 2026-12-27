@@ -20,6 +20,13 @@ fn invalid_invite() -> Error {
     )
 }
 
+/// What is sent to friends has the server's identity after the code. That part
+/// is for the app; codes themselves have no dash.
+fn code_of(invite: &str) -> &str {
+    let code = invite.split_once('-').map_or(invite, |(code, _)| code);
+    code.trim()
+}
+
 pub async fn register(
     State(state): State<AppState>,
     Body(req): Body<RegisterRequest>,
@@ -30,7 +37,7 @@ pub async fn register(
         None => username.clone(),
     };
     validate::password(&req.password)?;
-    let invite = req.invite.trim().to_owned();
+    let invite = code_of(&req.invite).to_owned();
 
     // Cheap check first, so a bad invite doesn't cost a password hash.
     let code = invite.clone();
@@ -192,7 +199,7 @@ pub async fn preview_invite(
 ) -> Result<Json<InvitePreview>, Error> {
     let found = state
         .db
-        .call(move |c| store::usable_invite(c, &code))
+        .call(move |c| store::usable_invite(c, code_of(&code)))
         .await?;
     if found.is_none() {
         return Err(Error::not_found(

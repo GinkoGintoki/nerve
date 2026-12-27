@@ -1,0 +1,18 @@
+[package]
+name = "nerve-tls"
+description = "How the app knows that it talks to the right server, and nobody listens"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Always name the provider (`provider()`): other crates turn on `ring` too, and
+# with two of them rustls panics unless told which one to use.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.0"
+webpki-roots = "1.0.12"

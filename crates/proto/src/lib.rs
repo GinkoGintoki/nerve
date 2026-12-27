@@ -42,6 +42,10 @@ pub struct ServerInfo {
     pub version: String,
     /// Wire protocol version, see [`PROTOCOL_VERSION`].
     pub protocol: u32,
+    /// What apps recognize the server by, for invites (`nerve_tls::Identity`).
+    /// Only to be believed over a connection that nobody can change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// The newest app that the server hands out, at `GET /api/updates/latest`. The
