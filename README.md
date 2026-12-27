@@ -53,6 +53,13 @@ With a domain name, a web server such as Caddy can stand in front of Nerve, on t
 with a certificate from an authority. Apps then accept it without asking. Create invites at that
 address. Voice doesn't go through it: open Nerve's own port for UDP, at the same address.
 
+### Your own characters for new people
+
+Whoever hasn't chosen a picture gets one of the app's animals. To have your own set instead, put
+pictures (PNG, JPEG or WebP, any size: the middle is used) into the folder `characters` inside
+the server's data directory, and restart the server. They're handed out in the order of the files' names:
+`01.png` to the first account, `02.png` to the second, and so on, then from the start again.
+
 ## Run the app
 
 ```sh
@@ -173,7 +180,7 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 | `GET /invites/{code}` | public: invite preview |
 | `GET/POST /invites` · `DELETE /invites/{code}` | admins: manage invites |
 | `GET /users` · `GET/PATCH /users/me` · `PATCH /users/{id}` | members; owner changes roles |
-| `PUT/DELETE /users/me/avatar` · `GET /users/{id}/avatar/{name}` | your own picture (PNG or JPEG, 256×256, at most 300 KB); `User.avatar` has the name |
+| `PUT/DELETE /users/me/avatar` · `GET /users/{id}/avatar/{name}` | your own picture (PNG or JPEG, 256×256, at most 300 KB); `User.avatar` has the name, `avatar_given` says that it's from the server's own set |
 | `GET/POST /channels` · `PATCH/DELETE /channels/{id}` | list; admins manage |
 | `GET/POST /channels/{id}/messages` | history (`before`/`after`/`limit`) and send |
 | `PATCH/DELETE /messages/{id}` | author edits; author or admin deletes |

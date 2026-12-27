@@ -381,6 +381,7 @@ mod tests {
             role: Role::Member,
             created_at: 0,
             avatar: None,
+            avatar_given: false,
         };
         let state = |muted, deafened, stream: Option<&str>| VoiceState {
             user_id: 1,

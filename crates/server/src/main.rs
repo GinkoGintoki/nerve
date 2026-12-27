@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::Parser;
 use nerve_server::updates::{self, GitHub, Updates};
-use nerve_server::{AppState, db::Db, tls::Certificate};
+use nerve_server::{AppState, characters, db::Db, store, tls::Certificate};
 use nerve_update::PublicKey;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -17,7 +17,8 @@ struct Args {
     listen: SocketAddr,
 
     /// Directory holding nerve.db, uploaded files and what apps recognize this
-    /// server by (identity.pem, which is secret). Back this up.
+    /// server by (identity.pem, which is secret). Back this up. Pictures in its
+    /// folder "characters" are given to people who haven't chosen their own.
     #[arg(long, env = "NERVE_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
 
@@ -50,6 +51,15 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&args.data_dir)
         .with_context(|| format!("creating data dir {}", args.data_dir.display()))?;
     let db = Db::open(&args.data_dir.join("nerve.db"))?;
+    let characters = characters::of(&args.data_dir.join("characters"));
+    if !characters.is_empty() {
+        tracing::info!(
+            pictures = characters.len(),
+            "this server has its own characters"
+        );
+        db.call(move |c| store::set_characters(c, &characters))
+            .await?;
+    }
     let certificate = Certificate::of(&args.data_dir)?;
     let identity = certificate.identity().clone();
 

@@ -32,6 +32,7 @@ fn user(id: i64, name: &str) -> User {
         role: Role::Member,
         created_at: 0,
         avatar: None,
+        avatar_given: false,
     }
 }
 
@@ -393,7 +394,7 @@ fn your_picture_can_be_changed_above_your_name(cx: &mut TestAppContext) {
         resize(cx, width, height);
         click(cx, "me");
         assert!(shown(cx, "choose-picture"));
-        assert!(!shown(cx, "use-animal"), "it's the animal already");
+        assert!(!shown(cx, "remove-picture"), "it's the animal already");
         let panel = place(cx, "profile");
         assert!(panel.top() > px(0.) && f32::from(panel.right()) <= sidebar::WIDTH);
         assert!(panel.bottom() <= place(cx, "sign-out").top(), "{panel:?}");
@@ -414,12 +415,18 @@ fn your_picture_can_be_changed_above_your_name(cx: &mut TestAppContext) {
     click(cx, "me");
     let panel = place(cx, "profile");
     assert!(panel.top() > px(0.), "too high: {panel:?}");
-    assert!(place(cx, "use-animal").is_contained_within(&panel));
+    assert!(place(cx, "remove-picture").is_contained_within(&panel));
+
+    // One from the server's set isn't theirs to remove.
+    with_picture.avatar_given = true;
+    window.event(cx, news(&with_picture));
+    assert_eq!(art::photo_name(ME).as_deref(), Some("abc"));
+    assert!(!shown(cx, "remove-picture"));
 
     // Changed on another device: this one's picture is gone at once.
     window.event(cx, news(&user(ME, "me")));
     assert_eq!(art::photo_name(ME), None);
-    assert!(!shown(cx, "use-animal"));
+    assert!(!shown(cx, "remove-picture"));
 }
 
 #[gpui::test]

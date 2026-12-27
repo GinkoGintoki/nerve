@@ -420,6 +420,7 @@ mod tests {
             role: Role::Member,
             created_at: 0,
             avatar: None,
+            avatar_given: false,
         }
     }
 
