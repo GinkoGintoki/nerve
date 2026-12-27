@@ -7,8 +7,10 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Sizable, Size};
-use nerve_app::client::Api;
+use nerve_app::client::{Api, ClientError, normalize_server};
 use nerve_app::config::SavedSession;
+use nerve_proto::AuthResponse;
+use nerve_tls::{Identity, Refused, read_invite};
 
 use super::art::{Landscape, landscape};
 use super::widgets::{accent, choice, choices, text_button};
@@ -24,8 +26,20 @@ enum Mode {
     Join,
 }
 
+/// Whether to trust the server that answers. So far it got nothing from us.
+struct Question {
+    /// Its address, as in [`Api::base`].
+    server: String,
+    identity: Identity,
+    /// This computer knew another one at this address.
+    changed: bool,
+}
+
 pub struct LoginView {
     mode: Mode,
+    /// Who has to answer at which address.
+    known: Option<(String, Identity)>,
+    question: Option<Question>,
     server: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
@@ -42,7 +56,8 @@ impl LoginView {
     pub fn new(saved: Option<SavedSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server_text = saved
             .as_ref()
-            .map(|s| s.server.clone())
+            // Older versions saved it without encryption.
+            .map(|s| normalize_server(&s.server).unwrap_or_else(|_| s.server.clone()))
             .unwrap_or_else(|| "127.0.0.1:7878".into());
         let username_text = saved
             .as_ref()
@@ -77,14 +92,17 @@ impl LoginView {
             state
         };
 
+        let known = saved.and_then(|s| Some((server_text.clone(), s.identity?)));
         let has_user = !username_text.is_empty();
         let view = Self {
             mode: Mode::SignIn,
+            known,
+            question: None,
             server: field("127.0.0.1:7878", server_text, false, window, cx),
             username: field("your username", username_text, false, window, cx),
             password: field("password", String::new(), true, window, cx),
             invite: field(
-                "invite code, e.g. p4hktykpjw",
+                "paste all of the invite code",
                 String::new(),
                 false,
                 window,
@@ -146,10 +164,10 @@ impl LoginView {
             cx.notify();
             return;
         }
-        let api = match Api::new(&server) {
+        let api = match self.api(&server, &invite) {
             Ok(api) => api,
             Err(err) => {
-                self.error = Some(err.to_string().into());
+                self.error = Some(err.into());
                 cx.notify();
                 return;
             }
@@ -158,6 +176,7 @@ impl LoginView {
         self.busy = true;
         self.error = None;
         self.notice = None;
+        self.question = None;
         cx.notify();
         let request = {
             let api = api.clone();
@@ -174,29 +193,160 @@ impl LoginView {
         let reply = on_tokio(cx, request);
         cx.spawn(async move |this, cx| {
             let reply = reply.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match reply {
-                    Ok(auth) => {
-                        save_session(
-                            cx,
-                            &SavedSession {
-                                server: api.base().to_owned(),
-                                username: auth.user.username.clone(),
-                                token: Some(auth.token.clone()),
-                            },
-                        );
-                        cx.emit(LoginEvent::SignedIn(Session {
-                            api: api.with_token(auth.token),
-                            user: auth.user,
-                        }));
-                    }
-                    Err(err) => this.error = Some(err.to_string().into()),
-                }
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.answered(api, reply, cx));
         })
         .detach();
+    }
+
+    /// The way to that server, which will only talk to the right one.
+    fn api(&self, server: &str, invite: &str) -> Result<Api, String> {
+        let base = normalize_server(server).map_err(|err| err.to_string())?;
+        let invited = match self.mode {
+            Mode::Join => read_invite(invite).map_err(|err| err.to_string())?.1,
+            Mode::SignIn => None,
+        };
+        let known = self.known.as_ref().filter(|(at, _)| *at == base);
+        let identity = invited.or_else(|| known.map(|(_, identity)| identity.clone()));
+        Api::known(&base, identity).map_err(|err| err.to_string())
+    }
+
+    fn answered(
+        &mut self,
+        api: Api,
+        reply: Result<AuthResponse, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = false;
+        match reply {
+            Ok(auth) => {
+                save_session(
+                    cx,
+                    &SavedSession {
+                        server: api.base().to_owned(),
+                        username: auth.user.username.clone(),
+                        token: Some(auth.token.clone()),
+                        identity: api.identity().cloned(),
+                    },
+                );
+                cx.emit(LoginEvent::SignedIn(Session {
+                    api: api.with_token(auth.token),
+                    user: auth.user,
+                }));
+            }
+            // An invite says for sure which server it is for.
+            Err(ClientError::Refused(Refused::Changed(_))) if self.invited(&api, cx) => {
+                let error = "Another server answers there than the one this invite is for. \
+                             Nothing was sent to it.";
+                self.error = Some(error.into());
+            }
+            Err(ClientError::Refused(Refused::Unknown(identity))) => {
+                self.ask(&api, identity, false);
+            }
+            Err(ClientError::Refused(Refused::Changed(identity))) => {
+                self.ask(&api, identity, true);
+            }
+            Err(err) => self.error = Some(err.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    /// Whether it was the invite that said who the server is.
+    fn invited(&self, api: &Api, cx: &Context<Self>) -> bool {
+        let invite = Self::value(&self.invite, cx);
+        let said = read_invite(&invite).ok().and_then(|(_, identity)| identity);
+        self.mode == Mode::Join && said.is_some() && said.as_ref() == api.identity()
+    }
+
+    fn ask(&mut self, api: &Api, identity: Identity, changed: bool) {
+        self.question = Some(Question {
+            server: api.base().to_owned(),
+            identity,
+            changed,
+        });
+    }
+
+    /// The answer is yes; go on with what was typed in.
+    fn trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(question) = self.question.take() {
+            self.known = Some((question.server, question.identity));
+            self.submit(window, cx);
+        }
+    }
+
+    fn question(&self, question: &Question, tight: bool, cx: &mut Context<Self>) -> Div {
+        let (title, before, after, yes) = if question.changed {
+            (
+                "Careful: this is another server",
+                "Not the one that this computer knows is answering. Either the server was set up \
+                 anew, or someone is in between. Its identity is now:",
+                "Only go on if whoever runs the server confirms these letters.",
+                "It's confirmed, sign in",
+            )
+        } else {
+            (
+                "Is this the right server?",
+                "This computer hasn't met it yet. Its identity is:",
+                "Every invite to the right server ends in the same letters. If in doubt, ask \
+                 whoever runs it.",
+                "Yes, sign in",
+            )
+        };
+        let yes = if self.mode == Mode::Join {
+            "Yes, create account"
+        } else {
+            yes
+        };
+        let text = |text: &'static str| div().text_color(palette::soft()).child(text);
+        let button = |name, label| {
+            text_button(name, label)
+                .h(px(if tight { 42. } else { 48. }))
+                .text_size(px(16.))
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(if tight { 8. } else { 14. }))
+            .child(
+                div()
+                    .debug_selector(|| "question".into())
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if question.changed {
+                        palette::danger()
+                    } else {
+                        gpui::white()
+                    })
+                    .child(title),
+            )
+            .child(text(before))
+            .child(
+                div()
+                    .debug_selector(|| "identity".into())
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(13.))
+                    .bg(palette::card())
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(question.identity.to_string()),
+            )
+            .child(text(after))
+            .child(text("It hasn't got your password."))
+            .child(
+                button("trust", yes)
+                    // What is safe stands out.
+                    .map(|d| if question.changed { d } else { accent(d) })
+                    .on_click(cx.listener(|this, _, window, cx| this.trust(window, cx))),
+            )
+            .child(
+                button("distrust", "Back")
+                    .map(|d| if question.changed { accent(d) } else { d })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.question = None;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn tab(
@@ -292,46 +442,50 @@ impl Render for LoginView {
                                 .child(welcome),
                         )
                     }),
-            )
-            .child(
-                choices()
-                    .flex_none()
-                    .child(self.tab(Mode::SignIn, "tab-sign-in", "Sign in", cx))
-                    .child(self.tab(Mode::Join, "tab-join", "Join with invite", cx)),
-            )
-            .when_some(self.notice.clone(), |d, notice| {
-                d.child(
+            );
+        let form = match &self.question {
+            Some(question) => form.child(self.question(question, tight, cx)),
+            None => form
+                .child(
+                    choices()
+                        .flex_none()
+                        .child(self.tab(Mode::SignIn, "tab-sign-in", "Sign in", cx))
+                        .child(self.tab(Mode::Join, "tab-join", "Join with invite", cx)),
+                )
+                .when_some(self.notice.clone(), |d, notice| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_color(palette::accent())
+                            .child(notice),
+                    )
+                })
+                .child(labeled("Server", &self.server, tight).flex_none())
+                .when(joining, |d| {
+                    d.child(labeled("Invite code", &self.invite, tight).flex_none())
+                })
+                .child(
                     div()
                         .flex_none()
-                        .text_color(palette::accent())
-                        .child(notice),
+                        .flex()
+                        .gap(px(12.))
+                        .child(labeled("Username", &self.username, tight))
+                        .when(joining, |d| {
+                            d.child(labeled("Display name", &self.display_name, tight))
+                        }),
                 )
-            })
-            .child(labeled("Server", &self.server, tight).flex_none())
-            .when(joining, |d| {
-                d.child(labeled("Invite code", &self.invite, tight).flex_none())
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(px(12.))
-                    .child(labeled("Username", &self.username, tight))
-                    .when(joining, |d| {
-                        d.child(labeled("Display name", &self.display_name, tight))
-                    }),
-            )
-            .child(labeled("Password", &self.password, tight).flex_none())
-            .when_some(self.error.clone(), |d, error| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .debug_selector(|| "error".into())
-                        .text_color(palette::danger())
-                        .child(error),
-                )
-            })
-            .child(submit);
+                .child(labeled("Password", &self.password, tight).flex_none())
+                .when_some(self.error.clone(), |d, error| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "error".into())
+                            .text_color(palette::danger())
+                            .child(error),
+                    )
+                })
+                .child(submit),
+        };
 
         div()
             .relative()
@@ -423,6 +577,88 @@ mod tests {
             assert_eq!(tabs[0], tabs[1], "{width}×{height}: the choice moves");
         }
         assert!(view.read_with(cx, |view, _| view.mode == Mode::SignIn));
+    }
+
+    const RIGHT: &str = "abcd-efgh-ijkl-mnop-qrst-uvwx";
+    const OTHER: &str = "xwvu-tsrq-ponm-lkji-hgfe-dcba";
+
+    /// Lets a server with this identity answer; it isn't the expected one.
+    fn answer(view: &Entity<LoginView>, cx: &mut VisualTestContext, invite: &str, changed: bool) {
+        view.update(cx, |view, cx| {
+            let api = view.api("192.168.10.3:7878", invite).unwrap();
+            let identity = OTHER.parse().unwrap();
+            let why = if changed {
+                Refused::Changed(identity)
+            } else {
+                Refused::Unknown(identity)
+            };
+            view.answered(api, Err(ClientError::Refused(why)), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// In every window, with all of the question and both answers in sight.
+    #[gpui::test]
+    fn a_new_server_is_asked_about(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        for (width, height) in [(1180., 760.), (760., 480.), (1024., 660.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            for changed in [false, true] {
+                answer(&view, cx, "", changed);
+                let what = format!("{width}×{height}, {changed}");
+                let form = place(cx, "sign-in");
+                let inside = Bounds::new(gpui::Point::default(), size(px(width), px(height)));
+                assert!(form.is_contained_within(&inside), "{what}: {form:?}");
+                for part in ["question", "identity", "trust", "distrust"] {
+                    let part_at = place(cx, part);
+                    assert!(
+                        part_at.is_contained_within(&form),
+                        "{what}: {part} {part_at:?}"
+                    );
+                }
+                click(cx, "distrust");
+                view.read_with(cx, |view, _| {
+                    assert!(view.question.is_none() && view.known.is_none(), "{what}");
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn only_yes_makes_it_the_right_one(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        answer(&view, cx, "", false);
+        // Nothing is typed in, so signing in stops there; the answer counts.
+        click(cx, "trust");
+        view.read_with(cx, |view, _| {
+            let identity = |server| view.api(server, "").unwrap().identity().cloned();
+            assert_eq!(identity("192.168.10.3:7878"), OTHER.parse().ok());
+            assert_eq!(identity("http://192.168.10.3:7878/"), OTHER.parse().ok());
+            // Not for any other address.
+            assert_eq!(identity("192.168.10.4:7878"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn an_invite_leaves_no_question(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        click(cx, "tab-join");
+        let invite = format!("p4hktykpjw-{RIGHT}");
+        view.read_with(cx, |view, _| {
+            let api = view.api("nerve.example", &invite).unwrap();
+            assert_eq!(api.identity(), RIGHT.parse().ok().as_ref());
+            assert!(view.api("nerve.example", &invite[..20]).is_err());
+        });
+        // Another server answers: that's an error, not something to agree to.
+        cx.update(|window, cx| {
+            let input = view.read(cx).invite.clone();
+            input.update(cx, |input, cx| input.set_value(invite.clone(), window, cx));
+        });
+        answer(&view, cx, &invite, true);
+        view.read_with(cx, |view, _| {
+            assert!(view.question.is_none());
+            assert!(view.error.as_ref().unwrap().contains("Another server"));
+        });
     }
 
     #[gpui::test]
