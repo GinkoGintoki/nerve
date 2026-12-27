@@ -2,7 +2,7 @@
 //! frames, decides whether they're sent, and hands them to WebRTC.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -22,6 +22,9 @@ use crate::{Controls, FRAME, RATE, Update, VoiceSettings};
 const DEAD_MIC_FRAMES: u32 = 400;
 /// Frames between two [`Update::Level`]s.
 const LEVEL_EVERY: u32 = 10;
+/// How long after joining to look for what the last call has learned: whoever
+/// changes channels starts the new call a moment before the old one ends.
+const LOOK_FOR: u32 = 100;
 
 pub fn spawn(
     blocks: mpsc::Receiver<Block>,
@@ -43,9 +46,8 @@ pub fn spawn(
                     } => thread.recorded(&samples, channels, rate),
                     Block::Played(mut frame) => {
                         if thread.settings.echo_cancellation {
-                            let _ = thread
-                                .apm
-                                .process_reverse_stream(&mut frame, RATE as i32, 1);
+                            let apm = &mut thread.cleaner.apm;
+                            let _ = apm.process_reverse_stream(&mut frame, RATE as i32, 1);
                         }
                     }
                     Block::Problem(text) => {
@@ -53,8 +55,56 @@ pub fn spawn(
                     }
                 }
             }
+            thread.cleaner.keep();
         })
         .map(drop)
+}
+
+/// Which of the clean-up's filters are on: echo, noise, gain.
+type Filters = (bool, bool, bool);
+
+fn filters(s: &VoiceSettings) -> Filters {
+    (s.echo_cancellation, s.noise_suppression, s.auto_gain)
+}
+
+/// Removes echo and noise, and evens out loudness.
+///
+/// All of that has to be learned: until the others have talked for about five
+/// seconds, echo cancellation takes a third to a half of what you say over
+/// them for an echo and cuts it out, even with headphones. So what one call
+/// has learned is kept for the next.
+struct Cleaner {
+    apm: AudioProcessingModule,
+    filters: Filters,
+}
+
+/// What the last call has learned.
+static LEARNED: Mutex<Option<Cleaner>> = Mutex::new(None);
+
+impl Cleaner {
+    fn new(filters: Filters) -> Self {
+        let (echo, noise, gain) = filters;
+        // Echo, gain, high-pass (removes rumble), noise.
+        let apm = AudioProcessingModule::new(echo, gain, echo || noise, noise);
+        Self { apm, filters }
+    }
+
+    /// The one that the last call left, if it did the same.
+    fn learned(filters: Filters) -> Option<Self> {
+        let mut learned = LEARNED.lock().unwrap();
+        learned.take_if(|cleaner| cleaner.filters == filters)
+    }
+
+    /// Leave this one to the next call.
+    fn keep(self) {
+        *LEARNED.lock().unwrap() = Some(self);
+    }
+
+    fn clean(&mut self, frame: &mut [i16]) {
+        if let Err(err) = self.apm.process_stream(frame, RATE as i32, 1) {
+            log::debug!("sound clean-up: {err:?}");
+        }
+    }
 }
 
 struct Processor {
@@ -62,7 +112,9 @@ struct Processor {
     controls: Arc<Controls>,
     updates: UnboundedSender<Update>,
     settings: Arc<VoiceSettings>,
-    apm: AudioProcessingModule,
+    cleaner: Cleaner,
+    /// Frames for which to go on looking for what the last call has learned.
+    look_for: u32,
     resampler: AudioResampler,
     /// Recorded sound not yet filling a whole 10 ms frame, in device format.
     raw: Vec<i16>,
@@ -72,16 +124,6 @@ struct Processor {
     frames: u32,
     peak_db: f32,
     silent_frames: u32,
-}
-
-fn new_apm(s: &VoiceSettings) -> AudioProcessingModule {
-    // Echo, gain, high-pass (removes rumble), noise.
-    AudioProcessingModule::new(
-        s.echo_cancellation,
-        s.auto_gain,
-        s.echo_cancellation || s.noise_suppression,
-        s.noise_suppression,
-    )
 }
 
 impl Processor {
@@ -95,7 +137,8 @@ impl Processor {
             microphone,
             controls,
             updates,
-            apm: new_apm(&settings),
+            cleaner: Cleaner::new(filters(&settings)),
+            look_for: LOOK_FOR,
             settings,
             resampler: AudioResampler::default(),
             raw: Vec::new(),
@@ -140,16 +183,20 @@ impl Processor {
         self.check_alive(&frame);
         let settings = self.controls.settings();
         if !Arc::ptr_eq(&settings, &self.settings) {
-            let filters =
-                |s: &VoiceSettings| (s.echo_cancellation, s.noise_suppression, s.auto_gain);
-            if filters(&settings) != filters(&self.settings) {
-                self.apm = new_apm(&settings);
+            if filters(&settings) != self.cleaner.filters {
+                self.cleaner = Cleaner::new(filters(&settings));
             }
             self.settings = settings;
         }
-        if let Err(err) = self.apm.process_stream(&mut frame, RATE as i32, 1) {
-            log::debug!("sound clean-up: {err:?}");
+        if self.look_for > 0 {
+            self.look_for -= 1;
+            if let Some(cleaner) = Cleaner::learned(self.cleaner.filters) {
+                log::info!("sound clean-up: goes on where the last call ended");
+                self.cleaner = cleaner;
+                self.look_for = 0;
+            }
         }
+        self.cleaner.clean(&mut frame);
 
         let level = gate::level_db(&frame);
         self.peak_db = self.peak_db.max(level);
@@ -224,4 +271,82 @@ pub fn spawn_key_watcher(controls: Arc<Controls>) -> std::io::Result<()> {
             }
         })
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Something like a person talking: a pitch that wanders, overtones, and
+    /// syllables with pauses in between.
+    struct Voice {
+        pitch: f32,
+        syllables: f32,
+        phase: f32,
+        at: usize,
+    }
+
+    impl Voice {
+        fn new(pitch: f32, syllables: f32) -> Self {
+            let (phase, at) = (0.0, 0);
+            Self {
+                pitch,
+                syllables,
+                phase,
+                at,
+            }
+        }
+
+        fn talk(&mut self, loudness: f32) -> [i16; FRAME] {
+            std::array::from_fn(|_| {
+                let t = self.at as f32 / RATE as f32;
+                self.at += 1;
+                let wander = 1.0 + 0.2 * (t * 1.7).sin() + 0.1 * (t * 5.3).sin();
+                self.phase += std::f32::consts::TAU * self.pitch * wander / RATE as f32;
+                let tones: f32 = (1..20)
+                    .map(|n| (self.phase * n as f32).sin() / n as f32)
+                    .sum();
+                let syllable = (t * self.syllables * std::f32::consts::TAU).sin().max(0.0);
+                let sentence = if t % 3.1 < 2.4 { 1.0 } else { 0.0 };
+                (tones * syllable * sentence * loudness) as i16
+            })
+        }
+    }
+
+    /// Two people talk at once, with headphones: nothing of the other one gets
+    /// into this microphone. Returns how much of what this one says is cut.
+    fn cut(cleaner: &mut Cleaner, seconds: u32) -> f32 {
+        let (mut me, mut other) = (Voice::new(210.0, 3.1), Voice::new(120.0, 2.3));
+        let (mut said, mut cut) = (0, 0);
+        for _ in 0..seconds * 100 {
+            let mut played = other.talk(9_000.0);
+            let mut frame = me.talk(6_000.0);
+            let before = gate::level_db(&frame);
+            let apm = &mut cleaner.apm;
+            apm.process_reverse_stream(&mut played, RATE as i32, 1)
+                .unwrap();
+            cleaner.clean(&mut frame);
+            if before > -35.0 {
+                said += 1;
+                cut += (gate::level_db(&frame) < before - 12.0) as u32;
+            }
+        }
+        cut as f32 / said as f32
+    }
+
+    #[test]
+    fn whoever_comes_back_is_heard_at_once() {
+        let all = (true, true, true);
+        let mut first = Cleaner::new(all);
+        let joined = cut(&mut first, 4);
+        cut(&mut first, 20);
+        first.keep();
+
+        assert!(Cleaner::learned((true, true, false)).is_none(), "another");
+        let mut second = Cleaner::learned(all).expect("the last call's");
+        let back = cut(&mut second, 4);
+        println!("cut after joining: {joined:.2}, after coming back: {back:.2}");
+        assert!(back < 0.3 && back < joined / 2.0, "{joined} {back}");
+        assert!(Cleaner::learned(all).is_none(), "one call at a time");
+    }
 }

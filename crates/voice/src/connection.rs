@@ -75,6 +75,26 @@ struct Section {
     /// Its place in the mixer, for sound.
     slot: Option<usize>,
     user: Option<UserId>,
+    heard: Heard,
+}
+
+/// What has arrived on a voice's section so far, as WebRTC counts it.
+#[derive(Default)]
+struct Heard {
+    /// All that was played, and how much of it had to be made up.
+    samples: u64,
+    made_up: u64,
+    /// Packets. Goes down when a late one still comes.
+    lost: i64,
+}
+
+impl Heard {
+    /// How much is missing of what was played since `before`, in percent.
+    fn holes_since(&self, before: &Heard) -> u64 {
+        let played = self.samples.saturating_sub(before.samples);
+        let made_up = self.made_up.saturating_sub(before.made_up);
+        made_up * 100 / played.max(1)
+    }
 }
 
 /// The sections a shared screen goes out on.
@@ -433,6 +453,7 @@ impl Connection {
             kind,
             slot,
             user: None,
+            heard: Heard::default(),
         });
         Ok(self.sections.len() - 1)
     }
@@ -877,10 +898,46 @@ impl Connection {
         self.assume(None, None, limit + 1)
     }
 
-    async fn report_ping(&self) {
+    /// Write down when a voice arrives with holes: whether what someone calls
+    /// a bad voice got lost on the way or was never sent.
+    fn note_holes(&mut self, stats: &[RtcStats]) {
+        for section in &mut self.sections {
+            let (Some(user), TrackKind::Voice) = (section.user, section.kind) else {
+                continue;
+            };
+            let mid = section.transceiver.mid();
+            let Some(voice) = stats.iter().find_map(|s| match s {
+                RtcStats::InboundRtp(i) if Some(&i.inbound.mid) == mid.as_ref() => Some(i),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let heard = Heard {
+                samples: voice.inbound.total_samples_received,
+                // WebRTC also counts what it fills longer silences with.
+                made_up: voice
+                    .inbound
+                    .concealed_samples
+                    .saturating_sub(voice.inbound.silent_concealed_samples),
+                lost: voice.received.packets_lost,
+            };
+            let before = std::mem::replace(&mut section.heard, heard);
+            let holes = section.heard.holes_since(&before);
+            if holes >= 5 {
+                log::info!(
+                    "voice of {user}: {holes} % missing, {} packets lost, {:.0} ms jitter",
+                    section.heard.lost - before.lost,
+                    voice.received.jitter * 1000.0,
+                );
+            }
+        }
+    }
+
+    async fn report_ping(&mut self) {
         let Ok(stats) = self.pc.get_stats().await else {
             return;
         };
+        self.note_holes(&stats);
         let round_trip = stats.iter().find_map(|s| match s {
             RtcStats::CandidatePair(p) if p.candidate_pair.nominated => {
                 Some(p.candidate_pair.current_round_trip_time)
@@ -1181,6 +1238,20 @@ mod tests {
         a=fmtp:111 minptime=10;stereo=1\r\na=mid:0\r\n\
         m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=mid:1\r\n\
         m=video 9 UDP/TLS/RTP/SAVPF 108\r\na=mid:2\r\na=rtpmap:108 H264/90000\r\n";
+
+    #[test]
+    fn holes_are_counted_since_the_last_look() {
+        let heard = |samples, made_up| Heard {
+            samples,
+            made_up,
+            lost: 0,
+        };
+        assert_eq!(heard(96_000, 9_600).holes_since(&Heard::default()), 10);
+        assert_eq!(heard(192_000, 9_600).holes_since(&heard(96_000, 9_600)), 0);
+        // Nothing came since, or the section started anew.
+        assert_eq!(heard(500, 5).holes_since(&heard(500, 5)), 0);
+        assert_eq!(heard(0, 0).holes_since(&heard(96_000, 9_600)), 0);
+    }
 
     #[test]
     fn placeholder_addresses_are_removed() {

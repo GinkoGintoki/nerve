@@ -125,6 +125,14 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   recvonly sections off), and a PeerConnection must be closed before its transceivers drop
   (crash when quitting mid-call; `impl Drop for Connection`).
 - Echo/noise/gain filters run in our own APM (`processing.rs`), so the gate sees clean sound.
+- Echo cancellation has to learn first: until the others have talked for ~5 s it cuts out 30-70% of
+  what someone says over them, with headphones too (measured with a computer reading Russian aloud;
+  without it 2-4%). So the APM outlives a call (`LEARNED`): whoever comes back loses 3-10%. It's
+  still new after the app starts. Teaching it beforehand with made-up sound made both speech and
+  echo worse. With loudspeakers, echo gets through for ~3 s after coming back if the sound cards'
+  delay changed by 10 ms or more.
+- A bad voice? The listener's `nerve.log` says "voice of N: x % missing" if it got lost on the way;
+  if there's no such line, it was already bad when it was sent.
 - Voice tests (`crates/app/tests/voice.rs`) use the real engine with fake devices. Never use a
   non-empty push-to-talk key in tests: it opens macOS's Accessibility question.
 - Linux builds need clang >= 21 (`.github/install-linux-packages.sh`); Windows needs the static C
