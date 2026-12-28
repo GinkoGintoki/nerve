@@ -1,9 +1,9 @@
 # Checks on every pull request (Linux only: quicker), plus downloadable builds
-# of the app and server for Windows, Linux and macOS when started by hand
-# (Actions → CI → Run workflow), for a release (release.yml), or for a pull
-# request carrying the label "build".
+# of the app and server when started by hand (Actions → CI → Run workflow), for
+# a release (release.yml), or for a pull request carrying the label "build".
 #
-# Full builds take long, so they don't run on every push.
+# Builds are for Windows only, unless "Linux and macOS, too" is ticked by hand.
+# They take long, so they don't run on every push.
 
 name: CI
 
@@ -13,16 +13,23 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      all_systems:
+        description: Linux and macOS, too
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       version:
         description: The version that is released, like 0.2.0
         required: true
         type: string
-      systems:
-        description: What to build for, as a JSON list. All if empty
+      all_systems:
+        description: Linux and macOS, too
         required: false
-        type: string
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -118,7 +125,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: ${{ fromJSON(inputs.systems || '["windows-x64", "linux-x64", "macos-arm64"]') }}
+        name: >-
+          ${{ fromJSON(inputs.all_systems &&
+          '["windows-x64", "linux-x64", "macos-arm64"]' || '["windows-x64"]') }}
     runs-on: >-
       ${{ matrix.name == 'windows-x64' && 'windows-2022' ||
       matrix.name == 'linux-x64' && 'ubuntu-24.04' || 'macos-latest' }}
