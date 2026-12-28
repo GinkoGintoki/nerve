@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use nerve_proto::{OutgoingTrack, UserId, VoiceTrack};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::mpsc;
 
 use devices::{AudioIo, Playback};
@@ -32,6 +32,35 @@ use gate::TalkMode;
 /// Everything inside runs at 48 kHz, in frames of 10 ms, as WebRTC does.
 pub const RATE: u32 = 48_000;
 pub const FRAME: usize = 480;
+
+/// What is done about noise in your microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseSuppression {
+    Off,
+    /// WebRTC's: takes out even noise such as a fan, and costs nothing.
+    Standard,
+    /// A neural network that leaves nothing but voices: also takes out
+    /// keyboards and mice. Costs about a tenth of one processor core while
+    /// you talk, and delays your voice by 30 ms.
+    #[default]
+    Strong,
+}
+
+/// Up to version 0.2.3 this was a switch.
+fn switch_or_choice<'de, D: Deserializer<'de>>(from: D) -> Result<NoiseSuppression, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Switch(bool),
+        Choice(NoiseSuppression),
+    }
+    Ok(match Saved::deserialize(from)? {
+        Saved::Switch(false) => NoiseSuppression::Off,
+        Saved::Switch(true) => NoiseSuppression::default(),
+        Saved::Choice(choice) => choice,
+    })
+}
 
 /// Saved on this computer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,7 +72,8 @@ pub struct VoiceSettings {
     /// Voice activity opens the microphone above this loudness (dBFS).
     pub threshold_db: f32,
     pub echo_cancellation: bool,
-    pub noise_suppression: bool,
+    #[serde(deserialize_with = "switch_or_choice")]
+    pub noise_suppression: NoiseSuppression,
     pub auto_gain: bool,
     /// Per-person volume; 1.0 unless listed.
     pub volumes: HashMap<UserId, f32>,
@@ -68,7 +98,7 @@ impl Default for VoiceSettings {
             },
             threshold_db: -45.0,
             echo_cancellation: true,
-            noise_suppression: true,
+            noise_suppression: NoiseSuppression::default(),
             auto_gain: true,
             volumes: HashMap::new(),
             stream_volume: 1.0,

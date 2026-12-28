@@ -814,6 +814,30 @@ fn panels_open_and_close_with_their_buttons(cx: &mut TestAppContext) {
     assert!(open(cx, Panel::Audio) && !open(cx, Panel::People));
 }
 
+#[gpui::test]
+fn noise_suppression_has_three_levels(cx: &mut TestAppContext) {
+    use nerve_voice::NoiseSuppression::{Off, Standard, Strong};
+    let (window, cx) = Window::open(cx);
+    let chosen = |cx: &mut VisualTestContext| {
+        let view = &window.view;
+        view.read_with(cx, |v, _| v.voice.settings.noise_suppression)
+    };
+    assert_eq!(chosen(cx), Strong, "unless somebody wants it otherwise");
+    click(cx, "voice-settings");
+    let panel = place(cx, "audio-panel");
+    for (button, noise) in [
+        ("noise-off", Off),
+        ("noise-standard", Standard),
+        ("noise-strong", Strong),
+    ] {
+        assert!(place(cx, button).is_contained_within(&panel), "{button}");
+        click(cx, button);
+        assert_eq!(chosen(cx), noise);
+        let saved = config::load_voice(window.config.path());
+        assert_eq!(saved.noise_suppression, noise, "after a restart");
+    }
+}
+
 /// Nobody's place depends on who is speaking: otherwise people would jump
 /// around all the time.
 #[gpui::test]

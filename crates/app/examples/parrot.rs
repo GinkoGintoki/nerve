@@ -16,7 +16,7 @@ use nerve_app::state::{Change, Chat};
 use nerve_app::voice::{Call, Switches};
 use nerve_proto::ChannelKind;
 use nerve_voice::devices::{AudioIo, Block, Playback};
-use nerve_voice::{FRAME, RATE, Update, VoiceSettings};
+use nerve_voice::{FRAME, NoiseSuppression, RATE, Update, VoiceSettings};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const DELAY_FRAMES: usize = 200;
@@ -83,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
                         println!("joining {}; Ctrl-C stops me", channel.name);
                         let settings = VoiceSettings {
                             echo_cancellation: false,
-                            noise_suppression: false,
+                            noise_suppression: NoiseSuppression::Off,
                             auto_gain: false,
                             ..Default::default()
                         };

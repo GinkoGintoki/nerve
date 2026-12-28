@@ -14,6 +14,7 @@ and 1080p60 screen sharing with sound. One small Rust server, one native desktop
 | `crates/app` | `nerve`: the desktop app (GPUI + gpui-component) |
 | `crates/update` | Signed releases, and how the app replaces itself with a new one |
 | `crates/voice` | Microphone, speakers, push-to-talk and the voice connection (libwebrtc) |
+| `crates/denoise` | Strong noise suppression: DeepFilterNet 3 with its model (MIT licence, by Hendrik Schröter) |
 | `crates/media-spike` | Test app that proved 1080p60 screen share + system sound |
 
 ## Run the server
@@ -93,6 +94,12 @@ Click a voice channel to join: everyone in it appears over the messages. The rou
 there are microphone, headphones, screen sharing, audio settings and leaving. The settings:
 send by voice (with a level slider) or push-to-talk, echo cancellation, noise suppression
 and automatic volume. Click someone to change how loud you hear them. The system's default microphone and speakers are used.
+
+Noise suppression is **Off**, **Standard** (removes steady noise, such as a fan) or **Strong**, the
+default: a small neural network, [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet),
+on your own computer, that leaves only voices. It removes keyboards and mice, takes about a tenth
+of one processor core while you talk, and delays your voice by 30 ms. For music or singing choose
+another one. If the computer is too busy for it, Nerve says so and goes on with Standard.
 
 Like on Discord, short sounds tell what happens: muting, deafening, joining and leaving, streams that
 start or stop, the push-to-talk key, and new messages you don't see. The bell above the
