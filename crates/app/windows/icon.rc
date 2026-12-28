@@ -1,0 +1,2 @@
+// GPUI looks for the window's icon here, too: it must be number 1.
+1 ICON "nerve.ico"

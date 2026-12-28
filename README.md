@@ -79,7 +79,8 @@ Nothing in it is sent anywhere.
 
 What works so far: sign in / join with invite / sign out, text channels, live messages,
 history that loads as you scroll up, "… is typing", who's online, deleting your messages,
-admins create channels and one-time invite codes (copied to the clipboard), automatic
+admins create text and voice channels (the **+** beside **Text** and **Voice**), rename and delete
+them (right click) and make one-time invite codes (copied to the clipboard), automatic
 reconnect with a banner while offline, and voice channels.
 
 A pretend friend for trying it alone (signs in, types, sends three messages):
@@ -138,8 +139,14 @@ gets a line "… is sharing" with a **Watch** button over the microphone; the **
 sharer's name does the same. The text channel stays next to the stream if the window is at least
 1000 pixels wide and it isn't hidden (the button with the speech bubble, which gets a dot when
 someone writes); volume and **Stop watching** are at the bottom, next to the microphone.
-Only people watching receive the picture and its sound, and while nobody does, nothing is captured,
+Only people watching receive the picture and its sound, and while nobody does, nothing is
 encoded or sent at all.
+
+While you share, a small picture above **Stop sharing** shows what the others see; clicking it, or
+your own **Live** mark, makes it large. It comes straight from your screen: nothing is sent for
+it, and nobody sees you as a viewer. It takes five pictures a second, one while you're in another program
+or share a whole screen, and none while Nerve is minimized. That costs less than 1 % of one processor core
+while you're in another program, about 3 % in Nerve (measured at 1440p).
 
 | Quality | Up to, per viewer | |
 |---|---|---|

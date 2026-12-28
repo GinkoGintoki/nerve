@@ -18,6 +18,18 @@ fn main() {
                 println!("cargo:rustc-link-lib=dylib={lib}");
             }
         }
+        // The examples that check capture must see what nerve.exe sees: it's
+        // the manifest that decides how WebRTC captures a screen.
+        Ok("windows") => {
+            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../app/windows/nerve.manifest");
+            println!("cargo:rerun-if-changed={}", manifest.display());
+            println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
+            println!(
+                "cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}",
+                manifest.display()
+            );
+        }
         _ => {}
     }
 }

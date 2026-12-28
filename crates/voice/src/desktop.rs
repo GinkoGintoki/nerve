@@ -421,8 +421,13 @@ pub struct Measured {
 }
 
 /// Capture `what` at `fps` for `time` or until it's gone, without sending
-/// anything.
-pub fn measure(what: Capturable, fps: u32, time: Duration) -> anyhow::Result<Measured> {
+/// anything. `look` gets each picture.
+pub fn measure(
+    what: Capturable,
+    fps: u32,
+    time: Duration,
+    mut look: impl FnMut(&DesktopFrame) + Send + 'static,
+) -> anyhow::Result<Measured> {
     let measured = Arc::new(std::sync::Mutex::new(Measured::default()));
     let stopped = Arc::new(AtomicBool::new(false));
     let (started, result) = mpsc::channel();
@@ -439,6 +444,8 @@ pub fn measure(what: Capturable, fps: u32, time: Duration) -> anyhow::Result<Mea
             log.modern = screen::is_modern();
             log.width = frame.width() as u32;
             log.height = frame.height() as u32;
+            drop(log);
+            look(frame);
         };
         let mut ended = None;
         let on_end = || ended = Some(begin.elapsed());
