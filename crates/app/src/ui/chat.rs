@@ -2,6 +2,7 @@
 //! you're in, with the messages of a text channel below it. A watched stream
 //! takes the whole window, with the messages next to it.
 
+mod channels;
 mod people;
 mod profile;
 mod scene;
@@ -72,6 +73,8 @@ enum Panel {
     Volume(UserId),
     /// Your own picture.
     Profile,
+    /// What can be done with this channel.
+    Channel(ChannelId),
 }
 
 /// Where a panel goes, from the edges of the window.
@@ -106,9 +109,11 @@ pub struct ChatView {
     rows: Vec<Row>,
     list: ListState,
     composer: Entity<InputState>,
-    /// The channel the composer's placeholder names.
-    placeholder_for: Option<ChannelId>,
-    new_channel: Option<Entity<InputState>>,
+    /// What the composer says while it's empty.
+    placeholder: String,
+    /// A new channel, or one that gets another name.
+    naming: Option<channels::Naming>,
+    channel_menu: Option<channels::ChannelMenu>,
     loading_older: bool,
     last_typing_sent: Option<Instant>,
     shown_typing: usize,
@@ -171,8 +176,9 @@ impl ChatView {
             rows: Vec::new(),
             list,
             composer,
-            placeholder_for: None,
-            new_channel: None,
+            placeholder: String::new(),
+            naming: None,
+            channel_menu: None,
             loading_older: false,
             last_typing_sent: None,
             shown_typing: 0,
@@ -297,12 +303,15 @@ impl ChatView {
                 }
                 Change::Messages(id) if Some(id) == self.current => self.sync_rows(),
                 Change::Channels => {
-                    if self
-                        .current
-                        .is_some_and(|id| self.chat.channel(id).is_none())
-                        && let Some(first) = self.chat.first_text_channel()
-                    {
-                        self.select(first, cx);
+                    let gone = |id| self.chat.channel(id).is_none();
+                    if self.current.is_some_and(gone) {
+                        match self.chat.first_text_channel() {
+                            Some(first) => self.select(first, cx),
+                            None => {
+                                self.current = None;
+                                self.sync_rows();
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -498,48 +507,6 @@ impl ChatView {
         .detach();
     }
 
-    fn start_new_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("new-channel"));
-        cx.subscribe_in(
-            &input,
-            window,
-            |this, input, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    let name = input.read(cx).value().trim().to_string();
-                    this.new_channel = None;
-                    if !name.is_empty() {
-                        this.create_channel(name, cx);
-                    }
-                    cx.notify();
-                }
-                InputEvent::Blur => {
-                    this.new_channel = None;
-                    cx.notify();
-                }
-                _ => {}
-            },
-        )
-        .detach();
-        input.update(cx, |input, cx| input.focus(window, cx));
-        self.new_channel = Some(input);
-        cx.notify();
-    }
-
-    fn create_channel(&mut self, name: String, cx: &mut Context<Self>) {
-        let api = self.api.clone();
-        let request = on_tokio(cx, async move {
-            api.create_channel(&name, ChannelKind::Text).await
-        });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(channel) => this.select(channel.id, cx),
-                Err(err) => this.notify_error(format!("Couldn't create the channel: {err}"), cx),
-            });
-        })
-        .detach();
-    }
-
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         // Tell the server, but don't wait for it.
@@ -591,6 +558,7 @@ impl ChatView {
             Panel::People => self.people_open,
             Panel::Volume(id) => self.voice.volume.as_ref().is_some_and(|(u, _)| *u == id),
             Panel::Profile => self.profile.open,
+            Panel::Channel(id) => self.channel_menu.as_ref().is_some_and(|m| m.channel == id),
         }
     }
 
@@ -602,6 +570,7 @@ impl ChatView {
             self.voice.volume.take().is_some(),
             std::mem::take(&mut self.people_open),
             std::mem::take(&mut self.profile.open),
+            self.channel_menu.take().is_some(),
         ];
         open.contains(&true)
     }
@@ -619,6 +588,8 @@ impl ChatView {
                 Panel::People => self.people_open = true,
                 Panel::Volume(user) => self.open_volume(user, cx),
                 Panel::Profile => self.profile.open = true,
+                // Only a right click tells where.
+                Panel::Channel(_) => {}
             }
         }
         cx.notify();
@@ -990,16 +961,11 @@ impl ChatView {
 
     /// The text channel: messages and the field to write in. `narrow` is
     /// next to a stream.
-    fn render_text_channel(
-        &self,
-        narrow: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_text_channel(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let name = self
             .current
             .and_then(|id| self.chat.channel(id))
-            .map(|c| c.name.clone())
+            .map(|c| format!("# {}", c.name))
             .unwrap_or_default();
         let typing = self.typing_names();
         let typing = match typing.as_slice() {
@@ -1022,7 +988,7 @@ impl ChatView {
             .text_size(px(if narrow { 17. } else { 18. }))
             .font_weight(FontWeight::EXTRA_BOLD)
             .text_color(gpui::white())
-            .child(format!("# {name}"));
+            .child(name);
 
         let header = div().flex_none().h(px(48.)).flex().items_center();
         let (header, typing_below) = if narrow {
@@ -1030,16 +996,11 @@ impl ChatView {
                 .h(px(54.))
                 .pl(px(20.))
                 .pr(px(6.))
+                .child(div().flex_1().min_w_0().flex().child(title.flex_shrink()))
                 .child(
-                    frame::moves_window("chat-title")
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .child(title.flex_shrink()),
-                )
-                .children(frame::buttons(window));
+                    round_button("hide-chat", "hide", "Hide chat", Look::Plain, 40.)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_chat(cx))),
+                );
             (header, Some(typing.h(px(22.)).px(px(20.))))
         } else {
             let header = header
@@ -1154,10 +1115,12 @@ fn avatar_and_gap(narrow: bool) -> (f32, f32) {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.placeholder_for != self.current {
-            self.placeholder_for = self.current;
-            let channel = self.current.and_then(|id| self.chat.channel(id));
-            let placeholder = format!("Message #{}", channel.map_or("", |c| c.name.as_str()));
+        let placeholder = match self.current.and_then(|id| self.chat.channel(id)) {
+            Some(channel) => format!("Message #{}", channel.name),
+            None => "No channel to write in".into(),
+        };
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder.clone();
             self.composer.update(cx, |input, cx| {
                 input.set_placeholder(placeholder, window, cx)
             });
@@ -1181,7 +1144,7 @@ impl Render for ChatView {
             let page = if theater {
                 self.render_theater(cx)
             } else {
-                let chat = chat_shown.then(|| self.render_text_channel(true, window, cx));
+                let chat = chat_shown.then(|| self.render_text_channel(true, cx));
                 self.render_stream(chat, window, cx)
             };
             let place = self.place_over_stream(chat_shown, height);
@@ -1227,12 +1190,13 @@ impl Render for ChatView {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .child(self.render_text_channel(false, window, cx)),
+                            .child(self.render_text_channel(false, cx)),
                     ),
             );
         root.child(page)
             .children(self.render_panels(place, window, cx))
             .children(self.render_profile(cx))
+            .children(self.render_channel_menu(cx))
             .when(self.people_open, |d| {
                 d.child(self.render_people(people, cx))
             })

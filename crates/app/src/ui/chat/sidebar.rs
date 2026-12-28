@@ -2,16 +2,16 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled, div, px,
 };
-use gpui_component::input::Input;
 use nerve_app::state::InVoice;
 use nerve_proto::{Channel, ChannelKind};
 
 use super::super::art::{avatar, icon};
 use super::super::widgets::{Look, round_button, small_heading, tip_on};
 use super::super::{frame, palette};
+use super::channels::Named;
 use super::{ChatView, Connection, Panel};
 
 pub const WIDTH: f32 = 268.;
@@ -52,7 +52,7 @@ fn names(people: &[InVoice]) -> String {
 
 impl ChatView {
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let is_admin = self.chat.me.as_ref().is_some_and(|me| me.role.is_admin());
+        let is_admin = self.is_admin();
         let of_kind = |kind: ChannelKind| {
             let channels = self.chat.channels().iter();
             channels.filter(move |c| c.kind == kind)
@@ -63,14 +63,35 @@ impl ChatView {
         let text: Vec<_> = of_kind(ChannelKind::Text)
             .map(|c| self.render_text_channel_row(c, cx))
             .collect();
-        let heading = |text: &'static str| {
+        let heading = |text, button, tip, kind, cx: &mut Context<Self>| {
             small_heading(text)
+                .flex_none()
                 .h(px(32.))
                 .pl(px(14.))
                 .flex()
                 .items_center()
                 .justify_between()
+                .when(is_admin, |d| {
+                    let button = round_button(button, "plus", tip, Look::Plain, 32.);
+                    d.child(button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_naming(Named::New(kind), window, cx)
+                    })))
+                })
         };
+        let new_voice = heading(
+            "Voice",
+            "new-voice-channel",
+            "New voice channel",
+            ChannelKind::Voice,
+            cx,
+        );
+        let new_text = heading(
+            "Text",
+            "new-channel",
+            "New text channel",
+            ChannelKind::Text,
+            cx,
+        );
 
         div()
             .w(px(WIDTH))
@@ -120,25 +141,17 @@ impl ChatView {
                     .px(px(12.))
                     .flex()
                     .flex_col()
-                    .child(heading("Voice").flex_none())
+                    .child(new_voice)
                     .child(
                         div()
                             .flex_none()
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .children(voice),
+                            .children(voice)
+                            .children(self.render_naming(Named::New(ChannelKind::Voice))),
                     )
-                    .child(heading("Text").flex_none().mt(px(12.)).when(is_admin, |d| {
-                        let look = Look::Plain;
-                        d.child(
-                            round_button("new-channel", "plus", "New channel", look, 32.).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.start_new_channel(window, cx)
-                                }),
-                            ),
-                        )
-                    }))
+                    .child(new_text.mt(px(12.)))
                     .child(
                         div()
                             .flex_none()
@@ -146,10 +159,7 @@ impl ChatView {
                             .flex_col()
                             .gap(px(2.))
                             .children(text)
-                            .when_some(self.new_channel.clone(), |d, input| {
-                                let input = Input::new(&input).bg(palette::card());
-                                d.child(div().mt(px(4.)).child(input))
-                            }),
+                            .children(self.render_naming(Named::New(ChannelKind::Text))),
                     ),
             )
             .children(self.render_update(cx))
@@ -158,6 +168,9 @@ impl ChatView {
 
     fn render_text_channel_row(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
         let id = channel.id;
+        if let Some(name) = self.render_naming(Named::Existing(id)) {
+            return name.into_any_element();
+        }
         let selected = self.current == Some(id);
         div()
             .id(("channel", id as u64))
@@ -180,6 +193,7 @@ impl ChatView {
                         .hover(|d| d.bg(palette::card()).text_color(gpui::white()))
                 }
             })
+            .on_mouse_down(MouseButton::Right, self.open_channel_menu(id, cx))
             .child(icon("hash", 17.))
             .child(
                 div()
@@ -199,6 +213,9 @@ impl ChatView {
     /// One voice channel: its name and who is in it. Click to join.
     fn render_voice_channel(&self, channel: &Channel, cx: &mut Context<Self>) -> AnyElement {
         let id = channel.id;
+        if let Some(name) = self.render_naming(Named::Existing(id)) {
+            return name.into_any_element();
+        }
         let here = self.voice.channel() == Some(id);
         let people = self.chat.in_voice(id);
         let (shown, left_out) = shown_and_left_out(people.len());
@@ -248,6 +265,7 @@ impl ChatView {
                 d.cursor_pointer().hover(|d| d.bg(palette::field()))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.join_voice(id, cx)))
+            .on_mouse_down(MouseButton::Right, self.open_channel_menu(id, cx))
             .child(icon("voice", 18.))
             .child(
                 div()

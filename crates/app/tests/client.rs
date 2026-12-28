@@ -8,7 +8,7 @@ use std::time::Duration;
 use nerve_app::avatar;
 use nerve_app::client::{Api, Gateway, GatewayUpdate, Page};
 use nerve_app::state::Chat;
-use nerve_proto::{ClientEvent, ServerEvent};
+use nerve_proto::{ChannelKind, ClientEvent, ServerEvent};
 use nerve_server::{AppState, db::Db};
 use tokio::sync::{mpsc, oneshot};
 
@@ -104,6 +104,17 @@ async fn until(
         if want(&event) {
             return event;
         }
+    }
+}
+
+/// Apply events until the chat is as wanted.
+async fn wait_until(
+    updates: &mut mpsc::UnboundedReceiver<GatewayUpdate>,
+    chat: &mut Chat,
+    wanted: impl Fn(&Chat) -> bool,
+) {
+    while !wanted(chat) {
+        chat.apply(next_event(updates).await);
     }
 }
 
@@ -404,4 +415,40 @@ async fn reconnects_after_the_network_drops() {
     };
     assert!(matches!(ready, ServerEvent::Ready { ref user, .. } if user.username == "ana"));
     relay.cut();
+}
+
+#[tokio::test]
+async fn admins_create_rename_and_delete_channels() {
+    let server = start().await;
+    let owner = server.owner().await;
+    let member = member(&server, &owner, "ben").await;
+    let (_gateway, mut updates) = gateway(&member);
+    let mut chat = Chat::default();
+    wait_until(&mut updates, &mut chat, |c| c.me.is_some()).await;
+
+    let kinds = [
+        (ChannelKind::Voice, " Кино и Игры ", "Кино и Игры"),
+        (ChannelKind::Text, " Кино и Игры ", "кино-и-игры"),
+    ];
+    for (kind, typed, name) in kinds {
+        let made = owner.create_channel(typed, kind).await.unwrap();
+        assert_eq!((made.name.as_str(), made.kind), (name, kind));
+        let id = made.id;
+        // The others see it at once.
+        wait_until(&mut updates, &mut chat, |c| c.channel(id).is_some()).await;
+
+        member.create_channel("mine", kind).await.unwrap_err();
+        member.rename_channel(id, "mine").await.unwrap_err();
+        member.delete_channel(id).await.unwrap_err();
+
+        let renamed = owner.rename_channel(id, "movies").await.unwrap();
+        assert_eq!(renamed.kind, kind);
+        let is_renamed = |c: &Chat| c.channel(id).is_some_and(|c| c.name == "movies");
+        wait_until(&mut updates, &mut chat, is_renamed).await;
+        owner.rename_channel(id, "   ").await.unwrap_err();
+
+        owner.delete_channel(id).await.unwrap();
+        wait_until(&mut updates, &mut chat, |c| c.channel(id).is_none()).await;
+        owner.delete_channel(id).await.unwrap_err();
+    }
 }

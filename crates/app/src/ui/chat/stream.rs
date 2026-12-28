@@ -437,9 +437,12 @@ impl ChatView {
         round_button("chat-beside-stream", "chat", tip, look, 44.)
             .relative()
             .when(self.voice.unseen, |d| d.child(dot))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.change_settings(|s| s.chat_beside_stream = !s.chat_beside_stream, cx);
-            }))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_chat(cx)))
+    }
+
+    /// Hides or shows the text channel next to a stream.
+    pub(super) fn toggle_chat(&mut self, cx: &mut Context<Self>) {
+        self.change_settings(|s| s.chat_beside_stream = !s.chat_beside_stream, cx);
     }
 
     /// Who shares a screen in your channel, as long as you watch nobody.
@@ -903,7 +906,7 @@ impl ChatView {
                 round_button("theater", "full-screen", "Full screen", Look::Dark, 44.)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theater(window, cx))),
             )
-            .when(chat.is_none(), |d| d.children(frame::buttons(window)));
+            .children(frame::buttons(window));
         let below = div()
             .flex_none()
             .pl(px(10.))
@@ -937,7 +940,6 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(header)
             .child(
                 div()
                     .debug_selector(|| "stream".into())
@@ -958,18 +960,29 @@ impl ChatView {
                     .size_full()
                     .p(px(GAP))
                     .flex()
-                    .gap(px(GAP))
-                    .child(stream)
-                    .children(chat.map(|chat| {
+                    .flex_col()
+                    .gap(px(8.))
+                    // Over the chat, too: the window's buttons aren't its own.
+                    .child(header)
+                    .child(
                         div()
-                            .flex_none()
-                            .w(px(CHAT_WIDTH))
-                            .rounded(px(22.))
-                            .overflow_hidden()
-                            .bg(palette::glass())
-                            .text_color(palette::text())
-                            .child(chat)
-                    })),
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .gap(px(GAP))
+                            .child(stream)
+                            .children(chat.map(|chat| {
+                                div()
+                                    .debug_selector(|| "chat-beside".into())
+                                    .flex_none()
+                                    .w(px(CHAT_WIDTH))
+                                    .rounded(px(22.))
+                                    .overflow_hidden()
+                                    .bg(palette::glass())
+                                    .text_color(palette::text())
+                                    .child(chat)
+                            })),
+                    ),
             );
         Some(whole.into_any_element())
     }

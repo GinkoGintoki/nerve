@@ -474,6 +474,8 @@ impl ChatView {
                     this.key_chosen(name, cx);
                 }
                 cx.stop_propagation();
+            } else if key == "escape" && this.stop_naming(window, cx) {
+                cx.stop_propagation();
             } else if key == "escape" && this.close_panels() {
                 cx.stop_propagation();
                 cx.notify();

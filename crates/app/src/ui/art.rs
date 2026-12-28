@@ -29,7 +29,7 @@ macro_rules! drawings {
 /// own widgets look some of these up by name too.
 const ICONS: &[(&str, &str)] = &drawings!("icons":
     "audio-settings", "bell", "bell-off", "channels", "chat", "circle-check", "circle-x", "close",
-    "eye", "full-screen", "hash", "headphones", "headphones-off", "invite", "leave", "loader",
+    "eye", "full-screen", "hash", "headphones", "headphones-off", "hide", "invite", "leave", "loader",
     "maximize", "microphone", "microphone-off", "minimize", "people", "plus", "restore", "send",
     "share-screen", "sign-out", "voice", "window",
 );
