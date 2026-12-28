@@ -160,7 +160,10 @@ jobs:
           cargo run --release -p nerve-voice --example capture_check
       - name: Screen capture check (Windows)
         if: runner.os == 'Windows'
-        run: cargo run --release -p nerve-voice --example capture_check
+        run: |
+          cargo run --release -p nerve-voice --example capture_check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .github/check-window-capture.ps1 -Check .\target\release\examples\capture_check.exe
 
       # There's no graphics card, so this is Windows' own encoder, through the
       # same code. The program is a download of its own: on a friend's PC it

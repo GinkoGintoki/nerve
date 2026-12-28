@@ -19,13 +19,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HRESULT, Interface, PCSTR, PWSTR, s, w};
 
 use super::{Encoded, Event, Fill, Format, Kind, Message, OnEvent};
 use crate::h264;
+use crate::screen::windows::{hurry, join_com};
 
 /// An encoder that has taken pictures but gives none for this long is stuck.
 const STUCK: Duration = Duration::from_secs(2);
@@ -116,11 +117,6 @@ impl Library {
         unsafe { sample.AddBuffer(&buffer)? };
         Ok((sample, buffer))
     }
-}
-
-fn join_com() {
-    // Fails only if this thread already has another mode, which is fine.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
 
 // ── Finding encoders ────────────────────────────────────────────────────
@@ -515,6 +511,7 @@ pub fn run(
     on_event: &mut OnEvent,
 ) -> anyhow::Result<()> {
     join_com();
+    hurry();
     let mut encoder = Open::new(kind, name, format)?;
     let with_events = encoder.events.is_some();
     if let Some(events) = encoder.events.take() {

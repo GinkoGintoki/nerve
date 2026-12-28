@@ -234,6 +234,16 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   that's how CI, which has no graphics card, can run it. It does *not* cover the event-driven part
   of `encoder/windows.rs`, which only graphics cards use. Tests on all systems use a pretended card
   that plays `crates/app/tests/clip.h264` (`Share.encoders`).
+- WebRTC's Windows Graphics Capture ("modern way") is only found on a thread that has joined COM;
+  otherwise it falls back to GDI without a word. Whether ours had was down to luck (the encoder's
+  search joins, a second share in the same call doesn't search). Hence `screen::prepare_thread`
+  before each `DesktopCapturer`, also for the list. A 2560x1392 window on the owner's PC: 4 ms a
+  picture instead of 20; next to a game with every core busy 60 a second instead of 28-33. Raising
+  the *graphics* priority (`D3DKMTSetProcessSchedulingPriorityClass`) changed nothing; the thread's
+  did. The modern way repeats a closed window's last picture for ever, and reports a "permanent"
+  error when the first picture is late: `Health` (voice/desktop.rs) deals with both.
+- `nerve.log` says which way is used, and "capture is slow: ..." when fewer than 90% of the pictures
+  are taken. Few pictures *sent* without that line: look for `Budget`'s "were left out".
 - `mfplat.dll` is loaded by hand: European "N" editions of Windows lack it, and the app wouldn't
   start there if it were linked (CI looks for it in nerve.exe).
 - The line next to "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`).
