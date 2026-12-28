@@ -235,12 +235,13 @@ A tag like `v0.3.0-test.1` makes a test release that no server hands out.
 ## Builds for trying out
 
 Start a build from **Actions → CI → Run workflow** or by adding the label **build** to a pull
-request. The files appear at the bottom of the finished run under **Artifacts**. Each build also
+request. Both build for Windows only; when started by hand, tick **Linux and macOS, too** for the
+others. The files appear at the bottom of the finished run under **Artifacts**. Each build also
 starts the app once on that system and saves a screenshot (`smoke-screenshot-…`). These builds
 don't update themselves.
 
 Every pull request gets the quicker checks only (format, lints, tests on Linux), because
-full builds on all three systems take long.
+full builds take long.
 
 The builds aren't signed yet, so the first start shows a warning:
 - **Windows:** "Windows protected your PC" → **More info** → **Run anyway**.
