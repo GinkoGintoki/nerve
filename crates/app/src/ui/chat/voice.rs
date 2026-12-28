@@ -19,7 +19,7 @@ use nerve_voice::devices::SystemDevices;
 use nerve_voice::gate::TalkMode;
 use nerve_voice::sounds::{Player, Sound};
 use nerve_voice::stream::Quality;
-use nerve_voice::{Update, VoiceSettings, keys};
+use nerve_voice::{NoiseSuppression, Update, VoiceSettings, keys};
 
 use super::super::widgets::{
     Look, choice, choices, floating, remark, round_button, switch_row, tip_on,
@@ -518,6 +518,57 @@ impl ChatView {
 
     // ── Rendering ───────────────────────────────────────────────────────
 
+    /// How much is done about noise in your microphone.
+    fn noise_choices(&self, cx: &mut Context<Self>) -> Div {
+        use NoiseSuppression::{Off, Standard, Strong};
+        let chosen = self.voice.settings.noise_suppression;
+        let levels = [
+            ("noise-off", "Off", Off, "Sends everything"),
+            (
+                "noise-standard",
+                "Standard",
+                Standard,
+                "Removes steady noise, such as a fan",
+            ),
+            (
+                "noise-strong",
+                "Strong",
+                Strong,
+                "Leaves only voices: also removes keyboards and mice",
+            ),
+        ];
+        let levels = levels.map(|(name, label, noise, tip)| {
+            let button = choice(name, label, chosen == noise)
+                .flex_none()
+                .h(px(32.))
+                .px(px(9.))
+                .rounded(px(9.))
+                .text_size(px(14.));
+            tip_on(button, tip).on_click(cx.listener(move |this, _, _, cx| {
+                this.change_settings(|s| s.noise_suppression = noise, cx);
+            }))
+        });
+        div()
+            .min_h(px(44.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Noise suppression"),
+            )
+            .child(
+                choices()
+                    .flex_none()
+                    .p(px(3.))
+                    .rounded(px(12.))
+                    .gap(px(2.))
+                    .children(levels),
+            )
+    }
+
     /// How you're heard: by voice or by key, how loud, which filters.
     pub(super) fn render_voice_settings(
         &self,
@@ -627,13 +678,7 @@ impl ChatView {
                 |s, on| s.echo_cancellation = on,
                 cx,
             ))
-            .child(filter(
-                "noise",
-                "Noise suppression",
-                settings.noise_suppression,
-                |s, on| s.noise_suppression = on,
-                cx,
-            ))
+            .child(self.noise_choices(cx))
             .child(filter(
                 "gain",
                 "Automatic volume",

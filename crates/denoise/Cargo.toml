@@ -1,0 +1,16 @@
+[package]
+name = "nerve-denoise"
+description = "Strong noise suppression for the microphone: DeepFilterNet 3, run on the processor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+realfft = "3.5.0"
+tract-onnx = "0.22.7"
+tract-pulse = "0.22.7"

@@ -19,7 +19,7 @@ use nerve_voice::gate::TalkMode;
 use nerve_voice::stream::{
     FrameSink, Picture, Pictures, Quality, ScreenSource, Share, SoundSink, SoundSource,
 };
-use nerve_voice::{FRAME, RATE, Update, VoiceSettings};
+use nerve_voice::{FRAME, NoiseSuppression, RATE, Update, VoiceSettings};
 use tokio::sync::mpsc;
 
 /// The screen tests take the computer to themselves (in real life every app
@@ -163,7 +163,7 @@ impl FakeDevices {
 fn plain() -> VoiceSettings {
     VoiceSettings {
         echo_cancellation: false,
-        noise_suppression: false,
+        noise_suppression: NoiseSuppression::Off,
         auto_gain: false,
         ..Default::default()
     }

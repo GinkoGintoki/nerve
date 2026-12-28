@@ -125,6 +125,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   recvonly sections off), and a PeerConnection must be closed before its transceivers drop
   (crash when quitting mid-call; `impl Drop for Connection`).
 - Echo/noise/gain filters run in our own APM (`processing.rs`), so the gate sees clean sound.
+- Strong noise suppression (`crates/denoise`) is DeepFilterNet 3, a neural network, in pure Rust
+  (`tract`). The order matters: echo, network, gain. The gain (AGC2) lifts whatever is left while
+  nobody talks, so without the network key clicks come out as loud as speech (-20 dB, microphone
+  open 93% of the time; with it -52 dB, 7%). RNNoise was tried too: -22 dB, 75%.
+  - Its shortcuts are ours, not upstream's: leaving out only the fine part above 20 dB ruins the
+    voice (0.917 instead of 0.990 alike), and the decoders may only be left out after a second
+    without a voice, because they have a memory.
+  - It takes 0.3 ms per 10 ms of sound while nobody talks, 0.7-1.2 while somebody does; 17 MB of
+    memory; 270 ms to load, on a thread of its own while the standard one stands in. Muted: nothing.
+  - The microphone's thread has a higher priority (`screen::hurry`): with every core busy it fell
+    behind by 3.7 s, now a frame takes 5 ms at most. If it still takes half of the time, the call
+    goes on with the standard one, and the user is told.
+  - It takes made-up voices for noise. Test with `crates/denoise/testdata/speech.raw`.
+  - `cargo run --release -p nerve-denoise --example clean -- IN OUT` cleans a recording.
 - Echo cancellation has to learn first: until the others have talked for ~5 s it cuts out 30-70% of
   what someone says over them, with headphones too (measured with a computer reading Russian aloud;
   without it 2-4%). So the APM outlives a call (`LEARNED`): whoever comes back loses 3-10%. It's

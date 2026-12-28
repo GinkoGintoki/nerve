@@ -8,6 +8,8 @@ use windows as system;
 mod system {
     pub fn prepare_thread() {}
 
+    pub fn hurry() {}
+
     pub fn window_exists(_id: u64) -> Option<bool> {
         None
     }
@@ -26,6 +28,12 @@ mod system {
 /// those of a game, which may well keep every core busy.
 pub fn prepare_thread() {
     system::prepare_thread();
+}
+
+/// Puts this thread before those of a game. For work that is short and mustn't
+/// wait: pictures come every 16 ms, sound from the microphone every 10.
+pub fn hurry() {
+    system::hurry();
 }
 
 /// Whether the window with this number is still open. `None`: this system
@@ -63,9 +71,7 @@ pub(crate) mod windows {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     }
 
-    /// Put this thread before others. For work that's short and mustn't wait:
-    /// pictures come every 16 ms.
-    pub(crate) fn hurry() {
+    pub fn hurry() {
         if let Err(err) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) }
         {
             log::info!("Windows doesn't put a thread first: {}", err.message());

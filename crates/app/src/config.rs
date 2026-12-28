@@ -77,6 +77,7 @@ fn restrict(_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nerve_voice::NoiseSuppression;
 
     #[test]
     fn round_trip_and_private_file() {
@@ -128,6 +129,17 @@ mod tests {
         let loaded = load_voice(dir.path());
         assert_eq!(loaded.key, "F9");
         assert!(loaded.echo_cancellation);
+        // Noise suppression was a switch once.
+        for (saved, means) in [
+            ("true", NoiseSuppression::Strong),
+            ("false", NoiseSuppression::Off),
+            (r#""standard""#, NoiseSuppression::Standard),
+        ] {
+            let json = format!(r#"{{"key":"F9","noise_suppression":{saved}}}"#);
+            std::fs::write(dir.path().join("voice.json"), json).unwrap();
+            let loaded = load_voice(dir.path());
+            assert_eq!((&*loaded.key, loaded.noise_suppression), ("F9", means));
+        }
     }
 
     #[test]

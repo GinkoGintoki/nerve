@@ -16,7 +16,7 @@ use nerve_app::state::Chat;
 use nerve_app::voice::{Call, Switches};
 use nerve_proto::ChannelKind;
 use nerve_voice::devices::{AudioIo, Block, Playback};
-use nerve_voice::{FRAME, RATE, Update, VoiceSettings};
+use nerve_voice::{FRAME, NoiseSuppression, RATE, Update, VoiceSettings};
 
 struct Fake {
     /// Voice pitch in Hz; `None` is silent. All different, so that they don't
@@ -77,7 +77,7 @@ async fn person(api: Api, pitch: Option<f32>, heard: Arc<AtomicU64>, connected: 
     let voice = channels.iter().find(|c| c.kind == ChannelKind::Voice);
     let settings = VoiceSettings {
         echo_cancellation: false,
-        noise_suppression: false,
+        noise_suppression: NoiseSuppression::Off,
         auto_gain: false,
         ..Default::default()
     };
