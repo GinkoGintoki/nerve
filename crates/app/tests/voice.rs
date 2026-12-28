@@ -17,7 +17,7 @@ use nerve_voice::devices::{AudioIo, Block, Playback};
 use nerve_voice::encoder::{Encode, Encoded, Encoders, Event, Fill, Format, OnEvent};
 use nerve_voice::gate::TalkMode;
 use nerve_voice::stream::{
-    FrameSink, Picture, Pictures, Quality, ScreenSource, Share, SoundSink, SoundSource,
+    FrameSink, Picture, Pictures, Quality, ScreenSource, Share, SoundSink, SoundSource, Wanted,
 };
 use nerve_voice::{FRAME, NoiseSuppression, RATE, Update, VoiceSettings};
 use tokio::sync::mpsc;
@@ -924,7 +924,17 @@ async fn nothing_is_sent_while_nobody_watches() {
             // What was in the works when the last viewer went may still count.
             run(&mut [&mut ana, &mut bob], MS(300)).await;
             let (before, encoded) = (wanted.count(), card.encoded());
-            run(&mut [&mut ana, &mut bob], MS(2500)).await;
+            // Whoever shares sees it all the same, and that changes nothing.
+            let mirror = ana.call.as_ref().unwrap().0.mirror();
+            let mut own = mirror.pictures();
+            for _ in 0..10 {
+                own.mark_unchanged();
+                mirror.ask(180, MS(0));
+                run(&mut [&mut ana, &mut bob], MS(250)).await;
+                let picture = own.borrow_and_update().clone();
+                let size = picture.map(|p| (p.width, p.height));
+                assert_eq!(size, Some((320, 180)), "{visit} visit: your own");
+            }
             assert_eq!(wanted.count(), before, "pictures for nobody");
             assert_eq!(card.encoded(), encoded, "encoded for nobody");
             assert_eq!(call(&ana), (Some(0), false), "{visit} visit");
@@ -991,7 +1001,7 @@ impl ScreenSource for Counted {
         let stop = Stop(stopped.clone());
         std::thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
-                let wanted = wants.wants_pictures();
+                let wanted = wants.wanted() == Wanted::ForViewers;
                 self.0.fetch_add(wanted as u32, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_secs(1) / QUALITY.fps);
             }

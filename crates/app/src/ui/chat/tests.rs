@@ -15,7 +15,7 @@ use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
 use nerve_update::Version;
 use nerve_voice::sounds::Sound;
-use nerve_voice::stream::Quality;
+use nerve_voice::stream::{Mirror, Quality};
 
 use super::super::{Globals, art, frame};
 use super::channels::Named;
@@ -207,6 +207,17 @@ impl Window {
         self.event(cx, ServerEvent::UserUpdated { user: me });
     }
 
+    /// You share something, as far as the window knows.
+    fn share(&self, cx: &mut VisualTestContext, title: &str) -> Mirror {
+        let mirror = Mirror::default();
+        self.update(cx, |view, cx| {
+            view.voice.pretended_share = in_voice(ME, Some(title)).stream;
+            view.show_own(mirror.clone(), false, cx);
+        });
+        self.shares(cx, ME, Some(title));
+        mirror
+    }
+
     fn watch_stella(&self, cx: &mut VisualTestContext) {
         self.update(cx, |view, cx| {
             view.open_stream(STELLA, tokio::sync::watch::channel(None).1, cx)
@@ -377,6 +388,81 @@ fn buttons_to_watch_fit_and_cover_nothing(cx: &mut TestAppContext) {
             }
         }
     }
+}
+
+#[gpui::test]
+fn you_see_what_you_share(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(!shown(cx, "own-stream"));
+    window.share(cx, "Chrome");
+    for (width, height) in [(1180., 760.), (1920., 1080.)] {
+        resize(cx, width, height);
+        let what = format!("{width}×{height}");
+        let (scene, own) = (place(cx, "scene"), place(cx, "own-stream"));
+        assert!(own.size.height >= px(60.), "{what}: {own:?}");
+        assert!(own.is_contained_within(&scene), "{what}: {own:?}");
+        assert!(own.bottom() <= place(cx, "sharing").top(), "{what}");
+        for part in ["people-in-voice", "invitations", "voice-status"] {
+            assert!(!overlap(own, place(cx, part)), "{what}: over {part}");
+        }
+        if cx.update(|window, _| frame::has_buttons(window)) {
+            assert!(own.top() >= place(cx, "window-buttons").bottom(), "{what}");
+        }
+    }
+
+    // Large, by the small one or by the mark at your own name.
+    for button in ["own-stream", "live-1"] {
+        resize(cx, 1180., 760.);
+        click(cx, button);
+        assert!(shown(cx, "stream") && !shown(cx, "own-stream"), "{button}");
+        assert!(shown(cx, "stop-share"), "{button}");
+        assert!(!shown(cx, "stream-volume") && !shown(cx, "stream-silent"));
+        for (width, height) in [(1180., 760.), (760., 480.)] {
+            resize(cx, width, height);
+            let (controls, stream) = (place(cx, "stream-controls"), place(cx, "stream"));
+            assert!(controls.top() >= stream.bottom() && controls.right() <= px(width));
+        }
+        resize(cx, 1180., 760.);
+        // Two ways back, and neither leaves it running behind the page.
+        let back = match button {
+            "own-stream" => "stop-watching",
+            _ => "show-channels",
+        };
+        click(cx, back);
+        assert!(shown(cx, "own-stream") && !shown(cx, "stream"), "{back}");
+        assert!(!shown(cx, "hidden-stream"), "{back}");
+    }
+
+    // It goes away with the share, wherever you are.
+    click(cx, "own-stream");
+    window.update(cx, |view, cx| {
+        view.voice.pretended_share = None;
+        view.stop_share(cx);
+    });
+    assert!(shown(cx, "scene") && !shown(cx, "own-stream") && !shown(cx, "sharing"));
+}
+
+/// Pictures of your own stream are made only when they're asked for.
+#[gpui::test]
+fn your_own_stream_is_asked_for_only_while_its_drawn(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let mirror = window.share(cx, "Chrome");
+    let asked = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        mirror.asked()
+    };
+    // As sharp as the display (the test's has twice the pixels).
+    let height = f32::from(place(cx, "own-stream").size.height);
+    assert_eq!(asked(cx), Some((height * 2.) as u32));
+    click(cx, "own-stream");
+    assert_eq!(asked(cx), Some(u32::MAX));
+
+    // Not while a friend's stream has its place.
+    click(cx, "stop-watching");
+    window.watch_stella(cx);
+    mirror.forget();
+    window.update(cx, |_, cx| cx.notify());
+    assert_eq!(asked(cx), None);
 }
 
 /// On Windows the system moves the window, but only if the app doesn't keep

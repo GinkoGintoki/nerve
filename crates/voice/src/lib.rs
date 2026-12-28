@@ -173,6 +173,7 @@ pub struct Engine {
     playback: Arc<Playback>,
     commands: mpsc::UnboundedSender<connection::Command>,
     pictures: stream::Pictures,
+    mirror: stream::Mirror,
     _devices: Box<dyn Send>,
 }
 
@@ -204,12 +205,14 @@ impl Engine {
         // WebRTC objects find the runtime through its context.
         let _context = runtime.enter();
         let (picture_tx, pictures) = tokio::sync::watch::channel(None);
+        let mirror = stream::Mirror::default();
         let connection = connection::Connection::new(
             server_host,
             playback.clone(),
             controls.clone(),
             updates.clone(),
             picture_tx,
+            mirror.clone(),
         )?;
         processing::spawn(block_rx, connection.microphone(), controls.clone(), updates)?;
         processing::spawn_key_watcher(controls.clone())?;
@@ -220,6 +223,7 @@ impl Engine {
             playback,
             commands,
             pictures,
+            mirror,
             _devices: devices,
         };
         Ok((engine, update_rx))
@@ -245,6 +249,11 @@ impl Engine {
     /// The newest picture of the watched screen.
     pub fn pictures(&self) -> stream::Pictures {
         self.pictures.clone()
+    }
+
+    /// What you share yourself, as your viewers would see it.
+    pub fn mirror(&self) -> stream::Mirror {
+        self.mirror.clone()
     }
 
     /// Share a screen, switch to another one, or stop (`None`). Problems

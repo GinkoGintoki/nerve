@@ -16,7 +16,7 @@ use libwebrtc::desktop_capturer::{
 };
 use nerve_capture::screen;
 
-use crate::stream::{FrameSink, Quality, ScreenSource, SoundSink, SoundSource};
+use crate::stream::{FrameSink, Quality, ScreenSource, SoundSink, SoundSource, Wanted};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -230,19 +230,19 @@ fn send_frames(
         )
     };
     let on_end = move || ended.ended("The screen or window can't be captured any more.");
-    let wanted = move || wants.wants_pictures();
+    let wanted = move || wants.wanted();
     run(&screen, stopped, started, wanted, on_frame, on_end);
 }
 
 /// Capture at `screen.fps` until `stopped`, handing over each picture. While
-/// they aren't `wanted`, only look now and then whether that still works.
+/// nobody wants them, only look now and then whether that still works.
 /// `on_end` if it stops by itself. Returns how long one took on average,
 /// without the first: that one takes a while.
 fn run(
     screen: &DesktopScreen,
     stopped: Arc<AtomicBool>,
     started: mpsc::Sender<anyhow::Result<()>>,
-    wanted: impl Fn() -> bool,
+    wanted: impl Fn() -> Wanted,
     mut on_frame: impl FnMut(&DesktopFrame) + Send + 'static,
     on_end: impl FnOnce(),
 ) -> Duration {
@@ -275,7 +275,7 @@ fn run(
     while !stopped.load(Ordering::Relaxed) {
         let just_looked = captured.is_some_and(|at: Instant| at.elapsed() < LOOK_EVERY);
         let wanted = wanted();
-        if wanted || !just_looked {
+        if wanted != Wanted::ForNobody || !just_looked {
             let begin = Instant::now();
             capturer.capture_frame();
             let took = begin.elapsed();
@@ -293,7 +293,10 @@ fn run(
                 }
                 break;
             }
-            if wanted && let Some(slow) = pace.took(begin, took) {
+            // For yourself alone, it's meant to take only a few.
+            if wanted == Wanted::ForViewers
+                && let Some(slow) = pace.took(begin, took)
+            {
                 log::info!("{slow}");
             }
         }
@@ -439,7 +442,14 @@ pub fn measure(what: Capturable, fps: u32, time: Duration) -> anyhow::Result<Mea
         };
         let mut ended = None;
         let on_end = || ended = Some(begin.elapsed());
-        let took = run(&screen, stop, started, || true, on_frame, on_end);
+        let took = run(
+            &screen,
+            stop,
+            started,
+            || Wanted::ForViewers,
+            on_frame,
+            on_end,
+        );
         (took, ended)
     });
     result

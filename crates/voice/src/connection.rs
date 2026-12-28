@@ -26,7 +26,6 @@ use libwebrtc::rtp_parameters::DegradationPreference;
 use libwebrtc::rtp_sender::VideoEncoderBackend;
 use libwebrtc::stats::RtcStats;
 use libwebrtc::video_codec::VideoCodec;
-use libwebrtc::video_frame::VideoFormatType;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_stream::native::NativeVideoStream;
@@ -38,7 +37,8 @@ use crate::devices::Playback;
 use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
 use crate::stream::{
-    FrameSink, Outlet, Picture, Quality, Sending, Share, SoundSink, Stage, Way, wall_clock_us,
+    FrameSink, Mirror, Outlet, Picture, Quality, Sending, Share, SoundSink, Stage, Way, to_picture,
+    wall_clock_us,
 };
 use crate::{Controls, RATE, Update, VoiceSettings};
 
@@ -134,6 +134,7 @@ pub struct Connection {
     /// otherwise: older ones never say.
     watched: bool,
     outlet: Outlet,
+    mirror: Mirror,
     /// Screen and sound capture while sharing; dropping them stops it.
     sharing: Mutex<Vec<Box<dyn Send>>>,
     watching: Option<UserId>,
@@ -162,6 +163,7 @@ impl Connection {
         controls: Arc<Controls>,
         updates: mpsc::UnboundedSender<Update>,
         pictures: watch::Sender<Option<Arc<Picture>>>,
+        mirror: Mirror,
     ) -> anyhow::Result<Self> {
         // Show each picture as soon as it's decoded: for a live stream, low
         // delay beats perfectly even pacing.
@@ -203,6 +205,7 @@ impl Connection {
             encoding: None,
             watched: true,
             outlet: Outlet::default(),
+            mirror,
             sharing: Mutex::default(),
             watching: None,
             pictures,
@@ -605,8 +608,8 @@ impl Connection {
             Some(encoders) => Way::Own(Own::new(encoders, frames, quality, tell_broken)),
             None => Way::WebRtc(frames),
         }));
-        let outlet = self.outlet.clone();
-        let sink = FrameSink::new(way.clone(), outlet, quality, self.updates.clone());
+        let (outlet, mirror) = (self.outlet.clone(), self.mirror.clone());
+        let sink = FrameSink::new(way.clone(), outlet, mirror, quality, self.updates.clone());
         self.encoding = Some(Encoding {
             way,
             quality,
@@ -741,6 +744,7 @@ impl Connection {
         if let Some(encoding) = self.encoding.take() {
             *encoding.way.lock().unwrap() = Way::Closed;
         }
+        self.mirror.clear();
         if let Err(err) = self.send_if_watched() {
             log::warn!("{err:#}");
         }
@@ -1020,22 +1024,12 @@ async fn receive_pictures(
         if !showing.load(Ordering::Relaxed) {
             continue;
         }
-        let (width, height) = (frame.buffer.width(), frame.buffer.height());
-        let mut bgra = vec![0u8; (width * height * 4) as usize];
-        // libyuv's "ARGB" is B, G, R, A in memory.
-        frame.buffer.to_argb(
-            VideoFormatType::ARGB,
-            &mut bgra,
-            width * 4,
-            width as i32,
-            height as i32,
-        );
         let delay_us = frame
             .frame_metadata
             .as_ref()
             .and_then(|m| m.user_timestamp)
             .map(|sent| wall_clock_us().saturating_sub(sent));
-        let picture = Picture::new(width, height, bgra, delay_us);
+        let picture = to_picture(&*frame.buffer, delay_us);
         let _ = pictures.send(Some(Arc::new(picture)));
     }
 }
