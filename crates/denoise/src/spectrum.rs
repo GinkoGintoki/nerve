@@ -152,15 +152,15 @@ impl Features {
         &self.widths
     }
 
-    /// Loudness of each band.
-    pub fn bands(&mut self, spectrum: &Spectrum) -> Result<Tensor> {
+    /// Loudness of each band, as if the sound were so many times `louder`.
+    pub fn bands(&mut self, spectrum: &Spectrum, louder: f32) -> Result<Tensor> {
         let mut rest = &spectrum.0[..];
         let mut out = [0.0; BANDS];
         for ((out, &width), average) in out.iter_mut().zip(&self.widths).zip(&mut self.loudness) {
             let (band, after) = rest.split_at(width);
             rest = after;
             let power = band.iter().map(|bin| bin.norm_sqr()).sum::<f32>() / width as f32;
-            let db = (power + 1e-10).log10() * 10.0;
+            let db = (power * louder * louder + 1e-10).log10() * 10.0;
             *average = db * (1.0 - STAYS) + *average * STAYS;
             *out = (db - *average) / 40.0;
         }
@@ -168,10 +168,11 @@ impl Features {
     }
 
     /// The lowest frequencies: first all real parts, then all imaginary ones.
-    pub fn fine(&mut self, spectrum: &Spectrum) -> Result<Tensor> {
+    pub fn fine(&mut self, spectrum: &Spectrum, louder: f32) -> Result<Tensor> {
         let mut out = [0.0; 2 * FINE];
         let (re, im) = out.split_at_mut(FINE);
         for (i, (bin, average)) in spectrum.0.iter().zip(&mut self.strength).enumerate() {
+            let bin = bin * louder;
             *average = bin.norm() * (1.0 - STAYS) + *average * STAYS;
             let bin = bin / average.sqrt();
             (re[i], im[i]) = (bin.re, bin.im);

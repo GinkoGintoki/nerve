@@ -142,6 +142,13 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   - The microphone's thread has a higher priority (`screen::hurry`): with every core busy it fell
     behind by 3.7 s, now a frame takes 5 ms at most. If it still takes half of the time, the call
     goes on with the standard one, and the user is told.
+  - Two things made it deaf for quiet microphones (up to 0.2.4: below about -50 dB nothing at all
+    came through). It needs a voice as loud as in its training, so its *features* are made louder
+    (`LOUD`), not the sound. And it was trained with a few seconds at a time: from minute to
+    minute it gets less sure of a voice, so it starts afresh in a pause (`AFRESH`). Doing that in every
+    short pause cost 5% of the voice and let keys through.
+  - `nerve.log` says after a call in how much of the sound it heard a voice, and how loud the
+    microphone was. A loud microphone and no voice: it's the network. A quiet one: the microphone.
   - It takes made-up voices for noise. Test with `crates/denoise/testdata/speech.raw`.
   - `cargo run --release -p nerve-denoise --example clean -- IN OUT` cleans a recording.
 - Echo cancellation has to learn first: until the others have talked for ~5 s it cuts out 30-70% of

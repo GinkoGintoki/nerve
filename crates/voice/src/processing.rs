@@ -143,6 +143,10 @@ struct Strong {
     took: Duration,
     /// Everything since the start of the call, for the log.
     total: (u64, Duration),
+    /// Frames with a voice in them, and the microphone's loudest one in dB.
+    /// If somebody isn't heard, this tells the network from the microphone.
+    voice: u64,
+    loudest: f32,
 }
 
 impl Strong {
@@ -167,14 +171,18 @@ impl Strong {
             frames: 0,
             took: Duration::ZERO,
             total: (0, Duration::ZERO),
+            voice: 0,
+            loudest: -100.0,
         })
     }
 
     /// Leaves only the voice, or says why that's no use here.
     fn clean(&mut self, frame: &mut [i16; FRAME]) -> anyhow::Result<()> {
+        self.loudest = self.loudest.max(gate::level_db(frame));
         let start = Instant::now();
         let mut samples = frame.map(|s| s as f32 / 32_768.0);
         self.denoiser.process(&mut samples)?;
+        self.voice += self.denoiser.hears_a_voice() as u64;
         *frame = samples.map(|s| (s * 32_768.0).round() as i16);
         self.keeps_up(start.elapsed())
     }
@@ -204,7 +212,12 @@ impl Drop for Strong {
         let (frames, took) = self.total;
         if frames > 0 {
             let average = took.as_secs_f64() * 1e3 / frames as f64;
-            log::info!("strong noise suppression: {average:.2} ms for each 10 ms of sound");
+            let voice = self.voice as f64 * 100.0 / frames as f64;
+            log::info!(
+                "strong noise suppression: {average:.2} ms for each 10 ms of sound, a voice in \
+                 {voice:.0} % of it, the microphone at most {:.0} dB",
+                self.loudest
+            );
         }
     }
 }
@@ -679,6 +692,25 @@ mod tests {
         assert!(kept[0] > 300 && kept[1] * 100 > kept[0] * 97, "{kept:?}");
         assert!(kept[2] * 100 > kept[0] * 90, "{kept:?}");
         assert!(loud(&pause) < threshold - 10.0, "{pause:?}");
+    }
+
+    /// Turned down in Windows, or far away: the other filters make up for
+    /// that, and so must this one.
+    #[test]
+    fn a_quiet_microphone_is_loud_enough_in_every_mode() {
+        use NoiseSuppression::{Off, Standard, Strong};
+        let threshold = VoiceSettings::default().threshold_db;
+        for noise in [Off, Standard, Strong] {
+            let (mut me, mut hiss) = (person(), Keyboard::new());
+            let quiet = || me().map(|s| (s as f32 / 40.0 + hiss.random() * 3.0).round() as i16);
+            let levels = heard(noise, quiet);
+            let open = levels.iter().filter(|db| **db >= threshold).count();
+            println!(
+                "{noise:?}: open {open} of 1000 frames, {:.0} dB",
+                loud(&levels)
+            );
+            assert!(open > 300 && loud(&levels) > -35.0, "{noise:?}: {open}");
+        }
     }
 
     #[test]

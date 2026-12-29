@@ -51,11 +51,30 @@ const ONLY_NOISE: f32 = -10.0;
 /// are left out. Not at once: they have a memory, and a voice that starts or
 /// pauses comes out worse if they miss what is around it.
 const NOISE_FRAMES: u32 = 100;
+/// Then the network also starts afresh, if that's so many frames ago.
+///
+/// It was trained with a few seconds at a time. In a call it gets less sure
+/// of a voice from minute to minute (from 13 to 0 dB in three, for a quiet
+/// one), until it took some for noise, and those weren't heard again. Not in
+/// every short pause: it needs a moment to know the voice again, too.
+const AFRESH: u32 = 2_000;
+/// For so many frames after that it doesn't know the noise yet, and would let
+/// a few keys through: only what is clearly a voice ends the silence.
+const NEW_HERE: u32 = 100;
+const CLEARLY_VOICE: f32 = 0.0;
 /// Above this there is no noise, and nothing is changed.
 ///
 /// The original also has a level above which only the fine part is left out.
 /// That ruins the voice: the bands were never trained to be right without it.
 const NO_NOISE: f32 = 30.0;
+
+/// How loud a voice must be for the network, in dB: a quieter one is made
+/// louder, only for its ears. From about -50 on it hears no voice in it.
+const LOUD: f32 = -20.0;
+/// By how much at most, in dB.
+const LOUDER: f32 = 30.0;
+/// How quickly a loud moment is forgotten, in dB per frame: 1 in a second.
+const FORGOTTEN: f32 = 0.01;
 
 /// Mean square of a frame that counts as digital silence.
 const SILENT: f32 = 1e-7;
@@ -158,6 +177,13 @@ pub struct Denoiser {
     silent_frames: u32,
     /// How many frames in a row had no voice in them.
     noise_frames: u32,
+    /// How many frames ago the network started afresh.
+    age: u32,
+    /// How loud the loudest moments of late were, in dB.
+    loudest: f32,
+    /// How much louder than the noise the voice in the last frame was, as
+    /// the network sees it, in dB: from -15, no voice at all, to 35.
+    voice_to_noise: f32,
 }
 
 impl Denoiser {
@@ -171,6 +197,10 @@ impl Denoiser {
             heard: vec![Spectrum::silence(); ORDER].into(),
             silent_frames: 0,
             noise_frames: 0,
+            age: 0,
+            // A loud voice puts this right at once, a quiet one couldn't.
+            loudest: LOUD - LOUDER,
+            voice_to_noise: 0.0,
         })
     }
 
@@ -182,15 +212,20 @@ impl Denoiser {
             self.silent_frames = 0;
         } else if self.silent_frames < SILENT_FRAMES {
             self.silent_frames += 1;
+            if self.silent_frames == SILENT_FRAMES && self.age > AFRESH {
+                self.start_afresh()?;
+            }
         } else {
             // Everything before has come out already.
             frame.fill(0.0);
             return Ok(());
         }
 
+        self.loudest = (self.loudest - FORGOTTEN).max(10.0 * power.log10());
+        let louder = 10f32.powf((LOUD - self.loudest).clamp(0.0, LOUDER) / 20.0);
         let newest = self.transform.forward(frame);
-        let level = self.features.bands(&newest)?;
-        let shape = self.features.fine(&newest)?;
+        let level = self.features.bands(&newest, louder)?;
+        let shape = self.features.fine(&newest, louder)?;
         self.heard.pop_front();
         self.heard.push_back(newest);
         let mut clean = self.estimate(level, shape)?;
@@ -198,6 +233,12 @@ impl Denoiser {
         // The network remembers what it computed, so this would never end.
         let sound = frame.iter().all(|s| s.is_finite());
         sound.then_some(()).context("the network got lost")
+    }
+
+    /// Whether the last frame had a voice in it, for all that the network
+    /// can tell.
+    pub fn hears_a_voice(&self) -> bool {
+        self.silent_frames == 0 && self.voice_to_noise > 0.0
     }
 
     /// The voice in the spectrum from [`AHEAD`] frames ago.
@@ -209,12 +250,22 @@ impl Denoiser {
         let (c0, emb) = (next()?, next()?);
         let (e3, e2, e1, e0) = (next()?, next()?, next()?, next()?);
 
-        if voice_to_noise >= ONLY_NOISE {
+        self.voice_to_noise = voice_to_noise;
+        self.age += 1;
+        let resting = self.noise_frames > NOISE_FRAMES;
+        let enough = match resting && self.age < NEW_HERE {
+            true => CLEARLY_VOICE,
+            false => ONLY_NOISE,
+        };
+        if voice_to_noise >= enough {
             self.noise_frames = 0;
-        } else if self.noise_frames < NOISE_FRAMES {
-            self.noise_frames += 1;
-        } else {
+        } else if resting {
+            if self.age > AFRESH {
+                self.start_afresh()?;
+            }
             return Ok(Spectrum::silence());
+        } else {
+            self.noise_frames += 1;
         }
         if voice_to_noise > NO_NOISE {
             return Ok(clean);
@@ -224,6 +275,16 @@ impl Denoiser {
         let weights = self.fine.run(tvec!(emb, c0))?;
         clean.put_together(&self.heard, weights[0].as_slice::<f32>()?);
         Ok(clean)
+    }
+
+    /// Forgets what the network remembers. What it was told about the sound
+    /// so far, how loud each band usually is, stays right.
+    fn start_afresh(&mut self) -> Result<()> {
+        for part in [&mut self.encoder, &mut self.bands, &mut self.fine] {
+            part.reset_op_states()?;
+        }
+        self.age = 0;
+        Ok(())
     }
 }
 
@@ -286,6 +347,67 @@ mod tests {
         assert!(less > 30.0);
         let silence = cleaned(&mut denoiser, &[0.0; 20 * FRAME]);
         assert!(silence[10 * FRAME..].iter().all(|s| *s == 0.0));
+    }
+
+    /// Somebody says a sentence every five seconds, so many dB quieter than
+    /// usual, into a microphone that hisses. For each half minute: how sure
+    /// the network is of the voice, and how much of it is lost.
+    fn half_minutes(quieter: f32, hiss: f32, count: usize) -> Vec<(f32, f32)> {
+        let mut denoiser = Denoiser::new(&Model::load().unwrap()).unwrap();
+        let mut sound = speech();
+        sound.resize(5 * RATE, 0.0);
+        let [quieter, hiss] = [-quieter, hiss].map(|db| 10f32.powf(db / 20.0));
+        let mut random = 1u32;
+        let level = |frame: &[f32]| {
+            let power = frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32;
+            10.0 * power.max(1e-10).log10()
+        };
+        let mut half_minute = || {
+            let (mut sure, mut lost) = (Vec::new(), 0);
+            let mut before = VecDeque::from([[0.0; FRAME]; DELAY / FRAME]);
+            for frame in (0..6).flat_map(|_| sound.chunks_exact(FRAME)) {
+                let mut frame = std::array::from_fn(|i| {
+                    random ^= random << 13;
+                    random ^= random >> 17;
+                    random ^= random << 5;
+                    let noise = random as f32 / u32::MAX as f32 * 2.0 - 1.0;
+                    frame[i] * quieter + noise * hiss * 3f32.sqrt()
+                });
+                before.push_back(frame);
+                let said = level(&before.pop_front().unwrap());
+                denoiser.process(&mut frame).unwrap();
+                if said > level(&[0.03 * quieter; FRAME]) {
+                    sure.push(denoiser.voice_to_noise);
+                    lost += (level(&frame) < said - 12.0) as usize;
+                }
+            }
+            sure.sort_by(f32::total_cmp);
+            let sure_of = sure[sure.len() / 2];
+            (sure_of, lost as f32 / sure.len() as f32)
+        };
+        (0..count).map(|_| half_minute()).collect()
+    }
+
+    /// Before the network was told how quiet the microphone is, nothing at
+    /// all was left of this voice.
+    #[test]
+    fn a_quiet_microphone_is_heard() {
+        let heard = half_minutes(30.0, -85.0, 1);
+        println!("{heard:?}");
+        assert!(heard[0].1 < 0.1, "{heard:?}");
+    }
+
+    /// It went from 13 to 0 dB in three minutes, and on to nothing for some.
+    #[test]
+    fn a_voice_is_heard_as_well_after_minutes_as_at_first() {
+        let heard = half_minutes(28.0, -65.0, 4);
+        println!("{heard:?}");
+        let sure = heard.iter().map(|half_minute| half_minute.0);
+        assert!(
+            sure.clone().all(|sure| sure > heard[0].0 - 4.0),
+            "{heard:?}"
+        );
+        assert!(heard.iter().all(|h| h.0 > 5.0 && h.1 < 0.05), "{heard:?}");
     }
 
     #[test]
