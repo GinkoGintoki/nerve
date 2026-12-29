@@ -14,27 +14,22 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
-use futures_util::stream;
 use nerve_proto::{PROTOCOL_VERSION, ServerEvent, SignedRelease};
 use nerve_update::{PublicKey, Release, UPDATE_FILE, Version};
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
-use tokio::time::Instant;
 
 use crate::AppState;
 use crate::api::Error;
 use crate::auth::CurrentUser;
 use crate::hub::Audience;
+use crate::pace::{Pace, paced};
 
 /// How often to look into the folder, and how often on GitHub.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 const LOOKS_PER_FETCH: u32 = 10;
-/// Sent at once. Small, so that voice gets in between.
-const PIECE: usize = 32 * 1024;
 /// More than any file of a release.
 const LARGEST: u64 = 500_000_000;
 
@@ -51,9 +46,7 @@ pub struct Updates {
     folder: Option<PathBuf>,
     key: PublicKey,
     current: Mutex<Option<Arc<Current>>>,
-    bytes_per_second: f64,
-    /// When the next piece may go out.
-    next: tokio::sync::Mutex<Instant>,
+    pace: Arc<Pace>,
 }
 
 impl Updates {
@@ -63,8 +56,7 @@ impl Updates {
             folder: None,
             key: PublicKey::of_releases(),
             current: Mutex::default(),
-            bytes_per_second: f64::from(DEFAULT_MBIT) * 1e6 / 8.,
-            next: tokio::sync::Mutex::new(Instant::now()),
+            pace: Arc::new(Pace::new(DEFAULT_MBIT)),
         }
     }
 
@@ -74,7 +66,7 @@ impl Updates {
         Self {
             folder: Some(folder),
             key,
-            bytes_per_second: f64::from(mbit.max(1)) * 1e6 / 8.,
+            pace: Arc::new(Pace::new(mbit)),
             ..Self::none()
         }
     }
@@ -167,17 +159,6 @@ impl Updates {
             }
         }
         Ok(())
-    }
-
-    /// Wait until so many more bytes may go out.
-    async fn pace(&self, bytes: usize) {
-        let at = {
-            let mut next = self.next.lock().await;
-            let at = (*next).max(Instant::now());
-            *next = at + Duration::from_secs_f64(bytes as f64 / self.bytes_per_second);
-            at
-        };
-        tokio::time::sleep_until(at).await;
     }
 }
 
@@ -351,21 +332,9 @@ pub async fn file(
     let open = tokio::fs::File::open(folder.join(&file.name))
         .await
         .context("opening an update")?;
-    let pieces = stream::try_unfold((open, updates.clone()), |(mut open, updates)| async {
-        let mut piece = Vec::with_capacity(PIECE);
-        (&mut open)
-            .take(PIECE as u64)
-            .read_to_end(&mut piece)
-            .await?;
-        if piece.is_empty() {
-            return Ok::<_, std::io::Error>(None);
-        }
-        updates.pace(piece.len()).await;
-        Ok(Some((piece, (open, updates))))
-    });
     let headers = [
         (CONTENT_TYPE, "application/gzip".to_owned()),
         (CONTENT_LENGTH, file.size.to_string()),
     ];
-    Ok((headers, Body::from_stream(pieces)).into_response())
+    Ok((headers, paced(open, updates.pace.clone(), || true)).into_response())
 }

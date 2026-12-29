@@ -75,9 +75,10 @@ pub fn channel_name(raw: &str, kind: ChannelKind) -> Result<String, Error> {
     }
 }
 
-pub fn message_content(raw: &str) -> Result<String, Error> {
+/// Only a message with pictures may have no text.
+pub fn message_content(raw: &str, has_pictures: bool) -> Result<String, Error> {
     let content = raw.trim();
-    if content.is_empty() {
+    if content.is_empty() && !has_pictures {
         return Err(Error::bad_request("empty_message", "message is empty"));
     }
     if content.chars().count() > MESSAGE_MAX {
@@ -124,8 +125,11 @@ mod tests {
 
     #[test]
     fn message_limits_count_characters_not_bytes() {
-        assert!(message_content("  ").is_err());
-        assert!(message_content(&"я".repeat(MESSAGE_MAX)).is_ok());
-        assert!(message_content(&"я".repeat(MESSAGE_MAX + 1)).is_err());
+        assert!(message_content("  ", false).is_err());
+        assert_eq!(message_content("  ", true).unwrap(), "");
+        for pictures in [false, true] {
+            assert!(message_content(&"я".repeat(MESSAGE_MAX), pictures).is_ok());
+            assert!(message_content(&"я".repeat(MESSAGE_MAX + 1), pictures).is_err());
+        }
     }
 }

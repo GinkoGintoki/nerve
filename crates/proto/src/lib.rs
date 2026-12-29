@@ -15,6 +15,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub type UserId = i64;
 pub type ChannelId = i64;
 pub type MessageId = i64;
+/// Random, so nobody can guess the next one.
+pub type PictureId = String;
 
 // ---------------------------------------------------------------------------
 // Limits shared by server validation and client input fields.
@@ -29,6 +31,17 @@ pub const MESSAGE_PAGE_MAX: u32 = 100;
 pub const AVATAR_SIZE: u32 = 256;
 /// Not even a PNG full of noise is bigger.
 pub const AVATAR_MAX_BYTES: usize = 300 * 1024;
+/// Pictures in messages.
+pub const PICTURE_MAX_BYTES: usize = 10 * 1024 * 1024;
+pub const PICTURES_PER_MESSAGE: usize = 10;
+/// Graphics cards take no more.
+pub const PICTURE_MAX_SIDE: u32 = 16_384;
+/// 80 MB of memory for whoever looks at it.
+pub const PICTURE_MAX_PIXELS: u64 = 20_000_000;
+pub const PICTURE_NAME_MAX: usize = 100;
+/// The copies for the chat: at most so wide and so high.
+pub const SMALL_PICTURE_SIDE: u32 = 800;
+pub const SMALL_PICTURE_MAX_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Resources
@@ -144,16 +157,127 @@ pub struct Channel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "MessageOnWire", into = "MessageOnWire")]
 pub struct Message {
     /// Strictly increasing and never reused, so it doubles as a sync cursor.
     pub id: MessageId,
     pub channel_id: ChannelId,
     pub author_id: UserId,
+    /// Empty only if there are pictures.
     pub content: String,
     /// The message this one replies to, if it still exists.
     pub reply_to: Option<MessageId>,
     pub created_at: i64,
     pub edited_at: Option<i64>,
+    pub pictures: Vec<Picture>,
+}
+
+/// A [`Message`] in JSON. Apps up to 0.2.4 don't know about pictures and show
+/// `content`, so with pictures that says what's missing, and what was really
+/// written is in `text`.
+#[derive(Serialize, Deserialize)]
+struct MessageOnWire {
+    id: MessageId,
+    channel_id: ChannelId,
+    author_id: UserId,
+    content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    reply_to: Option<MessageId>,
+    created_at: i64,
+    edited_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pictures: Vec<Picture>,
+}
+
+impl From<MessageOnWire> for Message {
+    fn from(m: MessageOnWire) -> Self {
+        Self {
+            id: m.id,
+            channel_id: m.channel_id,
+            author_id: m.author_id,
+            content: m.text.unwrap_or(m.content),
+            reply_to: m.reply_to,
+            created_at: m.created_at,
+            edited_at: m.edited_at,
+            pictures: m.pictures,
+        }
+    }
+}
+
+impl From<Message> for MessageOnWire {
+    fn from(m: Message) -> Self {
+        let (content, text) = if m.pictures.is_empty() {
+            (m.content, None)
+        } else {
+            let names: Vec<_> = m.pictures.iter().map(|p| p.name.as_str()).collect();
+            let mut content = m.content.clone();
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(&format!("[{}: update Nerve to see it]", names.join(", ")));
+            (content, Some(m.content))
+        };
+        Self {
+            id: m.id,
+            channel_id: m.channel_id,
+            author_id: m.author_id,
+            content,
+            text,
+            reply_to: m.reply_to,
+            created_at: m.created_at,
+            edited_at: m.edited_at,
+            pictures: m.pictures,
+        }
+    }
+}
+
+/// What a picture in a message is, at `GET /api/pictures/{id}`. For the chat
+/// there's `GET /api/pictures/{id}/small`: a copy of at most
+/// [`SMALL_PICTURE_SIDE`], or the picture itself if nobody made one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    pub id: PictureId,
+    /// The file's name, for whoever saves it.
+    pub name: String,
+    pub format: PictureFormat,
+    /// In bytes.
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    /// It's an animation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moves: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+}
+
+impl PictureFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PictureFormat::Png => "png",
+            PictureFormat::Jpeg => "jpeg",
+            PictureFormat::Webp => "webp",
+            PictureFormat::Gif => "gif",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "png" => Some(PictureFormat::Png),
+            "jpeg" => Some(PictureFormat::Jpeg),
+            "webp" => Some(PictureFormat::Webp),
+            "gif" => Some(PictureFormat::Gif),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +428,11 @@ pub struct UpdateChannelRequest {
 /// `POST /api/channels/{id}/messages`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateMessageRequest {
+    /// May be empty if there are pictures.
     pub content: String,
+    /// Uploaded before with `POST /api/pictures?name=…`, in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<PictureId>,
     #[serde(default)]
     pub reply_to: Option<MessageId>,
     /// Client-chosen tag echoed back in [`ServerEvent::MessageCreated`], so the

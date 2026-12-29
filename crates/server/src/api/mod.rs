@@ -3,8 +3,10 @@
 mod accounts;
 pub(crate) mod avatars;
 mod chat;
+mod pictures;
 mod validate;
 
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::StatusCode;
@@ -12,7 +14,9 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
-use nerve_proto::{AVATAR_MAX_BYTES, PROTOCOL_VERSION, ServerInfo};
+use nerve_proto::{
+    AVATAR_MAX_BYTES, PICTURE_MAX_BYTES, PROTOCOL_VERSION, SMALL_PICTURE_MAX_BYTES, ServerInfo,
+};
 use serde::de::DeserializeOwned;
 
 use crate::{AppState, gateway, updates};
@@ -58,6 +62,20 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/messages/{id}",
             patch(chat::edit_message).delete(chat::delete_message),
+        )
+        .route(
+            "/pictures",
+            post(pictures::upload).layer(DefaultBodyLimit::max(PICTURE_MAX_BYTES)),
+        )
+        .route(
+            "/pictures/{id}",
+            get(pictures::get).delete(pictures::remove),
+        )
+        .route(
+            "/pictures/{id}/small",
+            get(pictures::get_small)
+                .put(pictures::upload_small)
+                .layer(DefaultBodyLimit::max(SMALL_PICTURE_MAX_BYTES)),
         )
         .route("/updates/latest", get(updates::latest))
         .route("/updates/{version}/{platform}", get(updates::file))
@@ -160,6 +178,30 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
             .map_err(|rejection: JsonRejection| {
                 Error::new(rejection.status(), "invalid_body", rejection.body_text())
             })
+    }
+}
+
+/// A file as the request's body. `MOST` is for the message; the limit itself
+/// is the route's `DefaultBodyLimit`.
+pub struct Upload<const MOST: usize>(pub Bytes);
+
+impl<const MOST: usize, S: Send + Sync> FromRequest<S> for Upload<MOST> {
+    type Rejection = Error;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Error> {
+        let body = Bytes::from_request(req, state).await.map_err(|err| {
+            if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                let most = match MOST / 1024 {
+                    kb @ ..1024 => format!("{kb} KB"),
+                    kb => format!("{} MB", kb / 1024),
+                };
+                let text = format!("pictures can have at most {most}");
+                Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", text)
+            } else {
+                Error::new(err.status(), "invalid_body", err.body_text())
+            }
+        })?;
+        Ok(Self(body))
     }
 }
 

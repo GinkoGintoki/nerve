@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Parser;
+use nerve_server::pictures::{self, Pictures};
 use nerve_server::updates::{self, GitHub, Updates};
 use nerve_server::{AppState, characters, db::Db, store, tls::Certificate};
 use nerve_update::PublicKey;
@@ -16,9 +17,10 @@ struct Args {
     #[arg(long, env = "NERVE_LISTEN", default_value = "127.0.0.1:8080")]
     listen: SocketAddr,
 
-    /// Directory holding nerve.db, uploaded files and what apps recognize this
-    /// server by (identity.pem, which is secret). Back this up. Pictures in its
-    /// folder "characters" are given to people who haven't chosen their own.
+    /// Directory holding nerve.db, the pictures people send (its folder
+    /// "pictures") and what apps recognize this server by (identity.pem, which
+    /// is secret). Back this up. Pictures in its folder "characters" are given
+    /// to people who haven't chosen their own.
     #[arg(long, env = "NERVE_DATA_DIR", default_value = "data")]
     data_dir: PathBuf,
 
@@ -36,6 +38,16 @@ struct Args {
     /// go out, for everyone together, in Mbit/s.
     #[arg(long, env = "NERVE_UPDATE_MBIT", default_value_t = updates::DEFAULT_MBIT)]
     update_mbit: u32,
+
+    /// How much room the pictures that people send may take, in GB. When it's
+    /// used up, nobody can send more until some are deleted.
+    #[arg(long, env = "NERVE_PICTURES_GB", default_value_t = pictures::DEFAULT_GB)]
+    pictures_gb: u32,
+
+    /// How much of the connection pictures may take while somebody shares a
+    /// screen, for everyone together, in Mbit/s. Otherwise as much as there is.
+    #[arg(long, env = "NERVE_PICTURE_MBIT", default_value_t = pictures::DEFAULT_MBIT)]
+    picture_mbit: u32,
 }
 
 #[tokio::main]
@@ -84,9 +96,16 @@ async fn main() -> anyhow::Result<()> {
 
     let folder = args.data_dir.join("updates");
     let updates = Updates::of(folder, PublicKey::of_releases(), args.update_mbit);
+    let pictures = Pictures::of(
+        args.data_dir.join("pictures"),
+        u64::from(args.pictures_gb) * 1_000_000_000,
+        args.picture_mbit,
+    );
     let state = AppState::new(db)
         .with_certificate(certificate)
-        .with_updates(updates);
+        .with_updates(updates)
+        .with_pictures(pictures);
+    tokio::spawn(pictures::keep_tidy(state.clone()));
     let github = (!args.github_repo.trim().is_empty())
         .then(|| GitHub::new(&args.github_repo, args.github_token.as_deref()));
     if github.is_none() {
