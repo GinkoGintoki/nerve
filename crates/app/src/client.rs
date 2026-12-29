@@ -12,7 +12,8 @@ use futures_util::{SinkExt, StreamExt};
 use nerve_proto::{
     ApiError, AuthResponse, Channel, ChannelId, ChannelKind, ClientEvent, CreateChannelRequest,
     CreateInviteRequest, CreateMessageRequest, Invite, InvitePreview, LoginRequest, Message,
-    MessageId, RegisterRequest, ServerEvent, ServerInfo, SignedRelease, User, UserId, close_code,
+    MessageId, RegisterRequest, ServerEvent, ServerInfo, SignedRelease, UpdateChannelRequest, User,
+    UserId, close_code,
 };
 use nerve_tls::rustls::ClientConfig;
 use nerve_tls::rustls::pki_types::ServerName;
@@ -410,6 +411,23 @@ impl Api {
         };
         self.call(reqwest::Method::POST, "/channels", Some(&body))
             .await
+    }
+
+    pub async fn rename_channel(&self, id: ChannelId, name: &str) -> Result<Channel, ClientError> {
+        let body = UpdateChannelRequest {
+            name: Some(name.trim().to_owned()),
+            position: None,
+        };
+        let path = format!("/channels/{id}");
+        self.call(reqwest::Method::PATCH, &path, Some(&body)).await
+    }
+
+    /// With all its messages.
+    pub async fn delete_channel(&self, id: ChannelId) -> Result<(), ClientError> {
+        let path = format!("/channels/{id}");
+        self.call::<serde_json::Value>(reqwest::Method::DELETE, &path, None::<&()>)
+            .await
+            .map(drop)
     }
 
     /// The newest app the server hands out, if any.

@@ -174,6 +174,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .github/check-window-capture.ps1 -Check .\target\release\examples\capture_check.exe
 
+      - name: The icon is in nerve.exe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/check-icon.ps1 -App .\target\release\nerve.exe
+
       # There's no graphics card, so this is Windows' own encoder, through the
       # same code. The program is a download of its own: on a friend's PC it
       # tells what the graphics card can do.

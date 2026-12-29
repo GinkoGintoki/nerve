@@ -3,7 +3,7 @@
 use nerve_proto::{ChannelId, ClientEvent, ServerEvent, StreamInfo, UserId, VoiceEnd};
 use nerve_voice::devices::AudioIo;
 use nerve_voice::sounds::Sound;
-use nerve_voice::stream::{Pictures, Sending, Share};
+use nerve_voice::stream::{Mirror, Pictures, Sending, Share};
 use nerve_voice::{Engine, Update, VoiceSettings};
 use tokio::sync::mpsc;
 
@@ -131,6 +131,11 @@ impl Call {
     /// The newest picture of the screen being watched.
     pub fn pictures(&self) -> Pictures {
         self.engine.pictures()
+    }
+
+    /// What I share, for my own eyes.
+    pub fn mirror(&self) -> Mirror {
+        self.engine.mirror()
     }
 
     /// One of the app's own sounds, for you alone.

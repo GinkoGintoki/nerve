@@ -43,6 +43,11 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   anything under the mouse has `track_focus`, as the whole main screen has: up to 0.2.1 the window
   couldn't be moved once signed in. So `moves_window` occludes what's behind it. Every Windows build
   drags a real window with a real mouse (`.github/check-window-moves.ps1`).
+- The window's buttons lie on no panel (`frame::buttons`): with the cross on the chat's panel, the
+  owner took it for the one that closes the chat. A panel that can be hidden has its own button.
+- The icon is `assets/icon.svg`; `crates/app/windows/make-icon.py` makes `nerve.ico` out of it, with
+  simpler drawings up to 32 pixels. `crates/app/build.rs` builds it into nerve.exe, along with our
+  manifest, which has to take the place of GPUI's. `.github/check-icon.ps1` looks for both.
 - Window tests (`ui/chat/tests.rs`, `ui/login.rs`) use GPUI's simulated window (dev-dependency
   feature `test-support`): real layout and clicks, nothing on screen. Its `debug_bounds` never
   forgets elements that went away, and keeps two copies that take turns; use `shown()`. On Windows
@@ -256,6 +261,15 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   the *graphics* priority (`D3DKMTSetProcessSchedulingPriorityClass`) changed nothing; the thread's
   did. The modern way repeats a closed window's last picture for ever, and reports a "permanent"
   error when the first picture is late: `Health` (voice/desktop.rs) deals with both.
+- Whole screens go the modern way only if nerve.exe's manifest names Windows 10 (`supportedOS`).
+  Otherwise Windows says it's Windows 8, WebRTC believes it, and takes DXGI or GDI: those leave
+  out the mouse pointer (nobody saw it up to 0.2.4). Our manifest does; examples that capture get it
+  from `crates/voice/build.rs`. `check-window-capture.ps1` looks for a real pointer in both.
+- Your own stream (`Mirror`, stream.rs) is a wish for one picture at a time, renewed each time the
+  last one was drawn. So nothing is captured for a minimized window. `FrameSink::wanted` tells
+  apart pictures for viewers, for yourself and for nobody; only the first kind reaches the encoder.
+  Small: 5 a second, 1 while Nerve is in the background or a whole screen is shared (it may show
+  itself). One costs 1.7 ms at 1440p plus the capture, full size 4.1.
 - `nerve.log` says which way is used, and "capture is slow: ..." when fewer than 90% of the pictures
   are taken. Few pictures *sent* without that line: look for `Budget`'s "were left out".
 - `mfplat.dll` is loaded by hand: European "N" editions of Windows lack it, and the app wouldn't

@@ -14,7 +14,7 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use nerve_app::state::InVoice;
 use nerve_proto::{StreamInfo, UserId};
 use nerve_voice::desktop::{self, Capturable, Kind};
-use nerve_voice::stream::{Picture, Pictures, Quality, Sending, Share};
+use nerve_voice::stream::{Mirror, Picture, Pictures, Quality, Sending, Share};
 
 use super::super::art::{Landscape, icon, landscape};
 use super::super::widgets::{
@@ -43,12 +43,36 @@ impl SharePanel {
 pub struct Watching {
     pub user: UserId,
     pub view: Entity<StreamView>,
-    volume: Entity<SliderState>,
+    /// None for your own: you hear it already.
+    volume: Option<Entity<SliderState>>,
     /// Reading a text channel meanwhile; the stream goes on out of sight.
     hidden: bool,
     /// Hands each new picture to the view; stops when dropped.
     _feed: Task<()>,
 }
+
+/// What you share, as the others see it. It's there as long as you share.
+pub struct Own {
+    view: Entity<StreamView>,
+    _feed: Task<()>,
+}
+
+/// Where a stream is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spot {
+    /// On the page, with round corners and a dark edge.
+    Page,
+    WholeScreen,
+    /// Your own, this high, next to the call's buttons.
+    Small(f32),
+}
+
+/// How often your own stream shows another picture.
+const OWN_LARGE: Duration = Duration::from_millis(30);
+const OWN_SMALL: Duration = Duration::from_millis(200);
+/// While you work in another program, or when Nerve itself may be in the
+/// picture: each new one would change what is shared, and lead to the next.
+const OWN_SELDOM: Duration = Duration::from_secs(1);
 
 /// The newest picture of the watched screen. A view of its own, so 60
 /// pictures a second redraw only the picture.
@@ -56,13 +80,19 @@ pub struct StreamView {
     frame: Option<Arc<RenderImage>>,
     /// Drawn last time; removed from the graphics memory once replaced.
     last_painted: Option<Arc<RenderImage>>,
-    /// Round corners and a dark edge, for a stream that lies on the page.
-    framed: bool,
+    spot: Spot,
+    /// Where your own pictures come from. Those of others just arrive.
+    mirror: Option<Mirror>,
+    /// A whole screen is shared, maybe with this window on it.
+    may_show_itself: bool,
 }
 
 /// The dark edge around a stream.
 const EDGE: f32 = 5.;
 const ROUND: f32 = 18.;
+/// The same for your own small one.
+const SMALL_EDGE: f32 = 2.;
+const SMALL_ROUND: f32 = 11.;
 
 /// Where a picture of this size goes: as big as fits, in the middle.
 fn fit(picture: gpui::Size<f32>, space: Bounds<Pixels>) -> Bounds<Pixels> {
@@ -72,6 +102,50 @@ fn fit(picture: gpui::Size<f32>, space: Bounds<Pixels>) -> Bounds<Pixels> {
 }
 
 impl StreamView {
+    fn new(mirror: Option<Mirror>, may_show_itself: bool) -> Self {
+        Self {
+            frame: None,
+            last_painted: None,
+            spot: Spot::Page,
+            mirror,
+            may_show_itself,
+        }
+    }
+
+    /// Keeps `view` up to date with what arrives, until dropped.
+    fn feed(view: &Entity<Self>, mut pictures: Pictures, cx: &mut Context<ChatView>) -> Task<()> {
+        let target = view.downgrade();
+        cx.spawn(async move |_, cx| {
+            while pictures.changed().await.is_ok() {
+                let picture = pictures.borrow_and_update().clone();
+                let shown = target.update(cx, |view, cx| {
+                    match picture {
+                        Some(picture) => view.show(&picture),
+                        None => view.frame = None,
+                    }
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// This picture is being drawn: ask for the next. A window that isn't on
+    /// screen isn't drawn, so nothing is done for it.
+    fn ask(&self, window: &Window) {
+        let Some(mirror) = &self.mirror else { return };
+        match self.spot {
+            Spot::Small(height) => {
+                let seldom = self.may_show_itself || !window.is_window_active();
+                let every = if seldom { OWN_SELDOM } else { OWN_SMALL };
+                mirror.ask((height * window.scale_factor()) as u32, every);
+            }
+            _ => mirror.ask(u32::MAX, OWN_LARGE),
+        }
+    }
+
     fn show(&mut self, picture: &Picture) {
         let bgra = picture.take();
         // GPUI keeps B, G, R, A order, whatever the image type says.
@@ -93,40 +167,43 @@ impl Render for StreamView {
             let _ = window.drop_image(previous);
         }
         self.last_painted = self.frame.clone();
-        let framed = self.framed;
+        self.ask(window);
+        let spot = self.spot;
+        let (edge, round) = match spot {
+            Spot::Page => (EDGE, ROUND),
+            Spot::Small(_) => (SMALL_EDGE, SMALL_ROUND),
+            Spot::WholeScreen => (0., 0.),
+        };
         let Some(frame) = self.frame.clone() else {
             return div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(framed, |d| d.rounded(px(ROUND)))
+                .rounded(px(round + edge))
                 .bg(palette::night())
                 .text_color(palette::soft())
-                .child("Waiting for the picture…");
+                .map(|d| match spot {
+                    Spot::Small(_) => d.child(icon("share-screen", 22.)),
+                    _ => d.child("Waiting for the picture…"),
+                });
         };
         let picture = canvas(
             |_, _, _| (),
             move |space, _, window, _| {
                 let pixels = frame.size(0);
                 let pixels = size(pixels.width.0 as f32, pixels.height.0 as f32);
-                let mut round = Corners::default();
-                let mut space = space;
-                if framed {
-                    space = space.inset(px(EDGE));
-                    round = Corners::all(px(ROUND));
+                let place = fit(pixels, space.inset(px(edge)));
+                if edge > 0. {
+                    let back = gpui::fill(place.dilate(px(edge)), palette::night());
+                    window.paint_quad(back.corner_radii(px(round + edge)));
                 }
-                let place = fit(pixels, space);
-                if framed {
-                    let edge = gpui::fill(place.dilate(px(EDGE)), palette::night());
-                    window.paint_quad(edge.corner_radii(px(ROUND + EDGE)));
-                }
-                let _ = window.paint_image(place, round, frame, 0, false);
+                let _ = window.paint_image(place, Corners::all(px(round)), frame, 0, false);
             },
         );
         div()
             .size_full()
-            .when(!framed, |d| d.bg(gpui::black()))
+            .when(spot == Spot::WholeScreen, |d| d.bg(gpui::black()))
             .child(picture.size_full())
     }
 }
@@ -182,11 +259,77 @@ const SOUND_HINT: &str = if desktop::SYSTEM_PICKER {
 };
 
 impl ChatView {
+    /// What you share. Window tests have no call.
+    pub(super) fn shared(&self) -> Option<&StreamInfo> {
+        #[cfg(test)]
+        if self.voice.pretended_share.is_some() {
+            return self.voice.pretended_share.as_ref();
+        }
+        self.voice.call.as_ref()?.sharing.as_ref()
+    }
+
     pub(super) fn sharing(&self) -> bool {
-        self.voice
-            .call
-            .as_ref()
-            .is_some_and(|c| c.sharing.is_some())
+        self.shared().is_some()
+    }
+
+    /// Have your own stream to look at while you share. `whole_screen`: Nerve
+    /// may be in the picture.
+    pub(super) fn show_own(&mut self, mirror: Mirror, whole_screen: bool, cx: &mut Context<Self>) {
+        let pictures = mirror.pictures();
+        let view = cx.new(|_| StreamView::new(Some(mirror), whole_screen));
+        let feed = StreamView::feed(&view, pictures, cx);
+        self.voice.own = Some(Own { view, _feed: feed });
+        cx.notify();
+    }
+
+    /// There's nothing of your own to see once you've stopped sharing.
+    pub(super) fn check_own(&mut self, cx: &mut Context<Self>) {
+        if self.voice.own.is_some() && !self.sharing() {
+            self.voice.own = None;
+            if self.watches_own() {
+                self.stop_watching(cx);
+            }
+        }
+    }
+
+    /// Your own stream is on screen, large.
+    fn watches_own(&self) -> bool {
+        let watched = self.voice.watching.as_ref().map(|w| w.user);
+        watched.is_some() && watched == self.chat.me_id()
+    }
+
+    fn watch_own(&mut self, me: UserId, cx: &mut Context<Self>) {
+        let Some(own) = &self.voice.own else { return };
+        if let Some(call) = &mut self.voice.call {
+            call.watch(None);
+        }
+        self.voice.watching = Some(Watching {
+            user: me,
+            view: own.view.clone(),
+            volume: None,
+            hidden: false,
+            _feed: Task::ready(()),
+        });
+        cx.notify();
+    }
+
+    /// Over the line that says what you share: what it looks like.
+    pub(super) fn render_own(&self, height: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let own = self.voice.own.as_ref().filter(|_| height > 0.)?;
+        let me = self.chat.me_id()?;
+        let spot = Spot::Small(height);
+        own.view.update(cx, |view, _| view.spot = spot);
+        let small = div()
+            .id("own-stream")
+            .debug_selector(|| "own-stream".into())
+            .flex_none()
+            .w(px((height * 16. / 9.).round()))
+            .h(px(height))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_watch(me, cx)))
+            .child(own.view.clone());
+        let tip = "What the others see. Click to make it large";
+        Some(tip_on(small, tip).into_any_element())
     }
 
     pub(super) fn open_share_panel(&mut self) {
@@ -201,6 +344,7 @@ impl ChatView {
         };
         let (quality, with_sound) = (self.voice.quality, self.voice.share_sound);
         let title = what.as_ref().map_or("Screen", |w| &w.title);
+        let whole_screen = what.as_ref().is_some_and(|w| w.kind == Kind::Screen);
         let info = StreamInfo {
             title: title.chars().take(StreamInfo::MAX_TITLE).collect(),
             sound: with_sound,
@@ -216,14 +360,16 @@ impl ChatView {
             encoders: None,
         };
         call.share(Some((share, info)), gateway);
+        let mirror = call.mirror();
         self.voice.share_panel = None;
-        cx.notify();
+        self.show_own(mirror, whole_screen, cx);
     }
 
     pub(super) fn stop_share(&mut self, cx: &mut Context<Self>) {
         if let (Some(call), Some(gateway)) = (&mut self.voice.call, &self.gateway) {
             call.share(None, gateway);
         }
+        self.check_own(cx);
         cx.notify();
     }
 
@@ -237,6 +383,9 @@ impl ChatView {
                 self.show_stream(cx);
             }
             return;
+        }
+        if self.chat.me_id() == Some(user) {
+            return self.watch_own(user, cx);
         }
         if !self.can_watch() {
             return;
@@ -257,33 +406,9 @@ impl ChatView {
     }
 
     /// Put the stream on screen.
-    pub(super) fn open_stream(
-        &mut self,
-        user: UserId,
-        mut pictures: Pictures,
-        cx: &mut Context<Self>,
-    ) {
-        let view = cx.new(|_| StreamView {
-            frame: None,
-            last_painted: None,
-            framed: true,
-        });
-        let target = view.downgrade();
-        let feed = cx.spawn(async move |_, cx| {
-            while pictures.changed().await.is_ok() {
-                let picture = pictures.borrow_and_update().clone();
-                let shown = target.update(cx, |view, cx| {
-                    match picture {
-                        Some(picture) => view.show(&picture),
-                        None => view.frame = None,
-                    }
-                    cx.notify();
-                });
-                if shown.is_err() {
-                    break;
-                }
-            }
-        });
+    pub(super) fn open_stream(&mut self, user: UserId, pictures: Pictures, cx: &mut Context<Self>) {
+        let view = cx.new(|_| StreamView::new(None, false));
+        let feed = StreamView::feed(&view, pictures, cx);
         let now = self.voice.settings.stream_volume * 100.0;
         let volume = cx.new(|_| SliderState::new().max(200.).step(5.).default_value(now));
         cx.subscribe(&volume, |this, _, event, cx| {
@@ -296,7 +421,7 @@ impl ChatView {
         self.voice.watching = Some(Watching {
             user,
             view,
-            volume,
+            volume: Some(volume),
             hidden: false,
             _feed: feed,
         });
@@ -397,6 +522,9 @@ impl ChatView {
 
     /// Back to the channels, without leaving the stream.
     fn hide_stream(&mut self, cx: &mut Context<Self>) {
+        if self.watches_own() {
+            return self.stop_watching(cx); // there's the small one
+        }
         if let Some(watching) = &mut self.voice.watching {
             watching.hidden = true;
             cx.notify();
@@ -437,9 +565,12 @@ impl ChatView {
         round_button("chat-beside-stream", "chat", tip, look, 44.)
             .relative()
             .when(self.voice.unseen, |d| d.child(dot))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.change_settings(|s| s.chat_beside_stream = !s.chat_beside_stream, cx);
-            }))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_chat(cx)))
+    }
+
+    /// Hides or shows the text channel next to a stream.
+    pub(super) fn toggle_chat(&mut self, cx: &mut Context<Self>) {
+        self.change_settings(|s| s.chat_beside_stream = !s.chat_beside_stream, cx);
     }
 
     /// Who shares a screen in your channel, as long as you watch nobody.
@@ -706,6 +837,8 @@ impl ChatView {
         let id = person.user.id;
         let watching = self.voice.watching.as_ref().is_some_and(|w| w.user == id);
         let is_me = self.chat.me_id() == Some(id);
+        // Shared from another device, it can't be seen on this one.
+        let can_be_seen = !is_me || self.voice.own.is_some();
         let mark = live_badge()
             .id(("live", id as u64))
             .debug_selector(|| format!("live-{id}"))
@@ -713,13 +846,14 @@ impl ChatView {
                 d.bg(palette::accent()).text_color(palette::on_accent())
             });
         let tip = match (is_me, watching) {
-            (true, _) => format!("You share {}", stream.title),
+            (true, false) => format!("You share {}", stream.title),
+            (true, true) => "Back".to_owned(),
             (false, true) if self.shows_stream() => "Stop watching".to_owned(),
             (false, true) => "Back to the stream".to_owned(),
             (false, false) => format!("Watch {}", stream.title),
         };
         let mark = tip_on(mark, tip);
-        let mark = if is_me {
+        let mark = if !can_be_seen {
             mark
         } else {
             mark.cursor_pointer()
@@ -733,18 +867,24 @@ impl ChatView {
 
     /// The stream's own controls: how loud it is, and the way out.
     fn render_stream_controls(&self, watching: &Watching, cx: &mut Context<Self>) -> Div {
-        let sound = self.watched_stream().map(|s| s.sound);
+        let sound = self.watched_stream().is_some_and(|s| s.sound);
         let percent = self.voice.settings.stream_volume * 100.0;
         let controls = strip().debug_selector(|| "stream-controls".into());
+        let Some(volume) = &watching.volume else {
+            let back = white(text_button("stop-watching", "Back"))
+                .on_click(cx.listener(|this, _, _, cx| this.stop_watching(cx)));
+            let what = "This is what the others see";
+            return controls.child(div().mr(px(6.)).child(what)).child(back);
+        };
         let controls = match sound {
-            Some(true) => controls.child(
+            true => controls.child(
                 tip_on(div().id("stream-volume"), "How loud the stream is")
                     .debug_selector(|| "stream-volume".into())
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .child(icon("voice", 18.))
-                    .child(div().w(px(84.)).child(Slider::new(&watching.volume)))
+                    .child(div().w(px(84.)).child(Slider::new(volume)))
                     .child(
                         div()
                             .w(px(46.))
@@ -752,7 +892,7 @@ impl ChatView {
                             .child(format!("{percent:.0} %")),
                     ),
             ),
-            _ => controls.child(
+            false => controls.child(
                 div()
                     .debug_selector(|| "stream-silent".into())
                     .mr(px(6.))
@@ -771,7 +911,10 @@ impl ChatView {
 
     /// Whose stream it is, over the picture.
     fn render_stream_title(&self) -> Div {
-        let name = self.watched_name().unwrap_or_default();
+        let title = match self.watches_own() {
+            true => "You are sharing".into(),
+            false => format!("{} is sharing", self.watched_name().unwrap_or_default()),
+        };
         div()
             .min_w_0()
             .flex()
@@ -782,7 +925,7 @@ impl ChatView {
                     .flex_none()
                     .text_size(px(20.))
                     .font_weight(FontWeight::EXTRA_BOLD)
-                    .child(format!("{name} is sharing")),
+                    .child(title),
             )
             .child(
                 div()
@@ -796,7 +939,9 @@ impl ChatView {
     /// The stream alone, on the whole screen.
     pub(super) fn render_theater(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let watching = self.voice.watching.as_ref()?;
-        watching.view.update(cx, |view, _| view.framed = false);
+        watching
+            .view
+            .update(cx, |view, _| view.spot = Spot::WholeScreen);
         let bar = self.theater_bar_shown().then(|| {
             div()
                 .absolute()
@@ -848,7 +993,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let watching = self.voice.watching.as_ref()?;
-        watching.view.update(cx, |view, _| view.framed = true);
+        watching.view.update(cx, |view, _| view.spot = Spot::Page);
         let full = f32::from(window.viewport_size().width);
         let beside = if chat.is_some() { CHAT_WIDTH + GAP } else { 0. };
         let width = full - 2. * GAP - beside - 24.;
@@ -903,7 +1048,7 @@ impl ChatView {
                 round_button("theater", "full-screen", "Full screen", Look::Dark, 44.)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theater(window, cx))),
             )
-            .when(chat.is_none(), |d| d.children(frame::buttons(window)));
+            .children(frame::buttons(window));
         let below = div()
             .flex_none()
             .pl(px(10.))
@@ -937,7 +1082,6 @@ impl ChatView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(header)
             .child(
                 div()
                     .debug_selector(|| "stream".into())
@@ -958,18 +1102,29 @@ impl ChatView {
                     .size_full()
                     .p(px(GAP))
                     .flex()
-                    .gap(px(GAP))
-                    .child(stream)
-                    .children(chat.map(|chat| {
+                    .flex_col()
+                    .gap(px(8.))
+                    // Over the chat, too: the window's buttons aren't its own.
+                    .child(header)
+                    .child(
                         div()
-                            .flex_none()
-                            .w(px(CHAT_WIDTH))
-                            .rounded(px(22.))
-                            .overflow_hidden()
-                            .bg(palette::glass())
-                            .text_color(palette::text())
-                            .child(chat)
-                    })),
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .gap(px(GAP))
+                            .child(stream)
+                            .children(chat.map(|chat| {
+                                div()
+                                    .debug_selector(|| "chat-beside".into())
+                                    .flex_none()
+                                    .w(px(CHAT_WIDTH))
+                                    .rounded(px(22.))
+                                    .overflow_hidden()
+                                    .bg(palette::glass())
+                                    .text_color(palette::text())
+                                    .child(chat)
+                            })),
+                    ),
             );
         Some(whole.into_any_element())
     }

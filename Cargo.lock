@@ -5077,6 +5077,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 7.0.0",
+ "embed-resource",
  "env_logger",
  "futures-util",
  "getrandom 0.4.3",

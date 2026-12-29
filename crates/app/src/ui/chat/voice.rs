@@ -25,7 +25,7 @@ use super::super::widgets::{
     Look, choice, choices, floating, remark, round_button, switch_row, tip_on,
 };
 use super::super::{Globals, palette};
-use super::stream::{SharePanel, Watching};
+use super::stream::{Own, SharePanel, Watching};
 use super::{ChatView, Panel, Place};
 
 /// Give up on a call after this many failed attempts in a row.
@@ -56,6 +56,10 @@ pub struct VoiceUi {
     /// Share the computer's sound along with the screen.
     pub(super) share_sound: bool,
     pub(super) watching: Option<Watching>,
+    /// What you share, to look at yourself.
+    pub(super) own: Option<Own>,
+    #[cfg(test)]
+    pub(super) pretended_share: Option<nerve_proto::StreamInfo>,
     /// The watched stream fills the screen.
     pub(super) theater: bool,
     /// How long the buttons over it stay.
@@ -92,6 +96,9 @@ impl VoiceUi {
             quality: Quality::FULL_HD_60,
             share_sound: true,
             watching: None,
+            own: None,
+            #[cfg(test)]
+            pretended_share: None,
             theater: false,
             theater_bar_until: None,
             announce: false,
@@ -112,6 +119,7 @@ impl VoiceUi {
         self.spoke.clear();
         self.share_panel = None;
         self.watching = None;
+        self.own = None;
     }
 
     /// As if the last message had come long ago.
@@ -303,6 +311,7 @@ impl ChatView {
             Ok(Some(hint)) => self.notify_error(hint, cx),
             Err(ended) => self.call_ended(ended, cx),
         }
+        self.check_own(cx);
         if let Some(sound) = sound {
             self.play(sound);
         }
@@ -473,6 +482,8 @@ impl ChatView {
                 if name.is_some() || key == "escape" {
                     this.key_chosen(name, cx);
                 }
+                cx.stop_propagation();
+            } else if key == "escape" && this.stop_naming(window, cx) {
                 cx.stop_propagation();
             } else if key == "escape" && this.close_panels() {
                 cx.stop_propagation();

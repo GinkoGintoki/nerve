@@ -1,6 +1,7 @@
 //! The window's own frame. There's no system title bar: the top of every
 //! screen moves the window and has its buttons.
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Decorations, Div, InteractiveElement, IntoElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, Window, WindowControlArea, div, px,
@@ -24,7 +25,13 @@ pub fn has_buttons(window: &Window) -> bool {
             && matches!(window.window_decorations(), Decorations::Client { .. })
 }
 
-/// Minimize, maximize, close.
+/// How far the button that closes the window reaches beyond what can be seen
+/// of it: as far as it is from the window's corner on any screen. People throw
+/// the mouse in there without looking, when the window fills the screen.
+const REACH: f32 = 12.;
+
+/// Minimize, maximize, close. They belong to the window: never on a panel
+/// that looks as if it could be closed by itself.
 pub fn buttons(window: &Window) -> Option<impl IntoElement + use<>> {
     if !has_buttons(window) {
         return None;
@@ -33,6 +40,7 @@ pub fn buttons(window: &Window) -> Option<impl IntoElement + use<>> {
         let closes = area == WindowControlArea::Close;
         div()
             .id(id)
+            .relative()
             .flex_none()
             .size(px(44.))
             .rounded(px(12.))
@@ -62,6 +70,17 @@ pub fn buttons(window: &Window) -> Option<impl IntoElement + use<>> {
                 }
             })
             .child(icon(picture, size))
+            .when(closes, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .top(px(-REACH))
+                        .right(px(-REACH))
+                        .window_control_area(area),
+                )
+            })
     };
     let middle = if window.is_maximized() {
         "restore"
@@ -70,6 +89,7 @@ pub fn buttons(window: &Window) -> Option<impl IntoElement + use<>> {
     };
     Some(
         div()
+            .debug_selector(|| "window-buttons".into())
             .flex_none()
             // Whatever they lie on must not move the window here.
             .occlude()

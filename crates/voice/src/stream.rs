@@ -12,7 +12,9 @@ use futures_util::FutureExt;
 use libwebrtc::audio_frame::AudioFrame;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::native::yuv_helper;
-use libwebrtc::video_frame::{FrameMetadata, I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+use libwebrtc::video_frame::{
+    FrameMetadata, I420Buffer, VideoBuffer, VideoFormatType, VideoFrame, VideoRotation,
+};
 use libwebrtc::video_source::native::NativeVideoSource;
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -157,11 +159,104 @@ pub(crate) enum Way {
     Closed,
 }
 
+/// What you share, for your own eyes: it never leaves this computer. Whoever
+/// shows it asks for one picture at a time, each time the last one was drawn.
+/// So nothing is done for a window that isn't on screen.
+#[derive(Clone)]
+pub struct Mirror {
+    pictures: watch::Sender<Option<Arc<Picture>>>,
+    wish: Arc<Mutex<Wish>>,
+}
+
+#[derive(Default)]
+struct Wish {
+    /// How high the next picture may be, if one is wanted.
+    max_height: Option<u32>,
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl Default for Mirror {
+    fn default() -> Self {
+        let pictures = watch::channel(None).0;
+        let wish = Arc::default();
+        Self { pictures, wish }
+    }
+}
+
+impl Mirror {
+    /// Show one more picture, at least `every` so long after the last one.
+    pub fn ask(&self, max_height: u32, every: Duration) {
+        let mut wish = self.wish.lock().unwrap();
+        (wish.max_height, wish.every) = (Some(max_height), every);
+    }
+
+    pub fn pictures(&self) -> Pictures {
+        self.pictures.subscribe()
+    }
+
+    /// For tests: how high the picture may be that was asked for.
+    #[doc(hidden)]
+    pub fn asked(&self) -> Option<u32> {
+        self.wish.lock().unwrap().max_height
+    }
+
+    /// For tests: as if the last wish had been met.
+    #[doc(hidden)]
+    pub fn forget(&self) {
+        self.wish.lock().unwrap().max_height = None;
+    }
+
+    fn is_due(&self) -> bool {
+        let wish = self.wish.lock().unwrap();
+        let waited = wish.last.is_none_or(|last| last.elapsed() >= wish.every);
+        wish.max_height.is_some() && waited
+    }
+
+    /// Show this one, if it's time for the next.
+    fn offer(&self, picture: &mut I420Buffer) {
+        if !self.is_due() {
+            return;
+        }
+        let Some(max_height) = self.wish.lock().unwrap().max_height.take() else {
+            return;
+        };
+        let (width, height) = (picture.width(), picture.height());
+        let picture = if height > max_height.max(2) {
+            let height_now = max_height.max(2) & !1;
+            let width_now = (width as u64 * height_now as u64 / height as u64).max(2) as i32 & !1;
+            &mut picture.scale(width_now, height_now as i32)
+        } else {
+            picture
+        };
+        let _ = self
+            .pictures
+            .send(Some(Arc::new(to_picture(picture, None))));
+        self.wish.lock().unwrap().last = Some(Instant::now());
+    }
+
+    /// Nothing is shared any more.
+    pub(crate) fn clear(&self) {
+        *self.wish.lock().unwrap() = Wish::default();
+        let _ = self.pictures.send(None);
+    }
+}
+
+/// What the next captured picture is good for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    ForNobody,
+    /// Only for whoever shares, to see what they share.
+    ForYou,
+    ForViewers,
+}
+
 /// Takes captured pictures to the encoder.
 #[derive(Clone)]
 pub struct FrameSink {
     way: Arc<Mutex<Way>>,
     outlet: Outlet,
+    mirror: Mirror,
     /// The first picture is through. It always goes as far as the encoder:
     /// opening our own takes a moment, which no viewer then waits for, and
     /// libwebrtc makes up black pictures until it's given one.
@@ -176,12 +271,14 @@ impl FrameSink {
     pub(crate) fn new(
         way: Arc<Mutex<Way>>,
         outlet: Outlet,
+        mirror: Mirror,
         quality: Quality,
         updates: UnboundedSender<Update>,
     ) -> Self {
         Self {
             way,
             outlet,
+            mirror,
             ready: Arc::default(),
             max_height: quality.max_height,
             fps: quality.fps,
@@ -196,16 +293,22 @@ impl FrameSink {
         let _ = self.updates.send(Update::ShareEnded(why.to_owned()));
     }
 
-    /// Whether pictures are of any use now. Those pushed anyway are dropped.
-    pub fn wants_pictures(&self) -> bool {
-        self.outlet.is_wanted() || !self.ready.load(Ordering::Relaxed)
+    /// What pictures are good for now. Those for nobody are dropped.
+    pub fn wanted(&self) -> Wanted {
+        if self.outlet.is_wanted() || !self.ready.load(Ordering::Relaxed) {
+            Wanted::ForViewers
+        } else if self.mirror.is_due() {
+            Wanted::ForYou
+        } else {
+            Wanted::ForNobody
+        }
     }
 
     /// A captured picture, 4 bytes per pixel in B, G, R, A order (what
     /// screen capture gives on every system).
     pub fn push_bgra(&self, data: &[u8], stride: u32, width: u32, height: u32) {
         let (width, height) = (width & !1, height & !1);
-        if width == 0 || height == 0 || !self.wants_pictures() {
+        if width == 0 || height == 0 || self.wanted() == Wanted::ForNobody {
             return;
         }
         let mut full = I420Buffer::new(width, height);
@@ -229,16 +332,21 @@ impl FrameSink {
 
     /// A picture already in the encoder's format.
     pub fn push_i420(&self, mut picture: I420Buffer) {
-        if !self.wants_pictures() {
+        let wanted = self.wanted();
+        if wanted == Wanted::ForNobody {
             return;
         }
         let (width, height) = (picture.width(), picture.height());
-        let picture = if height > self.max_height {
+        let mut picture = if height > self.max_height {
             let scaled_width = (width as u64 * self.max_height as u64 / height as u64) as i32 & !1;
             picture.scale(scaled_width, self.max_height as i32)
         } else {
             picture
         };
+        self.mirror.offer(&mut picture);
+        if wanted != Wanted::ForViewers {
+            return;
+        }
         let time_us = self.started.elapsed().as_micros() as i64;
         self.ready.store(true, Ordering::Relaxed);
         let source = match &mut *self.way.lock().unwrap() {
@@ -336,6 +444,16 @@ impl Picture {
     }
 }
 
+/// In the format that windows show.
+pub(crate) fn to_picture(from: &(impl VideoBuffer + ?Sized), delay_us: Option<u64>) -> Picture {
+    let (width, height) = (from.width(), from.height());
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    // libyuv's "ARGB" is B, G, R, A in memory.
+    let format = VideoFormatType::ARGB;
+    from.to_argb(format, &mut bgra, width * 4, width as i32, height as i32);
+    Picture::new(width, height, bgra, delay_us)
+}
+
 /// The newest picture, or `None` when nothing is being watched.
 pub type Pictures = tokio::sync::watch::Receiver<Option<Arc<Picture>>>;
 
@@ -349,6 +467,49 @@ pub(crate) fn wall_clock_us() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seeing your own stream wakes up neither the encoder nor the network,
+    /// and costs nothing while its window isn't drawn.
+    #[test]
+    fn your_own_pictures_go_nowhere_else() {
+        let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+        let mirror = Mirror::default();
+        let way = Arc::new(Mutex::new(Way::Closed));
+        let quality = Quality::HD_30;
+        let sink = FrameSink::new(way, Outlet::default(), mirror.clone(), quality, updates);
+        // Orange, wider than usual.
+        let page = [0, 128, 255, 255].repeat(2560 * 1080);
+        let push = || sink.push_bgra(&page, 2560 * 4, 2560, 1080);
+        let mut pictures = mirror.pictures();
+
+        // The first one always goes to the encoder.
+        assert_eq!(sink.wanted(), Wanted::ForViewers);
+        push();
+        assert_eq!(sink.wanted(), Wanted::ForNobody);
+        assert!(pictures.borrow_and_update().is_none(), "nobody asked");
+
+        for (asked, size) in [(120, (284, 120)), (u32::MAX, (1706, 720))] {
+            mirror.ask(asked, Duration::ZERO);
+            assert_eq!(sink.wanted(), Wanted::ForYou);
+            push();
+            let picture = pictures.borrow_and_update().clone().unwrap();
+            assert_eq!((picture.width, picture.height), size);
+            let bgra = picture.take();
+            assert_eq!(bgra.len() as u32, size.0 * size.1 * 4);
+            for (is, was) in bgra[..3].iter().zip(&page) {
+                assert!(is.abs_diff(*was) < 12, "{:?}", &bgra[..4]);
+            }
+            // One at a time.
+            assert_eq!(sink.wanted(), Wanted::ForNobody);
+            push();
+            assert!(!pictures.has_changed().unwrap());
+        }
+        mirror.ask(120, Duration::from_secs(60));
+        assert_eq!(sink.wanted(), Wanted::ForNobody, "too early");
+
+        mirror.clear();
+        assert!(pictures.borrow_and_update().is_none(), "the share is over");
+    }
 
     #[test]
     fn webrtc_expects_about_as_many_pictures_as_will_come() {

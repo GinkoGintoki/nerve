@@ -5,17 +5,20 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    Bounds, Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, size,
+};
 use gpui_component::Root;
-use nerve_app::client::Api;
+use nerve_app::client::{Api, GatewayUpdate};
 use nerve_app::config::{self, SavedSession};
 use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
 use nerve_update::Version;
 use nerve_voice::sounds::Sound;
-use nerve_voice::stream::Quality;
+use nerve_voice::stream::{Mirror, Quality};
 
 use super::super::{Globals, art, frame};
+use super::channels::Named;
 use super::stream::SharePanel;
 use super::{ChatEvent, ChatView, Panel, sidebar};
 
@@ -197,6 +200,24 @@ impl Window {
         self.event(cx, ServerEvent::VoiceState { state });
     }
 
+    /// You may change the channels.
+    fn become_admin(&self, cx: &mut VisualTestContext) {
+        let mut me = user(ME, "me");
+        me.role = Role::Admin;
+        self.event(cx, ServerEvent::UserUpdated { user: me });
+    }
+
+    /// You share something, as far as the window knows.
+    fn share(&self, cx: &mut VisualTestContext, title: &str) -> Mirror {
+        let mirror = Mirror::default();
+        self.update(cx, |view, cx| {
+            view.voice.pretended_share = in_voice(ME, Some(title)).stream;
+            view.show_own(mirror.clone(), false, cx);
+        });
+        self.shares(cx, ME, Some(title));
+        mirror
+    }
+
     fn watch_stella(&self, cx: &mut VisualTestContext) {
         self.update(cx, |view, cx| {
             view.open_stream(STELLA, tokio::sync::watch::channel(None).1, cx)
@@ -369,6 +390,81 @@ fn buttons_to_watch_fit_and_cover_nothing(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn you_see_what_you_share(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(!shown(cx, "own-stream"));
+    window.share(cx, "Chrome");
+    for (width, height) in [(1180., 760.), (1920., 1080.)] {
+        resize(cx, width, height);
+        let what = format!("{width}×{height}");
+        let (scene, own) = (place(cx, "scene"), place(cx, "own-stream"));
+        assert!(own.size.height >= px(60.), "{what}: {own:?}");
+        assert!(own.is_contained_within(&scene), "{what}: {own:?}");
+        assert!(own.bottom() <= place(cx, "sharing").top(), "{what}");
+        for part in ["people-in-voice", "invitations", "voice-status"] {
+            assert!(!overlap(own, place(cx, part)), "{what}: over {part}");
+        }
+        if cx.update(|window, _| frame::has_buttons(window)) {
+            assert!(own.top() >= place(cx, "window-buttons").bottom(), "{what}");
+        }
+    }
+
+    // Large, by the small one or by the mark at your own name.
+    for button in ["own-stream", "live-1"] {
+        resize(cx, 1180., 760.);
+        click(cx, button);
+        assert!(shown(cx, "stream") && !shown(cx, "own-stream"), "{button}");
+        assert!(shown(cx, "stop-share"), "{button}");
+        assert!(!shown(cx, "stream-volume") && !shown(cx, "stream-silent"));
+        for (width, height) in [(1180., 760.), (760., 480.)] {
+            resize(cx, width, height);
+            let (controls, stream) = (place(cx, "stream-controls"), place(cx, "stream"));
+            assert!(controls.top() >= stream.bottom() && controls.right() <= px(width));
+        }
+        resize(cx, 1180., 760.);
+        // Two ways back, and neither leaves it running behind the page.
+        let back = match button {
+            "own-stream" => "stop-watching",
+            _ => "show-channels",
+        };
+        click(cx, back);
+        assert!(shown(cx, "own-stream") && !shown(cx, "stream"), "{back}");
+        assert!(!shown(cx, "hidden-stream"), "{back}");
+    }
+
+    // It goes away with the share, wherever you are.
+    click(cx, "own-stream");
+    window.update(cx, |view, cx| {
+        view.voice.pretended_share = None;
+        view.stop_share(cx);
+    });
+    assert!(shown(cx, "scene") && !shown(cx, "own-stream") && !shown(cx, "sharing"));
+}
+
+/// Pictures of your own stream are made only when they're asked for.
+#[gpui::test]
+fn your_own_stream_is_asked_for_only_while_its_drawn(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let mirror = window.share(cx, "Chrome");
+    let asked = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        mirror.asked()
+    };
+    // As sharp as the display (the test's has twice the pixels).
+    let height = f32::from(place(cx, "own-stream").size.height);
+    assert_eq!(asked(cx), Some((height * 2.) as u32));
+    click(cx, "own-stream");
+    assert_eq!(asked(cx), Some(u32::MAX));
+
+    // Not while a friend's stream has its place.
+    click(cx, "stop-watching");
+    window.watch_stella(cx);
+    mirror.forget();
+    window.update(cx, |_, cx| cx.notify());
+    assert_eq!(asked(cx), None);
+}
+
 /// On Windows the system moves the window, but only if the app doesn't keep
 /// the press on its top to itself.
 #[gpui::test]
@@ -382,11 +478,43 @@ fn the_top_moves_the_window(cx: &mut TestAppContext) {
     moves(cx, "voice-title");
     window.watch_stella(cx);
     moves(cx, "stream-title");
-    moves(cx, "chat-title");
     click(cx, "chat-beside-stream");
     moves(cx, "stream-title");
     window.update(cx, |view, cx| view.leave_voice(cx));
     moves(cx, "no-call");
+}
+
+/// The cross in the corner closes Nerve. On the chat's panel it looked as if
+/// it closed the chat.
+#[gpui::test]
+fn the_windows_buttons_lie_on_no_panel(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    if !cx.update(|window, _| frame::has_buttons(window)) {
+        return; // the system draws them
+    }
+    let panels = ["chat-beside", "stream"];
+    for (width, height) in [(1180., 760.), (1000., 480.), (760., 480.), (1920., 1080.)] {
+        resize(cx, width, height);
+        let what = format!("{width}×{height}");
+        let buttons = place(cx, "window-buttons");
+        // In the corner, whether or not there's a chat below.
+        assert_eq!(buttons.right(), px(width - 12.), "{what}");
+        assert_eq!(buttons.top(), px(13.), "{what}");
+        for panel in &panels[usize::from(width < 1000.)..] {
+            let panel_at = place(cx, panel);
+            assert!(panel_at.top() >= buttons.bottom(), "{what}: {panel}");
+        }
+        assert!(!overlap(buttons, place(cx, "stream-title")), "{what}");
+    }
+
+    resize(cx, 1180., 760.);
+    let beside = place(cx, "stream").size;
+    click(cx, "hide-chat");
+    assert!(shown(cx, "stream") && !shown(cx, "chat-beside"));
+    let alone = place(cx, "stream").size;
+    assert!(alone.width > beside.width && alone.height == beside.height);
+    assert!(shown(cx, "chat-beside-stream"), "no way to get it back");
 }
 
 #[gpui::test]
@@ -944,6 +1072,130 @@ fn long_messages_wrap(cx: &mut TestAppContext) {
 
 /// Who is in a voice channel is shown inside of its card, whether it's one
 /// person or thirty.
+fn right_click(cx: &mut VisualTestContext, what: &'static str) {
+    let at = place(cx, what).center();
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Whose name is being typed, and what is in the field.
+fn naming(window: &Window, cx: &mut VisualTestContext) -> Option<(Named, String)> {
+    let read = |view: &ChatView, cx: &gpui::App| {
+        let naming = view.naming.as_ref()?;
+        Some((naming.what, naming.input.read(cx).value().to_string()))
+    };
+    window.view.read_with(cx, read)
+}
+
+#[gpui::test]
+fn admins_make_channels_of_both_kinds(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    assert!(!shown(cx, "new-channel") && !shown(cx, "new-voice-channel"));
+    window.become_admin(cx);
+    for (button, kind, above, below) in [
+        (
+            "new-voice-channel",
+            ChannelKind::Voice,
+            "voice-channel-2",
+            "new-channel",
+        ),
+        ("new-channel", ChannelKind::Text, "channel-1", "me"),
+    ] {
+        click(cx, button);
+        let expected = Some((Named::New(kind), String::new()));
+        assert_eq!(naming(&window, cx), expected, "{button}");
+        let field = place(cx, "channel-name");
+        // Where the channel will be.
+        assert!(field.top() >= place(cx, above).bottom(), "{button}");
+        assert!(field.bottom() <= place(cx, below).top(), "{button}");
+        cx.simulate_input("Кино");
+        assert_eq!(naming(&window, cx).unwrap().1, "Кино");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(naming(&window, cx), None);
+        // And the keyboard is back at the messages.
+        cx.simulate_input("x");
+    }
+    let read = |view: &ChatView, cx: &gpui::App| view.composer.read(cx).value().to_string();
+    assert_eq!(window.view.read_with(cx, read), "xx");
+}
+
+#[gpui::test]
+fn a_right_click_renames_or_deletes_a_channel(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let menu = |cx: &mut VisualTestContext| shown(cx, "channel-menu");
+    right_click(cx, "channel-1");
+    assert!(!menu(cx), "for admins only");
+
+    window.become_admin(cx);
+    window.update(cx, |view, _| view.voice.forget_call());
+    for (row, id, name) in [
+        ("channel-1", TEXT, "general"),
+        ("voice-channel-2", VOICE, "General"),
+    ] {
+        right_click(cx, row);
+        // The window moves, the menu stays where the mouse was.
+        assert!(cx.debug_bounds("channel-menu").is_some(), "{row}");
+        assert!(
+            window
+                .view
+                .read_with(cx, |v, _| v.is_open(Panel::Channel(id)))
+        );
+        let joined = window.view.read_with(cx, |v, _| v.voice.channel());
+        assert_eq!(joined, None, "a right click isn't a click");
+
+        click(cx, "rename-channel");
+        assert_eq!(
+            naming(&window, cx),
+            Some((Named::Existing(id), name.into()))
+        );
+        assert!(
+            !window
+                .view
+                .read_with(cx, |v, _| v.is_open(Panel::Channel(id)))
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        right_click(cx, row);
+        click(cx, "delete-channel");
+        let asked = |view: &ChatView, _: &gpui::App| view.is_open(Panel::Channel(id));
+        assert!(window.view.read_with(cx, asked), "gone without asking");
+        click(cx, "keep-channel");
+        assert!(!window.view.read_with(cx, asked));
+        assert!(
+            window
+                .view
+                .read_with(cx, |v, _| v.chat.channel(id).is_some())
+        );
+    }
+}
+
+#[gpui::test]
+fn renamed_and_deleted_channels_leave_nothing_behind(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    let placeholder = |cx: &mut VisualTestContext| {
+        window
+            .view
+            .read_with(cx, |view, _| view.placeholder.clone())
+    };
+    assert_eq!(placeholder(cx), "Message #general");
+    let update = |cx: &mut VisualTestContext, event| {
+        let event = GatewayUpdate::Event(Box::new(event));
+        window.update(cx, |view, cx| view.on_gateway(event, cx));
+    };
+    let channel = channel(TEXT, "chatter", ChannelKind::Text);
+    update(cx, ServerEvent::ChannelUpdated { channel });
+    assert_eq!(placeholder(cx), "Message #chatter");
+
+    let gone = ServerEvent::ChannelDeleted { channel_id: TEXT };
+    update(cx, gone);
+    let current = window.view.read_with(cx, |view, _| view.current);
+    assert_eq!(current, None, "the last one");
+    assert_eq!(placeholder(cx), "No channel to write in");
+}
+
 #[gpui::test]
 fn everyones_faces_stay_on_the_channels_card(cx: &mut TestAppContext) {
     let (window, cx) = Window::open(cx);
