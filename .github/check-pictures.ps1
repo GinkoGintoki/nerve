@@ -19,15 +19,31 @@ $failed = @()
 Add-Type -AssemblyName System.Windows.Forms
 $clipboard = [System.Windows.Forms.Clipboard]
 
-# How much of one processor core the app takes, and its own memory.
+# How much processor time each thread has had.
+function Get-Threads($p) {
+    $times = @{}
+    foreach ($t in $p.Threads) {
+        try { $times[$t.Id] = $t.TotalProcessorTime.TotalSeconds } catch {} # just ended
+    }
+    $times
+}
+
+# How much of one processor core the app takes, and of that what unpacks
+# animations; and its own memory.
 function Measure-Nerve($p, $what, $seconds) {
     $p.Refresh()
     $before = $p.TotalProcessorTime
+    $threads = Get-Threads $p
     Start-Sleep -Seconds $seconds
     $p.Refresh()
     $core = ($p.TotalProcessorTime - $before).TotalSeconds / $seconds * 100
+    $unpacking = 0
+    foreach ($t in (Get-Threads $p).GetEnumerator()) {
+        if ([Win]::ThreadName($t.Key) -eq "animation") { $unpacking += $t.Value - $threads[$t.Key] }
+    }
+    $unpacking = $unpacking / $seconds * 100
     $memory = $p.PrivateMemorySize64 / 1MB
-    Write-Host ("{0}: {1:N0} % of a core, {2:N0} MB" -f $what, $core, $memory)
+    Write-Host ("{0}: {1:N0} % of a core ({2:N0} % for unpacking), {3:N0} MB" -f $what, $core, $unpacking, $memory)
     @{ core = $core; memory = $memory }
 }
 
@@ -43,7 +59,7 @@ function Send-Keys([byte[]] $keys) {
 }
 $Ctrl, $C, $V, $Enter, $Escape = 0x11, 0x43, 0x56, 0x0D, 0x1B
 
-function Get-Newest { @(Invoke-RestMethod "$api/channels/$channel/messages?limit=50" -Headers $headers)[-1] }
+function Get-Newest { (Invoke-RestMethod "$api/channels/$channel/messages?limit=50" -Headers $headers)[-1] }
 
 # Paste, send, and wait until the server has it.
 function Send-Pasted($p) {
@@ -68,7 +84,8 @@ $s = Start-Server $address
 try {
     $config = Join-Path $folder "signed-in"
     $headers = @{ Authorization = "Bearer $(New-Account $s $address $config)" }
-    $channel = @(Invoke-RestMethod "$api/channels" -Headers $headers | Where-Object kind -eq "text")[0].id
+    # In brackets, or the whole list goes on as one thing.
+    $channel = @((Invoke-RestMethod "$api/channels" -Headers $headers) | Where-Object kind -eq "text")[0].id
 
     $p = Start-Nerve $config
     $empty = Measure-Nerve $p "empty channel" 4
@@ -82,6 +99,7 @@ try {
     Move-MouseIn $p 700 400
     foreach ($by in 120, -120) {
         foreach ($step in 1..60) { [Win]::Wheel($by * 2); Start-Sleep -Milliseconds 100 }
+        if ($by -gt 0) { Save-Window $p "smoke-pictures-above.png" }
     }
     $all = Measure-Nerve $p "after 50 pictures" 4
     Test-That "50 pictures take less than 400 MB" ($all.memory - $empty.memory -lt 400)

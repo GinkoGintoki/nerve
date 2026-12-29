@@ -17,6 +17,19 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] static extern void mouse_event(uint what, int x, int y, int d, IntPtr e);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint what, IntPtr e);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern int GetThreadDescription(IntPtr t, out IntPtr name);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    public static string ThreadName(int id) {
+        IntPtr t = OpenThread(0x800, false, id), name = IntPtr.Zero;
+        if (t == IntPtr.Zero) return "";
+        GetThreadDescription(t, out name);
+        CloseHandle(t);
+        string said = name == IntPtr.Zero ? "" : Marshal.PtrToStringUni(name);
+        LocalFree(name);
+        return said;
+    }
     public static void Down() { mouse_event(2, 0, 0, 0, IntPtr.Zero); }
     public static void Up() { mouse_event(4, 0, 0, 0, IntPtr.Zero); }
     public static void Wheel(int by) { mouse_event(0x800, 0, 0, by, IntPtr.Zero); }
@@ -83,7 +96,8 @@ function Save-Window($p, $name) {
 function Start-Server($address) {
     $out = Join-Path $folder "server.out"
     $env:NERVE_GITHUB_REPO = ""
-    $s = Start-Process $Server -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err" `
+    # Its console would lie over the app.
+    $s = Start-Process $Server -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError "$out.err" `
         -ArgumentList "--listen", $address, "--data-dir", (Join-Path $folder "data")
     foreach ($try in 1..40) {
         Start-Sleep -Milliseconds 250
