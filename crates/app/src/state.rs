@@ -362,6 +362,15 @@ impl Chat {
         }
     }
 
+    /// It's on its way once more.
+    pub fn retry_pending(&mut self, channel: ChannelId, nonce: &str) {
+        if let Some(log) = self.logs.get_mut(&channel)
+            && let Some(pending) = log.pending.iter_mut().find(|p| p.nonce == nonce)
+        {
+            pending.error = None;
+        }
+    }
+
     pub fn dismiss_pending(&mut self, channel: ChannelId, nonce: &str) {
         if let Some(log) = self.logs.get_mut(&channel) {
             log.pending.retain(|p| p.nonce != nonce);
@@ -444,6 +453,7 @@ mod tests {
             reply_to: None,
             created_at: at,
             edited_at: None,
+            pictures: Vec::new(),
         }
     }
 

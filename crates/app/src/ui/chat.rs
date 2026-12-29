@@ -4,6 +4,7 @@
 
 mod channels;
 mod people;
+mod pictures;
 mod profile;
 mod scene;
 mod sidebar;
@@ -24,10 +25,11 @@ use gpui::{
     Styled, StyledText, Window, div, list, px,
 };
 use gpui_component::WindowExt;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, Paste};
 use gpui_component::notification::Notification;
-use nerve_app::client::{Api, Gateway, GatewayUpdate, PAGE_SIZE, Page, new_nonce};
+use nerve_app::client::{Api, Gateway, GatewayUpdate, PAGE_SIZE, Page};
 use nerve_app::config::SavedSession;
+use nerve_app::outgoing::Outgoing;
 use nerve_app::state::{Change, Chat, continues, splice_between};
 use nerve_proto::{
     ChannelId, ChannelKind, ClientEvent, MESSAGE_MAX, Message, MessageId, ServerEvent, User, UserId,
@@ -132,6 +134,7 @@ pub struct ChatView {
     clicked_away: Option<(Panel, Instant)>,
     update: update::UpdateUi,
     profile: profile::ProfileUi,
+    pictures: pictures::PicturesUi,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -190,11 +193,14 @@ impl ChatView {
             clicked_away: None,
             update: update::UpdateUi::default(),
             profile: profile::ProfileUi::default(),
+            pictures: pictures::PicturesUi::default(),
         };
         art::forget_photos();
         view.connect(cx);
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
             this.in_front = window.is_window_active();
+            // Animations stand still in the background, and go on now.
+            cx.notify();
         })
         .detach();
 
@@ -216,7 +222,8 @@ impl ChatView {
                 let alive = this.update(cx, |this, cx| {
                     this.look_for_update_if_due(cx);
                     let typing = this.typing_names().len();
-                    if typing != this.shown_typing
+                    if this.pictures.tidy(Instant::now())
+                        || typing != this.shown_typing
                         || matches!(this.connection, Connection::Lost { .. })
                     {
                         cx.notify();
@@ -288,6 +295,7 @@ impl ChatView {
                     self.connection = Connection::Online;
                     self.look_for_update_soon();
                     self.voice_gateway_back(cx);
+                    self.pictures.retry();
                     let keep = self.current.filter(|id| {
                         self.chat
                             .channel(*id)
@@ -413,7 +421,7 @@ impl ChatView {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel) = self.current else { return };
         let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && !self.pictures.any_chosen() {
             return;
         }
         if text.chars().count() > MESSAGE_MAX {
@@ -423,36 +431,21 @@ impl ChatView {
             );
             return;
         }
+        let Some(pictures) = self.take_chosen() else {
+            return;
+        };
         self.composer
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.write_on(window, cx);
         self.last_typing_sent = None;
 
-        let nonce = new_nonce();
-        self.chat.add_pending(channel, nonce.clone(), text.clone());
+        let message = Outgoing::new(channel, text.clone(), pictures);
+        self.chat.add_pending(channel, message.nonce.clone(), text);
+        self.start_sending(message, cx);
         self.sync_rows();
         self.list
             .scroll_to_reveal_item(self.rows.len().saturating_sub(1));
         cx.notify();
-
-        let api = self.api.clone();
-        let request = {
-            let nonce = nonce.clone();
-            on_tokio(
-                cx,
-                async move { api.send_message(channel, &text, &nonce).await },
-            )
-        };
-        cx.spawn(async move |this, cx| {
-            let result = request.await.map_err(|e| e.to_string());
-            let _ = this.update(cx, |this, cx| {
-                this.chat.send_finished(channel, &nonce, result);
-                if this.current == Some(channel) {
-                    this.sync_rows();
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn maybe_send_typing(&mut self, cx: &mut Context<Self>) {
@@ -648,12 +641,7 @@ impl ChatView {
 
     // ── Rendering ───────────────────────────────────────────────────────
 
-    fn render_row(
-        &mut self,
-        ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(channel) = self.current else {
             return div().into_any_element();
         };
@@ -707,13 +695,14 @@ impl ChatView {
                 let Ok(pos) = log.messages.binary_search_by_key(&id, |m| m.id) else {
                     return div().into_any_element();
                 };
-                let message = &log.messages[pos];
+                let message = log.messages[pos].clone();
                 let previous = pos.checked_sub(1).map(|p| &log.messages[p]);
-                let grouped = continues(previous, message);
+                let grouped = continues(previous, &message);
                 let me = self.chat.me.as_ref();
                 let can_delete =
                     me.is_some_and(|me| me.id == message.author_id || me.role.is_admin());
-                self.message_row(message, grouped, can_delete, narrow, cx)
+                let pictures = self.render_pictures(&message.pictures, narrow, window, cx);
+                self.message_row(&message, pictures, grouped, can_delete, narrow, cx)
             }
             Row::Pending(nonce) => {
                 let Some(pending) = log.and_then(|l| l.pending.iter().find(|p| p.nonce == nonce))
@@ -726,39 +715,44 @@ impl ChatView {
                 } else {
                     palette::muted()
                 };
-                let note = match failed {
-                    None => div().child("sending…"),
-                    Some(error) => {
-                        let nonce = nonce.clone();
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(format!("Not sent: {error}"))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("dismiss-{nonce}")))
-                                    .debug_selector(|| "dismiss".into())
-                                    .h(px(28.))
-                                    .px(px(12.))
-                                    .rounded_full()
-                                    .bg(palette::field())
-                                    .flex()
-                                    .items_center()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette::text())
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(palette::chosen()))
-                                    .child("Dismiss")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.chat.dismiss_pending(channel, &nonce);
-                                        this.sync_rows();
-                                        cx.notify();
-                                    })),
-                            )
-                    }
+                let button = |name: &'static str, label: &'static str| {
+                    div()
+                        .id(SharedString::from(format!("{name}-{nonce}")))
+                        .debug_selector(move || name.into())
+                        .flex_none()
+                        .h(px(28.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(palette::field())
+                        .flex()
+                        .items_center()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette::text())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(palette::chosen()))
+                        .child(label)
                 };
+                let (again, away) = (nonce.clone(), nonce.clone());
+                let dismiss = cx.listener(move |this, _, _, cx| this.call_off(channel, &away, cx));
+                let line = div().flex().flex_wrap().items_center().gap(px(10.));
+                let note = match (failed, self.percent_of(&nonce)) {
+                    (None, None) => div().child("sending…"),
+                    (None, Some(percent)) => line
+                        .py(px(4.))
+                        .child(pictures::progress_line(percent))
+                        .child(format!("sending… {percent}%"))
+                        .child(button("cancel", "Cancel").on_click(dismiss)),
+                    (Some(error), _) => line
+                        .child(format!("Not sent: {error}"))
+                        .child(button("try-again", "Try again").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.try_again(channel, again.clone(), cx);
+                            },
+                        )))
+                        .child(button("dismiss", "Dismiss").on_click(dismiss)),
+                };
+                let text = pending.content.clone();
+                let pictures = self.render_sending(&nonce, narrow);
                 let (avatar, gap) = avatar_and_gap(narrow);
                 div()
                     .w_full()
@@ -766,7 +760,10 @@ impl ChatView {
                     .pl(px(side + avatar + gap))
                     .pr(px(side))
                     .text_color(color)
-                    .child(div().whitespace_normal().child(pending.content.clone()))
+                    .when(!text.is_empty(), |d| {
+                        d.child(div().whitespace_normal().child(text))
+                    })
+                    .children(pictures)
                     .child(note.text_size(px(13.)))
                     .into_any_element()
             }
@@ -776,6 +773,7 @@ impl ChatView {
     fn message_row(
         &self,
         message: &Message,
+        pictures: Option<Div>,
         grouped: bool,
         can_delete: bool,
         narrow: bool,
@@ -799,11 +797,13 @@ impl ChatView {
             text.push_str("  (edited)");
         }
         let edited = HighlightStyle::color(palette::muted());
-        let body = div()
+        let shown = !text.is_empty();
+        let text = div()
             .debug_selector(|| format!("text-{id}"))
             .max_w(px(820.))
             .whitespace_normal()
             .child(StyledText::new(text.clone()).with_highlights([(written..text.len(), edited)]));
+        let body = div().when(shown, |d| d.child(text)).children(pictures);
 
         let delete = can_delete.then(|| {
             div()
@@ -961,7 +961,12 @@ impl ChatView {
 
     /// The text channel: messages and the field to write in. `narrow` is
     /// next to a stream.
-    fn render_text_channel(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_text_channel(
+        &self,
+        narrow: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = self
             .current
             .and_then(|id| self.chat.channel(id))
@@ -1025,16 +1030,14 @@ impl ChatView {
             cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)),
         )
         .size_full();
-        let composer = div()
-            .debug_selector(|| "composer".into())
-            .key_context("Composer")
-            .on_action(cx.listener(|this, _: &Send, window, cx| this.send(window, cx)))
-            .p(px(6.))
-            .rounded(px(18.))
-            .bg(palette::field())
+        let line = div()
             .flex()
             .items_end()
             .gap(px(6.))
+            .child(
+                round_button("add-pictures", "picture", "Add pictures", Look::Plain, 40.)
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_pictures(window, cx))),
+            )
             .child(
                 div()
                     .flex_1()
@@ -1048,6 +1051,21 @@ impl ChatView {
                 round_button("send", "send", "Send", Look::Accent, 40.)
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             );
+        let composer = div()
+            .debug_selector(|| "composer".into())
+            .key_context("Composer")
+            .on_action(cx.listener(|this, _: &Send, window, cx| this.send(window, cx)))
+            // Before the field takes it: it only knows text.
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.paste_pictures(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .p(px(6.))
+            .rounded(px(18.))
+            .bg(palette::field())
+            .children(self.render_chosen(window, cx))
+            .child(line);
 
         div()
             .size_full()
@@ -1085,6 +1103,14 @@ impl ChatView {
             self.render_share_panel(place, window, cx),
         ];
         panels.into_iter().flatten().collect()
+    }
+
+    /// A click next to the message field takes the keyboard away from it.
+    fn write_on(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_shown {
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
     }
 
     /// Give the keyboard to the composer, or to the stream while there's
@@ -1127,6 +1153,8 @@ impl Render for ChatView {
         }
         self.shown_typing = self.typing_names().len();
         self.check_theater(window, cx);
+        self.pictures.drop_outdated(window);
+        self.picture_deleted(window, cx);
 
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -1139,18 +1167,23 @@ impl Render for ChatView {
             .with_voice_keys(div().track_focus(&self.stream_focus), cx)
             .relative()
             .size_full();
+        let viewer = self.render_viewer(window, cx);
+        let drop_here = chat_shown && viewer.is_none();
+        let drop_here = drop_here.then(|| self.render_drop_here(cx));
 
         if shows_stream {
             let page = if theater {
                 self.render_theater(cx)
             } else {
-                let chat = chat_shown.then(|| self.render_text_channel(true, cx));
+                let chat = chat_shown.then(|| self.render_text_channel(true, window, cx));
                 self.render_stream(chat, window, cx)
             };
             let place = self.place_over_stream(chat_shown, height);
             return root
                 .children(page)
-                .children(self.render_panels(place, window, cx));
+                .children(self.render_panels(place, window, cx))
+                .children(viewer)
+                .children(drop_here);
         }
 
         let scene = self.scene(window);
@@ -1190,7 +1223,7 @@ impl Render for ChatView {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .child(self.render_text_channel(false, cx)),
+                            .child(self.render_text_channel(false, window, cx)),
                     ),
             );
         root.child(page)
@@ -1200,6 +1233,8 @@ impl Render for ChatView {
             .when(self.people_open, |d| {
                 d.child(self.render_people(people, cx))
             })
+            .children(viewer)
+            .children(drop_here)
     }
 }
 

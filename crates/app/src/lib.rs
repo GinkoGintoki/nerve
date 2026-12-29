@@ -3,8 +3,11 @@
 
 pub mod avatar;
 pub mod client;
+pub mod clipboard;
 pub mod config;
 pub mod logging;
+pub mod outgoing;
+pub mod pictures;
 pub mod sounds;
 pub mod state;
 pub mod updater;

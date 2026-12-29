@@ -277,6 +277,19 @@ impl Render for NerveApp {
     }
 }
 
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", chat::Send, Some("Composer > Input")),
+        KeyBinding::new(
+            "shift-enter",
+            gpui_component::input::Enter { secondary: false },
+            Some("Composer > Input"),
+        ),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]);
+}
+
 pub fn run(
     runtime: tokio::runtime::Handle,
     config_dir: PathBuf,
@@ -299,16 +312,7 @@ pub fn run(
             config_dir,
             updater,
         });
-        cx.bind_keys([
-            KeyBinding::new("enter", chat::Send, Some("Composer > Input")),
-            KeyBinding::new(
-                "shift-enter",
-                gpui_component::input::Enter { secondary: false },
-                Some("Composer > Input"),
-            ),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
+        bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let screen = cx.primary_display().map(|d| d.bounds().size);

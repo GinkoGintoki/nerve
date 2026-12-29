@@ -1,6 +1,8 @@
 //! What the window shows, checked in GPUI's simulated window: nothing
 //! appears on the screen, and nothing is sent or recorded.
 
+mod pictures;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -75,6 +77,7 @@ fn hi(author_id: i64, channel_id: i64) -> ServerEvent {
         reply_to: None,
         created_at: 0,
         edited_at: None,
+        pictures: Vec::new(),
     };
     let nonce = None;
     ServerEvent::MessageCreated { message, nonce }
@@ -105,6 +108,7 @@ impl Window {
         config::save(config.path(), &remembered).unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
+            super::super::bind_keys(cx);
             cx.set_global(Globals {
                 runtime: RUNTIME.handle().clone(),
                 config_dir: config.path().to_owned(),
@@ -1043,6 +1047,7 @@ fn long_messages_wrap(cx: &mut TestAppContext) {
         reply_to: None,
         created_at: 0,
         edited_at: Some(1),
+        pictures: Vec::new(),
     };
     window.update(cx, |view, _| {
         let page = vec![
