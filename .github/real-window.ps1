@@ -10,7 +10,6 @@ public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out Rect r);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr w);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);

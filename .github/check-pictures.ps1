@@ -48,6 +48,25 @@ function Measure-Nerve($p, $what, $seconds) {
 # In cycles a second.
 $speed = 1e6 * (Get-ItemProperty "HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0")."~MHz"
 
+# How often a second a stripe near the end of the chat looks different.
+function Measure-Changes($p) {
+    $place = Get-Place $p.MainWindowHandle
+    $stripe = New-Object System.Drawing.Bitmap 400, 8
+    $painter = [System.Drawing.Graphics]::FromImage($stripe)
+    $changes = 0
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt 2000) {
+        $painter.CopyFromScreen($place.L + 370, $place.B - 175, 0, 0, $stripe.Size)
+        $file = New-Object IO.MemoryStream
+        $stripe.Save($file, [System.Drawing.Imaging.ImageFormat]::Bmp)
+        $now = [Convert]::ToBase64String($file.ToArray())
+        if ($before -and $now -ne $before) { $changes++ }
+        $before = $now
+        Start-Sleep -Milliseconds 15
+    }
+    $changes / 2
+}
+
 function Test-That($what, $is) {
     Write-Host "${what}: $is"
     if (-not $is) { $script:failed += $what }
@@ -92,10 +111,11 @@ try {
     & $Gallery "http://$address" tester password1 50 10
     if ($LASTEXITCODE) { throw "the pictures weren't sent" }
     Start-Sleep -Seconds 5
+    [void][Win]::SetForegroundWindow($p.MainWindowHandle)
     Save-Window $p "smoke-pictures-chat.png"
     $moving = Measure-Nerve $p "10 GIFs in sight" 8
-    # Otherwise they stand still.
-    Test-That "Nerve is in front" ([Win]::GetForegroundWindow() -eq $p.MainWindowHandle)
+    $changes = Measure-Changes $p
+    Test-That "GIFs move ($changes changes a second)" ($changes -gt 3)
     Test-That "10 GIFs take less than half a core" ($moving.own -lt 50)
 
     # Past all pictures and back, slowly enough to see them.

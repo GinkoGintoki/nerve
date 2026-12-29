@@ -354,6 +354,7 @@ fn moments(content: Arc<[u8]>, format: ImageFormat) -> anyhow::Result<Moments> {
 }
 
 /// One picture of an animation, blue first.
+#[derive(Clone)]
 pub struct Moment {
     pub picture: RgbaImage,
     pub lasts: Duration,
@@ -363,9 +364,13 @@ pub struct Moment {
 /// what people know their GIFs by.
 const TOO_SHORT: Duration = Duration::from_millis(10);
 
-/// Plays an animation again and again. Each picture is made while the one
-/// before is shown, so there are never more than two in memory, whatever the
-/// animation has. It ends when nobody takes them any more, or at once if there
+/// Small animations are unpacked once and then stay in memory, as long as all
+/// of their pictures together take no more than this.
+const KEPT: usize = 8 * 1024 * 1024;
+
+/// Plays an animation again and again. Each picture of a large one is made
+/// while the one before is shown, so there are never more than two in memory,
+/// whatever the animation has. It ends when nobody takes them any more, or at once if there
 /// is only one picture.
 pub fn play(content: Arc<[u8]>, width: u32, height: u32) -> Receiver<Moment> {
     // Without room: the next one is made and then waits to be taken.
@@ -389,6 +394,8 @@ fn play_to(
     height: u32,
 ) -> anyhow::Result<()> {
     let format = image::guess_format(content)?;
+    let mut kept = Some(Vec::new());
+    let mut size = 0;
     loop {
         let mut shown = 0;
         for frame in moments(content.clone(), format)? {
@@ -410,6 +417,12 @@ fn play_to(
                     lasts
                 },
             };
+            size += moment.picture.len();
+            if size > KEPT {
+                kept = None;
+            } else if let Some(kept) = &mut kept {
+                kept.push(moment.clone());
+            }
             if give.send(moment).is_err() {
                 return Ok(());
             }
@@ -417,6 +430,13 @@ fn play_to(
         }
         if shown < 2 {
             return Ok(());
+        }
+        if let Some(kept) = &kept {
+            for moment in kept.iter().cycle() {
+                if give.send(moment.clone()).is_err() {
+                    return Ok(());
+                }
+            }
         }
     }
 }
@@ -613,6 +633,12 @@ mod tests {
             assert_eq!(moment.picture.dimensions(), (100, 50));
             assert_eq!(moment.lasts, Duration::from_millis(40));
         }
+        // One that's too large to keep.
+        let (width, height) = (1000, 800);
+        assert!((width * height * 4 * 3) as usize > KEPT);
+        let moments = play(gif(width, height, 3, 40).into(), width, height);
+        let again: Vec<_> = moments.iter().take(7).map(|m| red(&m)).collect();
+        assert_eq!(again, shades);
         // Too short to be meant.
         let moments = play(gif(20, 10, 2, 0).into(), 100, 100);
         assert_eq!(moments.recv().unwrap().lasts, Duration::from_millis(100));
