@@ -19,33 +19,34 @@ $failed = @()
 Add-Type -AssemblyName System.Windows.Forms
 $clipboard = [System.Windows.Forms.Clipboard]
 
-# How much processor time each thread has had.
-function Get-Threads($p) {
-    $times = @{}
-    foreach ($t in $p.Threads) {
-        try { $times[$t.Id] = $t.TotalProcessorTime.TotalSeconds } catch {} # just ended
-    }
-    $times
+# What the processor did for each thread so far. The times that Windows keeps
+# for threads leave out most of those that work for less than a tick.
+function Get-Cycles($p) {
+    $p.Refresh()
+    $cycles = @{}
+    foreach ($t in $p.Threads) { $cycles[$t.Id] = [Win]::Cycles($t.Id) }
+    $cycles
 }
 
-# How much of one processor core the app takes, and of that what unpacks
-# animations; and its own memory.
+# How much of one processor core the app takes, and its own memory. Without a
+# graphics card, threads of Windows draw the window; ours all have names.
 function Measure-Nerve($p, $what, $seconds) {
-    $p.Refresh()
-    $before = $p.TotalProcessorTime
-    $threads = Get-Threads $p
+    $before = Get-Cycles $p
+    $watch = [Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Seconds $seconds
-    $p.Refresh()
-    $core = ($p.TotalProcessorTime - $before).TotalSeconds / $seconds * 100
-    $unpacking = 0
-    foreach ($t in (Get-Threads $p).GetEnumerator()) {
-        if ([Win]::ThreadName($t.Key) -eq "animation") { $unpacking += $t.Value - $threads[$t.Key] }
+    $after = Get-Cycles $p
+    $all = $watch.Elapsed.TotalSeconds * $speed / 100
+    $own = $drawing = 0
+    foreach ($id in $after.Keys) {
+        $did = ($after[$id] - $(if ($before.ContainsKey($id)) { $before[$id] } else { 0 })) / $all
+        if ([Win]::ThreadName($id)) { $own += $did } else { $drawing += $did }
     }
-    $unpacking = $unpacking / $seconds * 100
     $memory = $p.PrivateMemorySize64 / 1MB
-    Write-Host ("{0}: {1:N0} % of a core ({2:N0} % for unpacking), {3:N0} MB" -f $what, $core, $unpacking, $memory)
-    @{ core = $core; memory = $memory }
+    Write-Host ("{0}: {1:N1} % of a core, and {2:N0} % for drawing without a graphics card; {3:N0} MB" -f $what, $own, $drawing, $memory)
+    @{ own = $own; memory = $memory }
 }
+# In cycles a second.
+$speed = 1e6 * (Get-ItemProperty "HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0")."~MHz"
 
 function Test-That($what, $is) {
     Write-Host "${what}: $is"
@@ -76,8 +77,7 @@ function Send-Pasted($p) {
     throw "nothing was sent"
 }
 
-(New-Object -ComObject Shell.Application).MinimizeAll()
-Start-Sleep -Seconds 1
+Clear-Desktop
 $address = "127.0.0.1:7901"
 $api = "http://$address/api"
 $s = Start-Server $address
@@ -94,6 +94,9 @@ try {
     Start-Sleep -Seconds 5
     Save-Window $p "smoke-pictures-chat.png"
     $moving = Measure-Nerve $p "10 GIFs in sight" 8
+    # Otherwise they stand still.
+    Test-That "Nerve is in front" ([Win]::GetForegroundWindow() -eq $p.MainWindowHandle)
+    Test-That "10 GIFs take less than half a core" ($moving.own -lt 50)
 
     # Past all pictures and back, slowly enough to see them.
     Move-MouseIn $p 700 400
@@ -107,7 +110,7 @@ try {
     [void][Win]::ShowWindow($p.MainWindowHandle, 6)
     Start-Sleep -Seconds 1
     $hidden = Measure-Nerve $p "minimized" 5
-    Test-That "GIFs stop in a minimized window" ($hidden.core -lt [Math]::Max(5, $moving.core / 5))
+    Test-That "GIFs stop in a minimized window" ($hidden.own -lt 3)
     [void][Win]::ShowWindow($p.MainWindowHandle, 9)
     [void][Win]::SetForegroundWindow($p.MainWindowHandle)
     Start-Sleep -Seconds 1

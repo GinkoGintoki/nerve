@@ -44,8 +44,7 @@ function Test-Maximized($p, $what, $wanted) {
     if ($is -ne $wanted) { $script:failed += "${what}: maximized is $is" }
 }
 
-(New-Object -ComObject Shell.Application).MinimizeAll()
-Start-Sleep -Seconds 1
+Clear-Desktop
 
 $p = Start-Nerve (Join-Path $folder "new")
 # Beside the form, which reaches up to the top in a small window.

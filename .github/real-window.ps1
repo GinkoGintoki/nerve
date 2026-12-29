@@ -10,6 +10,7 @@ public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr w, out Rect r);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr w);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -20,7 +21,16 @@ public static class Win {
     [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, int id);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll")] static extern int GetThreadDescription(IntPtr t, out IntPtr name);
+    [DllImport("kernel32.dll")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong cycles);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    public static ulong Cycles(int id) {
+        IntPtr t = OpenThread(0x800, false, id);
+        ulong cycles = 0;
+        if (t == IntPtr.Zero) return 0;
+        QueryThreadCycleTime(t, out cycles);
+        CloseHandle(t);
+        return cycles;
+    }
     public static string ThreadName(int id) {
         IntPtr t = OpenThread(0x800, false, id), name = IntPtr.Zero;
         if (t == IntPtr.Zero) return "";
@@ -38,6 +48,14 @@ public static class Win {
 }
 "@
 [void][Win]::SetProcessDPIAware()
+
+# GitHub's computers sometimes start with a message about their paging file,
+# which stays in front of everything.
+function Clear-Desktop {
+    Get-Process | Where-Object MainWindowTitle -eq "System Properties" | Stop-Process -Force
+    (New-Object -ComObject Shell.Application).MinimizeAll()
+    Start-Sleep -Seconds 1
+}
 
 function Get-Place($window) {
     $r = New-Object Win+Rect

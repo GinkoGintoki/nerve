@@ -108,6 +108,10 @@ saved or copied (also with Ctrl+C) for other programs.
   ready after 0.4 s.
 - The chat only fetches small copies (800 pixels), the whole picture comes when you click it.
 - GIFs move only while you see them: not in the background, scrolled away or behind something.
+  One takes about 9 % of a processor core, ten about 23 % (GitHub's computer, 2.3 GHz; without what the
+  graphics card does).
+- Nerve takes 37 MB of memory in an empty channel, about 100 MB with ten GIFs in sight, and about 120 MB
+  after scrolling past 50 pictures.
 - While you share your screen, your pictures go out slowly (4 Mbit/s), so that the stream stays smooth.
 - Deleting a message deletes its pictures. Whoever isn't a member can't open them.
 - Apps up to 0.2.4 show the names of the pictures instead.

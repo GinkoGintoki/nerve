@@ -95,8 +95,10 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - GPUI draws an element with `drag_over` in another way only if it has a hitbox, such as from
   `on_drop`, and doesn't draw anew when dragged files leave the window (`render_drop_here`).
 - `check-pictures.ps1` (every Windows build) fills a channel with 50 pictures and 10 GIFs, measures the real
-  app, and copies and pastes with Windows' own programs. `cargo run --features gallery --bin gallery`
-  fills a channel for looking at.
+  app, and copies and pastes with Windows' own programs. GitHub has no graphics card: Windows then draws
+  the window with threads of its own, which take 2 to 3 cores as soon as anything moves. Ours have
+  names, theirs don't. Look at cycles: times per thread miss whatever works for less than a tick.
+  `cargo run -p nerve-app --features gallery --bin gallery` fills a channel for looking at.
 - The server talks to GitHub with `ureq`, which stays at 3.5 while Cargo.lock has rustls 0.23.46.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.
