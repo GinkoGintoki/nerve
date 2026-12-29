@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libwebrtc::desktop_capturer::DesktopFrame;
 
@@ -28,10 +28,14 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     if let Some(title) = args.next() {
         let seconds = args.next().map_or(Ok(3), |s| s.parse())?;
-        let what = all
-            .into_iter()
-            .find(|c| c.title == title)
-            .ok_or_else(|| anyhow::anyhow!("no window “{title}”"))?;
+        // Windows takes a moment to list one that has only just opened.
+        let start = Instant::now();
+        let mut found = all.into_iter().find(|c| c.title == title);
+        while found.is_none() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(100));
+            found = desktop::list().into_iter().find(|c| c.title == title);
+        }
+        let what = found.ok_or_else(|| anyhow::anyhow!("no window “{title}”"))?;
         let place = match (args.next(), args.next()) {
             (Some(x), Some(y)) => Some((x.parse()?, y.parse()?)),
             _ => None,
