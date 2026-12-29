@@ -202,6 +202,11 @@ impl ChatView {
             let others = sounds::announces(message, &self.chat, None);
             self.voice.unseen |= here && others && !self.composer_shown;
         }
+        if let ServerEvent::MessageCreated { message, nonce } = &event
+            && let Some(nonce) = nonce
+        {
+            self.has_arrived(nonce, Some(message));
+        }
         let change = self.chat.apply(event.clone());
         if change == Change::Everything {
             self.retry_faces();
@@ -483,8 +488,16 @@ impl ChatView {
                     this.key_chosen(name, cx);
                 }
                 cx.stop_propagation();
-            } else if key == "escape" && this.stop_naming(window, cx) {
+            } else if key == "escape"
+                && (this.stop_naming(window, cx) || this.close_picture(window, cx))
+            {
                 cx.stop_propagation();
+            } else if this.views_picture() && matches!(key, "left" | "right") {
+                cx.stop_propagation();
+                this.view_next(if key == "left" { -1 } else { 1 }, cx);
+            } else if key == "c" && event.keystroke.modifiers.secondary() && this.views_picture() {
+                cx.stop_propagation();
+                this.copy_viewed(cx);
             } else if key == "escape" && this.close_panels() {
                 cx.stop_propagation();
                 cx.notify();

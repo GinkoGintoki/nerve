@@ -190,6 +190,12 @@ impl Voice {
         }
     }
 
+    /// Somebody in some channel shares a screen: the connection is busy.
+    pub fn somebody_shares(&self) -> bool {
+        let inner = self.lock();
+        inner.members.values().any(|m| m.state.stream.is_some())
+    }
+
     pub fn leave(&self, user: UserId, session: SessionId) {
         self.remove(&mut self.lock(), user, session, None);
     }

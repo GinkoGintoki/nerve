@@ -7,6 +7,8 @@ pub mod characters;
 pub mod db;
 pub mod gateway;
 pub mod hub;
+mod pace;
+pub mod pictures;
 pub mod store;
 pub mod tls;
 pub mod updates;
@@ -28,6 +30,7 @@ pub struct AppState {
     pub voice: Arc<voice::Voice>,
     pub login_throttle: Arc<auth::LoginThrottle>,
     pub updates: Arc<updates::Updates>,
+    pub pictures: Arc<pictures::Pictures>,
 }
 
 impl AppState {
@@ -40,11 +43,18 @@ impl AppState {
             hub,
             login_throttle: Arc::default(),
             updates: Arc::new(updates::Updates::none()),
+            pictures: Arc::new(pictures::Pictures::none()),
         }
     }
 
     pub fn with_updates(mut self, updates: updates::Updates) -> Self {
         self.updates = Arc::new(updates);
+        self
+    }
+
+    /// Where pictures in messages are kept.
+    pub fn with_pictures(mut self, pictures: pictures::Pictures) -> Self {
+        self.pictures = Arc::new(pictures);
         self
     }
 

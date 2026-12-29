@@ -1,6 +1,8 @@
 //! What the window shows, checked in GPUI's simulated window: nothing
 //! appears on the screen, and nothing is sent or recorded.
 
+mod pictures;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -75,6 +77,7 @@ fn hi(author_id: i64, channel_id: i64) -> ServerEvent {
         reply_to: None,
         created_at: 0,
         edited_at: None,
+        pictures: Vec::new(),
     };
     let nonce = None;
     ServerEvent::MessageCreated { message, nonce }
@@ -91,13 +94,22 @@ struct Window {
 impl Window {
     /// Just started with a remembered sign-in; the server hasn't answered.
     fn start(user: Option<User>, cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+        // Nothing listens there.
+        Self::start_with("http://127.0.0.1:9", user, cx)
+    }
+
+    fn start_with<'a>(
+        server: &str,
+        user: Option<User>,
+        cx: &'a mut TestAppContext,
+    ) -> (Self, &'a mut VisualTestContext) {
         // One for all tests and never stopped: Windows takes seconds to find out
         // that nothing listens (below), longer than a test runs.
         static RUNTIME: LazyLock<tokio::runtime::Runtime> =
             LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
         let config = tempfile::tempdir().unwrap();
         let remembered = SavedSession {
-            server: "http://127.0.0.1:9".into(),
+            server: server.into(),
             username: "me".into(),
             token: Some("secret".into()),
             identity: None,
@@ -105,13 +117,14 @@ impl Window {
         config::save(config.path(), &remembered).unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
+            super::super::bind_keys(cx);
             cx.set_global(Globals {
                 runtime: RUNTIME.handle().clone(),
                 config_dir: config.path().to_owned(),
                 updater: None,
             });
         });
-        // Nothing listens there: the window stays offline, with the state below.
+        // The window stays offline, with the state below.
         let api = Api::new(&remembered.server).unwrap();
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
@@ -137,7 +150,12 @@ impl Window {
 
     fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
         let (window, cx) = Self::start(Some(user(ME, "me")), cx);
-        window.update(cx, |view, cx| {
+        window.sign_in(cx);
+        (window, cx)
+    }
+
+    fn sign_in(&self, cx: &mut VisualTestContext) {
+        self.update(cx, |view, cx| {
             let ready = ServerEvent::Ready {
                 user: user(ME, "me"),
                 users: vec![user(ME, "me"), user(STELLA, "stella")],
@@ -152,7 +170,6 @@ impl Window {
             view.apply_event(ready, cx);
             view.select(TEXT, cx);
         });
-        (window, cx)
     }
 
     fn update(
@@ -1043,6 +1060,7 @@ fn long_messages_wrap(cx: &mut TestAppContext) {
         reply_to: None,
         created_at: 0,
         edited_at: Some(1),
+        pictures: Vec::new(),
     };
     window.update(cx, |view, _| {
         let page = vec![

@@ -26,9 +26,13 @@ cargo run --release -p nerve-server -- --listen 0.0.0.0:8080 --data-dir ./data
 On first start, while no accounts exist, the log prints a single-use **owner invite code**.
 Sign up with it first; that account becomes the owner and can create invites for friends.
 
-Everything the server stores lives in `--data-dir` (`nerve.db`, `identity.pem` and uploads), so
+Everything the server stores lives in `--data-dir` (`nerve.db`, `identity.pem` and the folder `pictures`), so
 backing up that folder backs up the whole server. Keep the backup private. Logging is controlled by `NERVE_LOG`
 (e.g. `NERVE_LOG=debug`).
+
+Pictures in messages get at most 5 GB (`--pictures-gb`); once that's full, nobody can send more until
+messages with pictures are deleted. While somebody shares their screen, all pictures together take at
+most 16 Mbit/s of the server's connection (`--picture-mbit`), otherwise as much as there is.
 
 To hand out new versions of the app, see [Releases and updates](#releases-and-updates).
 
@@ -88,6 +92,32 @@ A pretend friend for trying it alone (signs in, types, sends three messages):
 ```sh
 cargo run --release -p nerve-app --example friend -- http://127.0.0.1:7878 <username> <password>
 ```
+
+## Pictures and GIFs
+
+A message can have up to ten: **paste** them (screenshots, or files copied in Explorer), **drop** them
+anywhere on the window, or click the button with the picture next to the message field. They wait
+over the field until you send them. PNG, JPEG, WebP, GIF and BMP work; animations up to 10 MB.
+
+A click shows a picture large; the arrow keys go to the message's other ones. From there it can be
+saved or copied (also with Ctrl+C) for other programs.
+
+- Your app makes pictures ready before they're sent: what a camera adds, such as where the photo
+  was taken, is left out, and more than 8 megapixels are made smaller. Screenshots stay exact unless
+  that takes more than 1.5 MB, as with games; those become JPEGs. A photo with 12 megapixels is
+  ready after 0.4 s.
+- The chat only fetches small copies (800 pixels), the whole picture comes when you click it.
+- GIFs move only while you see them: not in the background, scrolled away or behind something.
+  Ten small ones take about 3 % of a processor core (GitHub's computer; without what the graphics
+  card does). Each is unpacked once if that takes no more than 8 MB; a larger one takes about 9 %.
+- Nerve takes 38 MB of memory in an empty channel, about 120 MB with ten GIFs in sight, and about 135 MB
+  after scrolling past 50 pictures.
+- While you share your screen, your pictures go out slowly (4 Mbit/s), so that the stream stays smooth.
+- Deleting a message deletes its pictures. Whoever isn't a member can't open them.
+- Apps up to 0.2.4 show the names of the pictures instead.
+
+A GIF copied in a web browser is pasted as a still picture, because that's all the browser copies.
+Save it and drop the file instead.
 
 ## Voice
 
@@ -213,6 +243,8 @@ All under `/api`. Send `Authorization: Bearer <token>` except where marked publi
 | `GET/POST /channels` · `PATCH/DELETE /channels/{id}` | list; admins manage |
 | `GET/POST /channels/{id}/messages` | history (`before`/`after`/`limit`) and send |
 | `PATCH/DELETE /messages/{id}` | author edits; author or admin deletes |
+| `POST /pictures?name=` · `PUT /pictures/{id}/small` | a picture for the next message (at most 10 MB), and a small copy of it (at most 1 MB); after an hour without a message it's gone |
+| `GET /pictures/{id}` · `GET /pictures/{id}/small` · `DELETE /pictures/{id}` | members; only what isn't sent yet can be deleted by itself |
 | `GET /updates/latest` · `GET /updates/{version}/{platform}` | members: the newest app, signed |
 | `GET /gateway` | WebSocket: `identify`, then `ready` + live events; voice signaling |
 

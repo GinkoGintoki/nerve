@@ -5,7 +5,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use nerve_proto::{
     Channel, ChannelKind, CreateChannelRequest, CreateMessageRequest, MESSAGE_PAGE_MAX, Message,
-    ServerEvent, UpdateChannelRequest, UpdateMessageRequest,
+    PICTURES_PER_MESSAGE, ServerEvent, UpdateChannelRequest, UpdateMessageRequest,
 };
 use serde::Deserialize;
 
@@ -13,7 +13,8 @@ use super::{Body, Error, Id, validate};
 use crate::AppState;
 use crate::auth::CurrentUser;
 use crate::hub::Audience;
-use crate::store::{self, Page};
+use crate::pictures;
+use crate::store::{self, BadPicture, NewMessage, Page};
 
 const DEFAULT_PAGE: u32 = 50;
 const NONCE_MAX: usize = 64;
@@ -107,6 +108,7 @@ pub async fn delete_channel(
         &ServerEvent::ChannelDeleted { channel_id: id },
         Audience::All,
     );
+    pictures::tidy_now(&state).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -156,7 +158,13 @@ pub async fn create_message(
     Id(channel_id): Id,
     Body(req): Body<CreateMessageRequest>,
 ) -> Result<(StatusCode, Json<Message>), Error> {
-    let content = validate::message_content(&req.content)?;
+    let content = validate::message_content(&req.content, !req.pictures.is_empty())?;
+    if req.pictures.len() > PICTURES_PER_MESSAGE {
+        return Err(Error::bad_request(
+            "too_many_pictures",
+            format!("a message can have at most {PICTURES_PER_MESSAGE} pictures"),
+        ));
+    }
     if req.nonce.as_ref().is_some_and(|n| n.len() > NONCE_MAX) {
         return Err(Error::bad_request(
             "invalid_nonce",
@@ -174,11 +182,24 @@ pub async fn create_message(
         }
     }
 
-    let author = me.user.id;
+    let new = NewMessage {
+        channel_id,
+        author_id: me.user.id,
+        content,
+        reply_to: req.reply_to,
+        pictures: req.pictures,
+    };
     let message = state
         .db
-        .call(move |c| store::insert_message(c, channel_id, author, &content, req.reply_to))
-        .await?;
+        .call(move |c| store::insert_message(c, &new))
+        .await?
+        .map_err(|why| match why {
+            BadPicture::Unknown => Error::bad_request(
+                "unknown_picture",
+                "a picture isn't on the server any more; add it again",
+            ),
+            BadPicture::Sent => Error::conflict("already_sent", "this picture was already sent"),
+        })?;
     state.hub.publish(
         &ServerEvent::MessageCreated {
             message: message.clone(),
@@ -203,8 +224,8 @@ pub async fn edit_message(
     Id(id): Id,
     Body(req): Body<UpdateMessageRequest>,
 ) -> Result<Json<Message>, Error> {
-    let content = validate::message_content(&req.content)?;
     let original = existing_message(&state, id).await?;
+    let content = validate::message_content(&req.content, !original.pictures.is_empty())?;
     if original.author_id != me.user.id {
         return Err(Error::forbidden("you can only edit your own messages"));
     }
@@ -239,6 +260,9 @@ pub async fn delete_message(
             },
             Audience::All,
         );
+        if !message.pictures.is_empty() {
+            pictures::tidy_now(&state).await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

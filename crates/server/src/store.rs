@@ -6,7 +6,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nerve_proto::{
-    Channel, ChannelId, ChannelKind, Invite, Message, MessageId, Role, User, UserId,
+    Channel, ChannelId, ChannelKind, Invite, Message, MessageId, Picture, PictureFormat, PictureId,
+    Role, User, UserId,
 };
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
@@ -413,33 +414,83 @@ fn message_from_row(row: &Row) -> rusqlite::Result<Message> {
         reply_to: row.get(4)?,
         created_at: row.get(5)?,
         edited_at: row.get(6)?,
+        pictures: Vec::new(),
     })
 }
 
 pub fn message(c: &Connection, id: MessageId) -> rusqlite::Result<Option<Message>> {
-    c.prepare_cached(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"
-    ))?
-    .query_row([id], message_from_row)
-    .optional()
+    let message = c
+        .prepare_cached(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"
+        ))?
+        .query_row([id], message_from_row)
+        .optional()?;
+    message.map(|m| with_pictures(c, m)).transpose()
+}
+
+pub struct NewMessage {
+    pub channel_id: ChannelId,
+    pub author_id: UserId,
+    pub content: String,
+    pub reply_to: Option<MessageId>,
+    /// Uploaded by the author, and in no message yet.
+    pub pictures: Vec<PictureId>,
+}
+
+/// Why a picture can't go into a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadPicture {
+    /// The author has no such picture (any more).
+    Unknown,
+    /// It's in a message already. Maybe in this one, if the author's app
+    /// didn't hear that it was sent.
+    Sent,
 }
 
 pub fn insert_message(
-    c: &Connection,
-    channel_id: ChannelId,
-    author_id: UserId,
-    content: &str,
-    reply_to: Option<MessageId>,
-) -> rusqlite::Result<Message> {
-    write_returning_one(
-        c,
+    c: &mut Connection,
+    new: &NewMessage,
+) -> rusqlite::Result<Result<Message, BadPicture>> {
+    let tx = c.transaction()?;
+    let mut message = write_returning_one(
+        &tx,
         &format!(
             "INSERT INTO messages (channel_id, author_id, content, reply_to, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5) RETURNING {MESSAGE_COLUMNS}"
         ),
-        params![channel_id, author_id, content, reply_to, now_ms()],
+        params![
+            new.channel_id,
+            new.author_id,
+            new.content,
+            new.reply_to,
+            now_ms()
+        ],
         message_from_row,
-    )
+    )?;
+    for (place, id) in new.pictures.iter().enumerate() {
+        let taken = tx
+            .prepare_cached(
+                "UPDATE pictures SET message_id = ?1, place = ?2
+                 WHERE id = ?3 AND owner_id = ?4 AND message_id IS NULL",
+            )?
+            .execute(params![message.id, place as i64, id, new.author_id])?;
+        if taken == 0 {
+            // Dropping the transaction takes everything back.
+            let sent = tx
+                .prepare_cached("SELECT 1 FROM pictures WHERE id = ?1 AND owner_id = ?2")?
+                .exists(params![id, new.author_id])?;
+            return Ok(Err(if sent {
+                BadPicture::Sent
+            } else {
+                BadPicture::Unknown
+            }));
+        }
+    }
+    if !new.pictures.is_empty() {
+        message = with_pictures(&tx, message)?;
+    }
+    tx.commit()?;
+    Ok(Ok(message))
 }
 
 /// Which slice of a channel's history to load.
@@ -478,6 +529,20 @@ pub fn messages(
     if order == "DESC" {
         list.reverse();
     }
+    if let (Some(first), Some(last)) = (list.first(), list.last()) {
+        let mut stmt = c.prepare_cached(&format!(
+            "SELECT {PICTURE_COLUMNS}, message_id FROM pictures
+             WHERE message_id BETWEEN ?1 AND ?2 ORDER BY message_id, place"
+        ))?;
+        let mut rows = stmt.query([first.id, last.id])?;
+        while let Some(row) = rows.next()? {
+            // Between them are messages of other channels, too.
+            let message: MessageId = row.get(PICTURE_COLUMNS_COUNT)?;
+            if let Ok(at) = list.binary_search_by_key(&message, |m| m.id) {
+                list[at].pictures.push(picture_from_row(row)?);
+            }
+        }
+    }
     Ok(list)
 }
 
@@ -486,18 +551,178 @@ pub fn edit_message(
     id: MessageId,
     content: &str,
 ) -> rusqlite::Result<Option<Message>> {
-    write_returning(
+    let message = write_returning(
         c,
         &format!(
             "UPDATE messages SET content = ?2, edited_at = ?3 WHERE id = ?1 RETURNING {MESSAGE_COLUMNS}"
         ),
         params![id, content, now_ms()],
         message_from_row,
-    )
+    )?;
+    message.map(|m| with_pictures(c, m)).transpose()
 }
 
 pub fn delete_message(c: &Connection, id: MessageId) -> rusqlite::Result<bool> {
     Ok(c.execute("DELETE FROM messages WHERE id = ?1", [id])? > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Pictures in messages. The files are in `pictures.rs`.
+
+const PICTURE_COLUMNS: &str = "id, name, format, size, width, height, moves";
+const PICTURE_COLUMNS_COUNT: usize = 7;
+
+fn picture_from_row(row: &Row) -> rusqlite::Result<Picture> {
+    let format: String = row.get(2)?;
+    Ok(Picture {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        format: PictureFormat::parse(&format).ok_or_else(|| bad_column(2, &format))?,
+        size: row.get::<_, i64>(3)? as u64,
+        width: row.get(4)?,
+        height: row.get(5)?,
+        moves: row.get(6)?,
+    })
+}
+
+fn with_pictures(c: &Connection, mut message: Message) -> rusqlite::Result<Message> {
+    message.pictures = c
+        .prepare_cached(&format!(
+            "SELECT {PICTURE_COLUMNS} FROM pictures WHERE message_id = ?1 ORDER BY place"
+        ))?
+        .query_map([message.id], picture_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(message)
+}
+
+/// Whether there's a place for another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reserved {
+    Yes,
+    /// All pictures together have as many bytes as they may.
+    NoRoom,
+    /// This person has uploaded many without sending them.
+    TooManyWaiting,
+}
+
+fn has_room(c: &Connection, more: u64, room: u64) -> rusqlite::Result<bool> {
+    let used: i64 = c
+        .prepare_cached("SELECT COALESCE(SUM(size + small_size), 0) FROM pictures")?
+        .query_row([], |r| r.get(0))?;
+    Ok((used as u64).saturating_add(more) <= room)
+}
+
+/// All pictures together may have at most `room` bytes, and nobody may have
+/// more than `most_waiting` that aren't in a message.
+pub fn insert_picture(
+    c: &Connection,
+    owner: UserId,
+    picture: &Picture,
+    room: u64,
+    most_waiting: usize,
+) -> rusqlite::Result<Reserved> {
+    let waiting: i64 = c
+        .prepare_cached("SELECT COUNT(*) FROM pictures WHERE owner_id = ?1 AND message_id IS NULL")?
+        .query_row([owner], |r| r.get(0))?;
+    if waiting >= most_waiting as i64 {
+        return Ok(Reserved::TooManyWaiting);
+    }
+    if !has_room(c, picture.size, room)? {
+        return Ok(Reserved::NoRoom);
+    }
+    c.prepare_cached(
+        "INSERT INTO pictures (id, owner_id, name, format, size, width, height, moves, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        picture.id,
+        owner,
+        picture.name,
+        picture.format.as_str(),
+        picture.size as i64,
+        picture.width,
+        picture.height,
+        picture.moves,
+        now_ms()
+    ])?;
+    Ok(Reserved::Yes)
+}
+
+/// A smaller copy of so many bytes comes with it. `None` if `owner` has no
+/// such picture that still waits for one.
+pub fn set_small_picture(
+    c: &Connection,
+    id: &str,
+    owner: UserId,
+    size: u64,
+    room: u64,
+) -> rusqlite::Result<Option<Reserved>> {
+    if !has_room(c, size, room)? {
+        return Ok(Some(Reserved::NoRoom));
+    }
+    let changed = c.execute(
+        "UPDATE pictures SET small_size = ?3
+         WHERE id = ?1 AND owner_id = ?2 AND message_id IS NULL AND small_size = 0",
+        params![id, owner, size as i64],
+    )?;
+    Ok((changed > 0).then_some(Reserved::Yes))
+}
+
+pub fn forget_small_picture(c: &Connection, id: &str) -> rusqlite::Result<()> {
+    c.execute("UPDATE pictures SET small_size = 0 WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// `false` if `owner` has no such picture, or it's in a message.
+pub fn delete_waiting_picture(c: &Connection, id: &str, owner: UserId) -> rusqlite::Result<bool> {
+    let deleted = c.execute(
+        "DELETE FROM pictures WHERE id = ?1 AND owner_id = ?2 AND message_id IS NULL",
+        params![id, owner],
+    )?;
+    Ok(deleted > 0)
+}
+
+pub struct Kept {
+    pub picture: Picture,
+    pub has_small: bool,
+}
+
+/// A picture as far as `who` may see it: everyone sees all messages, but one
+/// that isn't sent yet is only for whoever uploaded it.
+pub fn picture_for(c: &Connection, id: &str, who: UserId) -> rusqlite::Result<Option<Kept>> {
+    c.prepare_cached(&format!(
+        "SELECT {PICTURE_COLUMNS}, small_size > 0 FROM pictures
+         WHERE id = ?1 AND (message_id IS NOT NULL OR owner_id = ?2)"
+    ))?
+    .query_row(params![id, who], |row| {
+        Ok(Kept {
+            picture: picture_from_row(row)?,
+            has_small: row.get(PICTURE_COLUMNS_COUNT)?,
+        })
+    })
+    .optional()
+}
+
+/// Whose files have to go: deleted ones, and now also those that were
+/// uploaded before `too_old` and never sent.
+pub fn pictures_to_remove(c: &Connection, too_old: i64) -> rusqlite::Result<Vec<PictureId>> {
+    c.execute(
+        "DELETE FROM pictures WHERE message_id IS NULL AND created_at < ?1",
+        [too_old],
+    )?;
+    c.prepare_cached("SELECT id FROM deleted_pictures")?
+        .query_map([], |r| r.get(0))?
+        .collect()
+}
+
+/// Their files are gone.
+pub fn pictures_removed(c: &mut Connection, ids: &[PictureId]) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    for id in ids {
+        tx.prepare_cached("DELETE FROM deleted_pictures WHERE id = ?1")?
+            .execute([id])?;
+    }
+    tx.commit()
 }
 
 #[cfg(test)]
@@ -518,14 +743,15 @@ mod tests {
             .unwrap();
         for i in 0..3000 {
             db.call(move |c| {
-                let msg = insert_message(
-                    c,
-                    1,
-                    user.id,
-                    &format!("message {i} {}", "x".repeat(500)),
-                    None,
-                )?;
-                edit_message(c, msg.id, "edited")
+                let new = NewMessage {
+                    channel_id: 1,
+                    author_id: user.id,
+                    content: format!("message {i} {}", "x".repeat(500)),
+                    reply_to: None,
+                    pictures: Vec::new(),
+                };
+                let sent = insert_message(c, &new)?.expect("no pictures");
+                edit_message(c, sent.id, "edited")
             })
             .await
             .unwrap();

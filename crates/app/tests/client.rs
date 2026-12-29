@@ -3,10 +3,13 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nerve_app::avatar;
-use nerve_app::client::{Api, Gateway, GatewayUpdate, Page};
+use nerve_app::client::{Api, Copy, Gateway, GatewayUpdate, Page};
+use nerve_app::outgoing::{Delivered, Outgoing};
+use nerve_app::pictures::{self, Prepared};
 use nerve_app::state::Chat;
 use nerve_proto::{ChannelKind, ClientEvent, ServerEvent};
 use nerve_server::{AppState, db::Db};
@@ -451,4 +454,171 @@ async fn admins_create_rename_and_delete_channels() {
         wait_until(&mut updates, &mut chat, |c| c.channel(id).is_none()).await;
         owner.delete_channel(id).await.unwrap_err();
     }
+}
+
+/// A server that keeps pictures in this folder.
+async fn with_pictures(folder: &Path) -> Server {
+    let db = Db::open_in_memory().unwrap();
+    let owner_invite = nerve_server::owner_invite_if_needed(&db).await.unwrap();
+    let pictures = nerve_server::pictures::Pictures::of(folder.into(), 1_000_000_000, 100);
+    let state = AppState::new(db).with_pictures(pictures);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(nerve_server::serve(listener, state, async {
+        let _ = stopped.await;
+    }));
+    Server {
+        addr,
+        owner_invite,
+        _stop: stop,
+    }
+}
+
+/// So much noise that it has a few MB, whatever packs it.
+fn heavy(width: u32, height: u32) -> Arc<Prepared> {
+    let mut seed = 1u32;
+    let noise = image::RgbImage::from_fn(width, height, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        image::Rgb([seed as u8, (seed >> 8) as u8, (seed >> 16) as u8])
+    });
+    let mut file = std::io::Cursor::new(Vec::new());
+    noise.write_to(&mut file, image::ImageFormat::Bmp).unwrap();
+    Arc::new(Prepared::new("шум.bmp", file.into_inner()).unwrap())
+}
+
+async fn general(api: &Api) -> i64 {
+    let (_gateway, mut updates) = gateway(api);
+    let mut chat = Chat::default();
+    chat.apply(next_event(&mut updates).await);
+    chat.first_text_channel().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_get_to_the_others() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = with_pictures(folder.path()).await;
+    let ana = server.owner().await;
+    let bob = member(&server, &ana, "bob").await;
+    let general = general(&ana).await;
+    let picture = heavy(1900, 1100);
+    let size = picture.content.len();
+    println!("{} KB", size / 1024);
+    let message = Outgoing::new(
+        general,
+        String::new(),
+        vec![picture.clone(), picture.clone()],
+    );
+    let start = Instant::now();
+    let sent = message.deliver(&ana).await.unwrap();
+    println!("sent in {:?}", start.elapsed());
+    let Delivered::Now(sent) = sent else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(message.progress.sent(), message.size());
+
+    let seen = bob.messages(general, Page::Latest).await.unwrap();
+    assert_eq!(seen, [sent]);
+    let there = &seen[0].pictures[1];
+    assert_eq!(there.name, "шум.jpg");
+    assert_eq!((there.width, there.height), (1900, 1100));
+    let start = Instant::now();
+    let whole = bob.picture(&there.id, Copy::Whole).await.unwrap();
+    println!("fetched in {:?}", start.elapsed());
+    assert_eq!(whole, &*picture.content);
+    let small = bob.picture(&there.id, Copy::Small).await.unwrap();
+    assert_eq!(small, &**picture.small.as_ref().unwrap());
+    let shown = pictures::unpack(&small, 440, 255).unwrap();
+    assert_eq!(shown.dimensions(), (440, 255));
+}
+
+/// The server's folder can't be used at first, as if the connection broke
+/// between two pictures.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_try_goes_on_where_the_last_one_ended() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = with_pictures(folder.path()).await;
+    let ana = server.owner().await;
+    let general = general(&ana).await;
+    let picture = heavy(300, 200);
+    let two = vec![picture.clone(), picture.clone()];
+    let message = Outgoing::new(general, "two".into(), two);
+
+    // An address where nobody answers.
+    let away = Api::new("127.0.0.1:9").unwrap().with_token("x");
+    assert!(message.deliver(&away).await.is_err());
+    assert!(
+        ana.messages(general, Page::Latest)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Cut off in the middle: the first one is there, the second isn't.
+    message.progress.go_gently(true);
+    let enough = picture.size() as u64 * 3 / 2;
+    tokio::select! {
+        done = message.deliver(&ana) => panic!("too fast: {done:?}"),
+        () = async {
+            while message.progress.sent() < enough {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    message.progress.go_gently(false);
+    let before = message.progress.sent();
+    let done = message.deliver(&ana).await.unwrap();
+    assert!(matches!(done, Delivered::Now(_)), "{done:?}");
+    let again = message.progress.sent() - before;
+    assert_eq!(again, picture.size() as u64, "only the second one");
+
+    // The answer got lost: it must not come twice.
+    let done = message.deliver(&ana).await.unwrap();
+    assert!(matches!(done, Delivered::Before), "{done:?}");
+    assert_eq!(ana.messages(general, Page::Latest).await.unwrap().len(), 1);
+
+    // Taken back before it was sent.
+    let other = Outgoing::new(9999, String::new(), vec![picture.clone()]);
+    let files = || std::fs::read_dir(folder.path()).unwrap().count();
+    let before = files();
+    assert!(other.deliver(&ana).await.is_err());
+    assert!(files() > before);
+    other.take_back(&ana).await;
+    assert_eq!(files(), before);
+}
+
+/// Your viewers need the connection more.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_are_gentle_while_you_share() {
+    let folder = tempfile::tempdir().unwrap();
+    let server = with_pictures(folder.path()).await;
+    let ana = server.owner().await;
+    let general = general(&ana).await;
+    let picture = heavy(800, 500);
+    let mut took = Vec::new();
+    for gently in [false, true] {
+        let message = Outgoing::new(general, String::new(), vec![picture.clone()]);
+        message.progress.go_gently(gently);
+        let start = Instant::now();
+        message.deliver(&ana).await.unwrap();
+        took.push(start.elapsed().as_secs_f64());
+    }
+    let mbit = |secs: f64| picture.size() as f64 * 8. / 1e6 / secs;
+    println!("{:.0} Mbit/s, {:.1} gently", mbit(took[0]), mbit(took[1]));
+    assert!(mbit(took[0]) > 20.);
+    assert!(mbit(took[1]) < 4.2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_from_before_says_so() {
+    let server = start().await;
+    let ana = server.owner().await;
+    let message = Outgoing::new(1, String::new(), vec![heavy(20, 20)]);
+    let problem = message.deliver(&ana).await.unwrap_err().to_string();
+    assert_eq!(
+        problem,
+        "this Nerve server is too old for that and needs an update"
+    );
 }

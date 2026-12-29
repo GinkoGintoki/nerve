@@ -6,14 +6,15 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use nerve_proto::{
     ApiError, AuthResponse, Channel, ChannelId, ChannelKind, ClientEvent, CreateChannelRequest,
     CreateInviteRequest, CreateMessageRequest, Invite, InvitePreview, LoginRequest, Message,
-    MessageId, RegisterRequest, ServerEvent, ServerInfo, SignedRelease, UpdateChannelRequest, User,
-    UserId, close_code,
+    MessageId, PICTURE_MAX_BYTES, Picture, PictureId, RegisterRequest, ServerEvent, ServerInfo,
+    SignedRelease, UpdateChannelRequest, User, UserId, close_code,
 };
 use nerve_tls::rustls::ClientConfig;
 use nerve_tls::rustls::pki_types::ServerName;
@@ -125,6 +126,38 @@ impl fmt::Debug for Api {
     }
 }
 
+/// How far an upload has come.
+#[derive(Debug, Default)]
+pub struct Progress {
+    sent: AtomicU64,
+    gentle: AtomicBool,
+}
+
+/// How much of the connection an upload takes while you share a screen, in
+/// bytes a second. Your viewers need the rest.
+const GENTLY: f64 = 4e6 / 8.;
+
+impl Progress {
+    /// In bytes, over all uploads that use this.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Leave most of the connection to others from now on, or don't.
+    pub fn go_gently(&self, gently: bool) {
+        self.gentle.store(gently, Ordering::Relaxed);
+    }
+}
+
+/// Which file of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Copy {
+    /// As it was sent.
+    Whole,
+    /// For the chat.
+    Small,
+}
+
 /// Which page of a channel's history to fetch.
 #[derive(Debug, Clone, Copy)]
 pub enum Page {
@@ -230,7 +263,10 @@ impl Api {
 
     /// The whole body of a good reply.
     async fn reply(request: reqwest::RequestBuilder) -> Result<Vec<u8>, ClientError> {
-        let response = request.send().await.map_err(failed)?;
+        Self::content(request.send().await.map_err(failed)?).await
+    }
+
+    async fn content(response: reqwest::Response) -> Result<Vec<u8>, ClientError> {
         let status = response.status();
         let bytes = response.bytes().await.map_err(failed)?;
         if status.is_success() {
@@ -302,14 +338,7 @@ impl Api {
         match Self::reply(request).await {
             Ok(user) => serde_json::from_slice(&user)
                 .map_err(|_| ClientError::Network("unexpected reply".into())),
-            Err(ClientError::Api {
-                status: 404, code, ..
-            }) => Err(ClientError::Api {
-                status: 404,
-                code,
-                message: "this Nerve server is too old for that and needs an update".into(),
-            }),
-            Err(err) => Err(err),
+            Err(err) => Err(too_old(err)),
         }
     }
 
@@ -377,8 +406,21 @@ impl Api {
         content: &str,
         nonce: &str,
     ) -> Result<Message, ClientError> {
+        self.send_with_pictures(channel, content, Vec::new(), nonce)
+            .await
+    }
+
+    /// `pictures` were uploaded before with [`Api::upload_picture`].
+    pub async fn send_with_pictures(
+        &self,
+        channel: ChannelId,
+        content: &str,
+        pictures: Vec<PictureId>,
+        nonce: &str,
+    ) -> Result<Message, ClientError> {
         let body = CreateMessageRequest {
             content: content.to_owned(),
+            pictures,
             reply_to: None,
             nonce: Some(nonce.to_owned()),
         };
@@ -388,6 +430,101 @@ impl Api {
             Some(&body),
         )
         .await
+    }
+
+    pub async fn upload_picture(
+        &self,
+        name: &str,
+        content: Arc<[u8]>,
+        progress: &Arc<Progress>,
+    ) -> Result<Picture, ClientError> {
+        let mut path = reqwest::Url::parse("http://x/pictures").expect("an address");
+        path.query_pairs_mut().append_pair("name", name);
+        let path = format!("/pictures?{}", path.query().unwrap_or_default());
+        let picture = self
+            .upload(reqwest::Method::POST, &path, content, progress)
+            .await
+            .map_err(too_old)?;
+        serde_json::from_slice(&picture)
+            .map_err(|_| ClientError::Network("unexpected reply".into()))
+    }
+
+    /// A smaller copy for the chat, before the message is sent.
+    pub async fn upload_small_picture(
+        &self,
+        id: &str,
+        content: Arc<[u8]>,
+        progress: &Arc<Progress>,
+    ) -> Result<(), ClientError> {
+        let path = format!("/pictures/{id}/small");
+        self.upload(reqwest::Method::PUT, &path, content, progress)
+            .await
+            .map(drop)
+    }
+
+    /// As slow as the connection is, but not without end.
+    async fn upload(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        content: Arc<[u8]>,
+        progress: &Arc<Progress>,
+    ) -> Result<Vec<u8>, ClientError> {
+        const PIECE: usize = 16 * 1024;
+        const STALLED: Duration = Duration::from_secs(30);
+        let size = content.len();
+        let start = (content, 0, progress.clone());
+        let pieces = stream::unfold(start, |(content, from, progress)| async move {
+            if from == content.len() {
+                return None;
+            }
+            let piece = content[from..content.len().min(from + PIECE)].to_vec();
+            if progress.gentle.load(Ordering::Relaxed) {
+                let pause = Duration::from_secs_f64(piece.len() as f64 / GENTLY);
+                tokio::time::sleep(pause).await;
+            }
+            let more = piece.len();
+            progress.sent.fetch_add(more as u64, Ordering::Relaxed);
+            Some((
+                Ok::<_, std::io::Error>(piece),
+                (content, from + more, progress),
+            ))
+        });
+        let request = self
+            .request(method, path)
+            .timeout(Duration::from_secs(3600))
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .body(reqwest::Body::wrap_stream(pieces));
+        let mut reply = std::pin::pin!(Self::reply(request));
+        loop {
+            let before = progress.sent();
+            match tokio::time::timeout(STALLED, &mut reply).await {
+                Ok(reply) => return reply,
+                Err(_) if progress.sent() == before => {
+                    return Err(ClientError::Network("the upload stalled".into()));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// It won't be sent after all.
+    pub async fn forget_picture(&self, id: &str) -> Result<(), ClientError> {
+        let path = format!("/pictures/{id}");
+        Self::reply(self.request(reqwest::Method::DELETE, &path))
+            .await
+            .map(drop)
+    }
+
+    pub async fn picture(&self, id: &str, copy: Copy) -> Result<Vec<u8>, ClientError> {
+        let path = match copy {
+            Copy::Whole => format!("/pictures/{id}"),
+            Copy::Small => format!("/pictures/{id}/small"),
+        };
+        let request = self
+            .request(reqwest::Method::GET, &path)
+            .timeout(Duration::from_secs(3600));
+        Self::download(request, PICTURE_MAX_BYTES as u64).await
     }
 
     pub async fn delete_message(&self, id: MessageId) -> Result<(), ClientError> {
@@ -449,16 +586,19 @@ impl Api {
         platform: &str,
         size: u64,
     ) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/updates/{version}/{platform}");
+        let request = self
+            .request(reqwest::Method::GET, &path)
+            .timeout(Duration::from_secs(2 * 3600));
+        Self::download(request, size).await
+    }
+
+    /// At most `most` bytes, for as long as something still comes.
+    async fn download(request: reqwest::RequestBuilder, most: u64) -> Result<Vec<u8>, ClientError> {
         const STALLED: Duration = Duration::from_secs(60);
-        let url = format!("{}/api/updates/{version}/{platform}", self.base);
-        let mut request = self.http.get(url).timeout(Duration::from_secs(2 * 3600));
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
         let mut reply = request.send().await.map_err(failed)?;
         if !reply.status().is_success() {
-            let status = reply.status();
-            return Err(ClientError::Network(format!("HTTP {status}")));
+            return Self::content(reply).await;
         }
         let mut content = Vec::new();
         loop {
@@ -469,10 +609,24 @@ impl Api {
                 return Ok(content);
             };
             content.extend_from_slice(&piece);
-            if content.len() as u64 > size {
+            if content.len() as u64 > most {
                 return Err(ClientError::Network("more than was announced".into()));
             }
         }
+    }
+}
+
+/// If the server doesn't know what was asked for: it's from before that.
+fn too_old(err: ClientError) -> ClientError {
+    match err {
+        ClientError::Api {
+            status: 404, code, ..
+        } => ClientError::Api {
+            status: 404,
+            code,
+            message: "this Nerve server is too old for that and needs an update".into(),
+        },
+        err => err,
     }
 }
 

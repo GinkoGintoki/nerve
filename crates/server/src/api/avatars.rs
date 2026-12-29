@@ -5,37 +5,17 @@ use std::io::Cursor;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Path, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, State};
+use axum::http::header;
 use axum::response::IntoResponse;
 use image::{ImageFormat, ImageReader, Limits};
 use nerve_proto::{AVATAR_MAX_BYTES, AVATAR_SIZE, ServerEvent, User, UserId};
 use sha2::{Digest, Sha256};
 
-use super::Error;
+use super::{Error, Upload};
 use crate::auth::CurrentUser;
 use crate::hub::Audience;
 use crate::{AppState, store};
-
-/// The request's body, of at most [`AVATAR_MAX_BYTES`].
-pub struct Picture(Bytes);
-
-impl<S: Send + Sync> FromRequest<S> for Picture {
-    type Rejection = Error;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Error> {
-        let body = Bytes::from_request(req, state).await.map_err(|err| {
-            if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                let most = AVATAR_MAX_BYTES / 1024;
-                let text = format!("pictures can have at most {most} KB");
-                Error::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", text)
-            } else {
-                Error::new(err.status(), "invalid_body", err.body_text())
-            }
-        })?;
-        Ok(Self(body))
-    }
-}
 
 /// PNG or JPEG, or nothing we want to pass on to everyone's app.
 fn format(picture: &[u8]) -> Option<ImageFormat> {
@@ -69,7 +49,7 @@ pub(crate) fn name_of(picture: &[u8]) -> String {
 pub async fn set(
     state: State<AppState>,
     me: CurrentUser,
-    Picture(picture): Picture,
+    Upload(picture): Upload<AVATAR_MAX_BYTES>,
 ) -> Result<Json<User>, Error> {
     let checked = tokio::task::spawn_blocking(move || is_fine(&picture).then_some(picture));
     let picture = checked.await.map_err(anyhow::Error::from)?.ok_or_else(|| {

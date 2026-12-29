@@ -11,9 +11,9 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaIm
 use nerve_proto::AVATAR_SIZE;
 
 /// No photo is bigger than this; it's more likely the wrong file.
-const LARGEST_FILE: u64 = 50 * 1024 * 1024;
+pub(crate) const LARGEST_FILE: u64 = 50 * 1024 * 1024;
 /// Enough for photos of 100 megapixels.
-const MOST_MEMORY: u64 = 512 * 1024 * 1024;
+pub(crate) const MOST_MEMORY: u64 = 512 * 1024 * 1024;
 
 /// The middle of a picture file, in the size and format the server takes. Of
 /// an animation, that's its first moment.
@@ -40,7 +40,8 @@ pub fn unpack(picture: &[u8]) -> anyhow::Result<RgbaImage> {
     Ok(picture.into_rgba8())
 }
 
-fn open(file: impl BufRead + Seek, memory: u64) -> anyhow::Result<DynamicImage> {
+/// Any picture, upright. Of an animation, its first moment.
+pub(crate) fn open(file: impl BufRead + Seek, memory: u64) -> anyhow::Result<DynamicImage> {
     let mut reader = ImageReader::new(file).with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_alloc = Some(memory);
