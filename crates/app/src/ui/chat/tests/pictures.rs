@@ -1,5 +1,6 @@
 //! Pictures in the chat, and those on their way to the server.
 
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,17 @@ fn message(id: i64, content: &str, pictures: &[Picture]) -> Message {
     }
 }
 
+/// The server takes every request and never answers. Without one, asking for a
+/// picture fails, on Linux at once and on Windows after 2 s.
+fn open(cx: &mut TestAppContext) -> (Window, &mut VisualTestContext) {
+    static SILENT: LazyLock<TcpListener> =
+        LazyLock::new(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    let server = format!("http://{}", SILENT.local_addr().unwrap());
+    let (window, cx) = Window::start_with(&server, Some(user(ME, "me")), cx);
+    window.sign_in(cx);
+    (window, cx)
+}
+
 impl Window {
     fn has_messages(&self, cx: &mut VisualTestContext, messages: Vec<Message>) {
         self.update(cx, |view, _| {
@@ -115,7 +127,7 @@ impl Window {
 
 #[gpui::test]
 fn pictures_have_their_place_before_they_are_there(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     let pictures = [picture("wide", 1920, 1080), picture("small", 60, 40)];
     let several: Vec<_> = ["a", "b", "c"].map(|id| picture(id, 1080, 1920)).to_vec();
     window.has_messages(
@@ -159,7 +171,7 @@ fn pictures_have_their_place_before_they_are_there(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_picture_from_the_clipboard_goes_with_the_message(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     cx.simulate_input("look at");
     window.paste(cx, png(300, 200));
     assert!(shown(cx, "chosen-0"));
@@ -189,7 +201,7 @@ fn a_picture_from_the_clipboard_goes_with_the_message(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_message_can_have_only_so_many_pictures(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     // They fit into the smallest window, with a call above.
     window.update(cx, |view, _| view.connection = Connection::Online);
     resize(cx, 760., 480.);
@@ -211,7 +223,7 @@ fn a_message_can_have_only_so_many_pictures(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn files_that_are_no_pictures_are_left_out(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     let folder = tempfile::tempdir().unwrap();
     let (good, bad) = (folder.path().join("a.png"), folder.path().join("b.png"));
     std::fs::write(&good, png(30, 20)).unwrap();
@@ -226,7 +238,7 @@ fn files_that_are_no_pictures_are_left_out(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn dragged_files_are_told_where_to_go(cx: &mut TestAppContext) {
-    let (_window, cx) = Window::open(cx);
+    let (_window, cx) = open(cx);
     assert!(!shown(cx, "drop-here"));
     let position = point(px(700.), px(400.));
     let paths = ExternalPaths::default();
@@ -239,7 +251,7 @@ fn dragged_files_are_told_where_to_go(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn what_isnt_sent_can_be_tried_again_or_dropped(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     window.paste(cx, png(300, 200));
     cx.simulate_keystrokes("enter");
     let waiting = window.waiting(cx);
@@ -266,7 +278,7 @@ fn what_isnt_sent_can_be_tried_again_or_dropped(cx: &mut TestAppContext) {
 /// What we've sent ourselves needn't come back from the server.
 #[gpui::test]
 fn own_pictures_are_there_at_once(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     window.has_messages(cx, vec![]);
     window.paste(cx, png(300, 200));
     cx.simulate_keystrokes("enter");
@@ -290,7 +302,7 @@ fn own_pictures_are_there_at_once(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_click_shows_a_picture_large(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     let pictures = [picture("one", 4000, 1000), picture("two", 50, 40)];
     window.has_messages(cx, vec![message(1, "", &pictures)]);
     click(cx, "picture-one");
@@ -337,7 +349,7 @@ fn a_click_shows_a_picture_large(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_copied_picture_can_be_pasted(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     window.has_messages(cx, vec![message(1, "", &[picture("one", 30, 20)])]);
     window.receives(cx, "one", Copy::Whole, png(30, 20));
     click(cx, "picture-one");
@@ -399,7 +411,7 @@ fn moves(window: &Window, cx: &mut VisualTestContext, large: bool) -> bool {
 
 #[gpui::test]
 fn animations_move_only_while_they_are_seen(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     let mut messages = vec![message(1, "", &[moving("gif")])];
     messages.extend((2..40).map(|id| message(id, "later", &[])));
     window.has_messages(cx, messages[..1].to_vec());
@@ -439,7 +451,7 @@ fn animations_move_only_while_they_are_seen(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_damaged_picture_says_so(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     let pictures = [picture("bad", 300, 200), moving("gif")];
     window.has_messages(cx, vec![message(1, "", &pictures)]);
     let mut half = png(300, 200);
@@ -456,7 +468,7 @@ fn a_damaged_picture_says_so(cx: &mut TestAppContext) {
 /// Scrolling through a long channel doesn't fill the memory.
 #[gpui::test]
 fn only_so_many_files_stay_in_memory(cx: &mut TestAppContext) {
-    let (window, cx) = Window::open(cx);
+    let (window, cx) = open(cx);
     let large: Arc<[u8]> = vec![0; 10 * 1024 * 1024].into();
     window.update(cx, |view, _| {
         for n in 0..8 {
