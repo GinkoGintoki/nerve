@@ -78,6 +78,25 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   `characters` in the data directory, read at the start into a temporary table). Characters that
   belong to someone else (games, anime) never go into this public repository or a release: the
   owner of a server puts them there.
+- Pictures in messages: files in the folder `pictures`, what's known about them in `nerve.db`
+  (database version 4: a server from before can't open it). First each picture is uploaded, then the
+  message names their ids; the server deletes what no message took after an hour, and a trigger notes
+  the files of deleted messages for `Pictures::tidy`. The server looks at a file's header only
+  (`look`), never at its pixels: the app makes everything ready (`crates/app/src/pictures.rs`).
+- Apps up to 0.2.4 would show a message with nothing but pictures as an empty one. So with pictures
+  `content` says "[names: update Nerve to see it]", and `text` has the real one (`MessageOnWire`).
+  Keep it as long as such apps are around.
+- `ui/chat/pictures.rs` keeps files (48 MB), what's drawn for 20 s, animations for 4 s after they were
+  last on screen. GPUI never frees a `RenderImage` by itself: everything goes through `outdated` and
+  `window.drop_image`. An animation's next picture is only asked for by drawing the one before, so
+  nothing runs out of sight. All of them change on one beat, because each change draws the window anew.
+- Pictures are made smaller with `fast_image_resize`: the `image` crate took 2 s for a phone's photo
+  (now 0.4), and as long as the unpacking for each picture of a GIF.
+- GPUI draws an element with `drag_over` in another way only if it has a hitbox, such as from
+  `on_drop`, and doesn't draw anew when dragged files leave the window (`render_drop_here`).
+- `check-pictures.ps1` (every Windows build) fills a channel with 50 pictures and 10 GIFs, measures the real
+  app, and copies and pastes with Windows' own programs. `cargo run --features gallery --bin gallery`
+  fills a channel for looking at.
 - The server talks to GitHub with `ureq`, which stays at 3.5 while Cargo.lock has rustls 0.23.46.
 - To screenshot only the app window: get its window id with CGWindowListCopyWindowInfo
   (a 10-line Swift tool; take the biggest window, GPUI has helpers) and `screencapture -l<id>`.

@@ -63,7 +63,7 @@ jobs:
       - run: .github/check-next-version.sh
       - run: cargo fmt --all --check
       # media-spike is a local test app (and needs macOS's ScreenCaptureKit).
-      - run: cargo clippy --workspace --exclude media-spike --all-targets -- -D warnings
+      - run: cargo clippy --workspace --exclude media-spike --all-targets --features nerve-app/gallery -- -D warnings
       # Building and running are separate steps, with a time limit and a
       # memory watch: on PR #15 the machine stopped responding 54 minutes
       # into this and took the log with it.
@@ -147,7 +147,7 @@ jobs:
           # Only a release knows its version, and only releases update
           # themselves (crates/update).
           NERVE_VERSION: ${{ inputs.version }}
-        run: cargo build --release -p nerve-app -p nerve-server
+        run: cargo build --release -p nerve-app -p nerve-server --features nerve-app/gallery
       - name: The version is right
         if: inputs.version != ''
         shell: bash
@@ -254,6 +254,15 @@ jobs:
         run: >-
           .github/check-window-moves.ps1
           -App .\target\release\nerve.exe -Server .\target\release\nerve-server.exe
+      # There's no graphics card, so the processor draws the window, too.
+      - name: Pictures and GIFs (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
+        run: >-
+          .github/check-pictures.ps1
+          -App .\target\release\nerve.exe -Server .\target\release\nerve-server.exe
+          -Gallery .\target\release\gallery.exe
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'
         run: |

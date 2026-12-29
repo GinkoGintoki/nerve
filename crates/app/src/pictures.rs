@@ -8,11 +8,12 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::bmp::{BmpDecoder, BmpEncoder};
 use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPDecoder;
-use image::imageops::{self, FilterType};
 use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, Limits, RgbaImage};
 use nerve_proto::{
     PICTURE_MAX_BYTES, PICTURE_MAX_PIXELS, PICTURE_MAX_SIDE, PictureFormat,
@@ -127,30 +128,31 @@ impl Prepared {
     /// as where it was taken.
     fn still(
         name: &str,
-        mut picture: DynamicImage,
+        picture: DynamicImage,
         lossless: bool,
         colors: Option<Vec<u8>>,
     ) -> anyhow::Result<Self> {
+        let mut picture = picture.into_rgba8();
+        let solid = picture.pixels().all(|p| p.0[3] == 255);
         let pixels = u64::from(picture.width()) * u64::from(picture.height());
         let too_many = pixels > u64::from(MOST_PIXELS);
         if too_many || picture.width().max(picture.height()) > PICTURE_MAX_SIDE {
             let by = (f64::from(MOST_PIXELS) / pixels as f64).sqrt().min(1.);
             let side = |s: u32| ((f64::from(s) * by) as u32).clamp(1, PICTURE_MAX_SIDE);
-            let (width, height) = (side(picture.width()), side(picture.height()));
-            picture = picture.resize(width, height, FilterType::Lanczos3);
+            let (width, height) = picture.dimensions();
+            let (width, height) = fit(width, height, side(width), side(height));
+            picture = resized(&picture, width, height, FilterType::Lanczos3);
         }
-        let rgba = picture.to_rgba8();
-        let solid = rgba.pixels().all(|p| p.0[3] == 255);
-        let picture = if solid {
-            DynamicImage::from(picture.to_rgb8())
-        } else {
-            DynamicImage::from(rgba)
+        // Three numbers for each point, unless something is see-through.
+        let ready = |picture: &RgbaImage| match DynamicImage::from(picture.clone()) {
+            picture if solid => DynamicImage::from(picture.into_rgb8()),
+            picture => picture,
         };
         let colors = colors.as_deref();
-        let (mut format, mut content) =
-            pack(&picture, solid, lossless, LOSSLESS_UP_TO, 90, colors)?;
+        let whole = ready(&picture);
+        let (mut format, mut content) = pack(&whole, solid, lossless, LOSSLESS_UP_TO, 90, colors)?;
         if content.len() > PICTURE_MAX_BYTES && solid {
-            (format, content) = pack(&picture, solid, false, 0, 75, colors)?;
+            (format, content) = pack(&whole, solid, false, 0, 75, colors)?;
         }
         if content.len() > PICTURE_MAX_BYTES {
             bail!("{name} is too big, even packed");
@@ -159,11 +161,11 @@ impl Prepared {
         let (width, height) = (picture.width(), picture.height());
         let large = width.max(height) > SMALL_PICTURE_SIDE;
         let small = if large || content.len() > SMALL_ENOUGH {
-            let side = SMALL_PICTURE_SIDE;
+            let (width, height) = fit(width, height, SMALL_PICTURE_SIDE, SMALL_PICTURE_SIDE);
             let small = if large {
-                picture.resize(side, side, FilterType::Lanczos3)
+                ready(&resized(&picture, width, height, FilterType::Lanczos3))
             } else {
-                picture.clone()
+                whole
             };
             let (_, packed) = pack(&small, solid, lossless, SMALL_LOSSLESS_UP_TO, 82, colors)?;
             let helps = packed.len() < content.len() && packed.len() <= SMALL_PICTURE_MAX_BYTES;
@@ -183,7 +185,7 @@ impl Prepared {
             width,
             height,
             moves: false,
-            preview: shrunk(picture.into_rgba8(), PREVIEW, PREVIEW),
+            preview: shrunk(picture, PREVIEW, PREVIEW),
         })
     }
 
@@ -245,7 +247,21 @@ fn shrunk(picture: RgbaImage, width: u32, height: u32) -> RgbaImage {
         return picture;
     }
     let (width, height) = fit(picture.width(), picture.height(), width, height);
-    imageops::resize(&picture, width, height, FilterType::Triangle)
+    resized(&picture, width, height, FilterType::Bilinear)
+}
+
+/// In exactly this size. An animation needs it for each of its pictures, so
+/// it's not the `image` crate that does it: that one takes ten times as long.
+fn resized(picture: &RgbaImage, width: u32, height: u32, filter: FilterType) -> RgbaImage {
+    let kind = PixelType::U8x4;
+    let from = ImageRef::new(picture.width(), picture.height(), picture.as_raw(), kind)
+        .expect("a pixel has four bytes");
+    let mut to = Image::new(width, height, kind);
+    let how = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
+    Resizer::new()
+        .resize(&from, &mut to, &how)
+        .expect("both have the same kind of pixels");
+    RgbaImage::from_raw(width, height, to.into_vec()).expect("a pixel has four bytes")
 }
 
 /// How large a picture is where it has at most so much space. It's never made
@@ -270,13 +286,18 @@ pub fn blue_first(mut picture: RgbaImage) -> RgbaImage {
 /// What came from the server, in exactly this size or as large as it is, blue
 /// first. The graphics card alone would make a smaller one look ragged.
 pub fn unpack(content: &[u8], width: u32, height: u32) -> anyhow::Result<RgbaImage> {
-    let picture = open(Cursor::new(content), MEMORY_TO_SHOW)?;
+    let picture = open(Cursor::new(content), MEMORY_TO_SHOW)?.into_rgba8();
     let picture = if picture.width() > width || picture.height() > height {
-        picture.resize_exact(width.max(1), height.max(1), FilterType::CatmullRom)
+        resized(
+            &picture,
+            width.max(1),
+            height.max(1),
+            FilterType::CatmullRom,
+        )
     } else {
         picture
     };
-    Ok(blue_first(picture.into_rgba8()))
+    Ok(blue_first(picture))
 }
 
 /// Any picture (of an animation, its first moment) for other programs: as a

@@ -1,6 +1,9 @@
 //! Pictures from other programs and for them, through the clipboard. GPUI can
 //! do that, too, but on Windows only the "PNG" kind: Print Screen and older
 //! programs don't offer that, and of several copied files it makes one name.
+//!
+//! A test would replace what whoever uses this computer has copied. GitHub's
+//! computer does it, with other programs (`.github/check-pictures.ps1`).
 
 use std::path::PathBuf;
 
@@ -67,42 +70,4 @@ pub fn write(png: &[u8], bitmap: &[u8]) -> anyhow::Result<()> {
         raw::set_without_clear(kind.get(), png).map_err(failed)?;
     }
     raw::set_without_clear(CF_DIB, bitmap).map_err(failed)
-}
-
-/// It changes what whoever uses this computer has copied, so it only runs
-/// where nobody does (`--ignored`, on GitHub).
-#[cfg(all(test, windows))]
-#[test]
-#[ignore = "replaces what's on the clipboard"]
-fn pictures_go_to_other_programs_and_back() {
-    use crate::pictures::{self, Prepared};
-    use clipboard_win::{Clipboard, formats, raw};
-
-    let red = image::RgbaImage::from_pixel(30, 20, image::Rgba([200, 10, 20, 255]));
-    let (png, bitmap) = pictures::for_clipboard(&red).unwrap();
-    write(&png, &bitmap).unwrap();
-    assert_eq!(read(), Some(Found::Picture(png)));
-
-    // As Print Screen does it: only a bitmap.
-    {
-        let _open = Clipboard::new_attempts(10).unwrap();
-        raw::set(formats::CF_DIB, &bitmap).unwrap();
-    }
-    let found = read().unwrap();
-    assert!(matches!(found, Found::Bitmap(_)), "{found:?}");
-    let picture = Prepared::from_clipboard(found).unwrap();
-    assert_eq!((picture.width, picture.height), (30, 20));
-    assert_eq!(picture.preview.get_pixel(3, 3).0, [200, 10, 20, 255]);
-
-    // Files, more than one.
-    {
-        let _open = Clipboard::new_attempts(10).unwrap();
-        raw::set_file_list(&["C:\\a b.png", "C:\\ü.gif"]).unwrap();
-    }
-    let files = ["C:\\a b.png", "C:\\ü.gif"].map(PathBuf::from).to_vec();
-    assert_eq!(read(), Some(Found::Files(files)));
-
-    // Text stays text.
-    clipboard_win::set_clipboard_string("hello").unwrap();
-    assert_eq!(read(), None);
 }
