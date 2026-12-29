@@ -91,7 +91,8 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   `window.drop_image`. An animation's next picture is only asked for by drawing the one before, so
   nothing runs out of sight. All of them change on one beat, because each change draws the window anew.
 - Pictures are made smaller with `fast_image_resize`: the `image` crate took 2 s for a phone's photo
-  (now 0.4), and as long as the unpacking for each picture of a GIF.
+  (now 0.4), and as long as the unpacking for each picture of a GIF. Small animations are unpacked
+  once and kept (`KEPT`): ten of 2 MB each went from 46 % of a core to 3.
 - GPUI draws an element with `drag_over` in another way only if it has a hitbox, such as from
   `on_drop`, and doesn't draw anew when dragged files leave the window (`render_drop_here`).
 - `check-pictures.ps1` (every Windows build) fills a channel with 50 pictures and 10 GIFs, measures the real
