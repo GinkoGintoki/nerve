@@ -5131,6 +5131,7 @@ dependencies = [
  "log",
  "nerve-proto",
  "nerve-server",
+ "nerve-setup",
  "nerve-tls",
  "nerve-update",
  "nerve-voice",
@@ -5209,6 +5210,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+]
+
+[[package]]
+name = "nerve-setup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "nerve-update",
+ "tempfile",
+ "windows 0.62.2",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]

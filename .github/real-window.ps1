@@ -15,6 +15,33 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr w);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [StructLayout(LayoutKind.Sequential)] public struct Spot { public int X, Y; }
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Spot at);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Spot at);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr w);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr w, out int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassName(IntPtr w, System.Text.StringBuilder name, int room);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr w, System.Text.StringBuilder text, int room);
+    static string Describe(IntPtr w) {
+        var name = new System.Text.StringBuilder(200);
+        var text = new System.Text.StringBuilder(200);
+        int id;
+        GetClassName(w, name, 200);
+        GetWindowText(w, text, 200);
+        GetWindowThreadProcessId(w, out id);
+        string hangs = IsHungAppWindow(w) ? ", which hangs" : "";
+        return "'" + text + "' (" + name + ") of process " + id + hangs;
+    }
+    // Who gets what the mouse and the keyboard do now.
+    public static string Receivers() {
+        Spot at;
+        GetCursorPos(out at);
+        return "mouse at " + at.X + ", " + at.Y + " on " + Describe(WindowFromPoint(at))
+            + ", keyboard with " + Describe(GetForegroundWindow());
+    }
     [DllImport("user32.dll")] static extern void mouse_event(uint what, int x, int y, int d, IntPtr e);
     [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint what, IntPtr e);
     [DllImport("kernel32.dll")] static extern IntPtr OpenThread(uint access, bool inherit, int id);

@@ -44,6 +44,7 @@ gpui-component = "0.5.1"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 log = "0.4.35"
 nerve-proto = { version = "0.1.0", path = "../proto" }
+nerve-setup = { version = "0.1.0", path = "../setup" }
 nerve-update = { version = "0.1.0", path = "../update" }
 nerve-tls = { version = "0.1.0", path = "../tls" }
 nerve-voice = { version = "0.1.0", path = "../voice" }
