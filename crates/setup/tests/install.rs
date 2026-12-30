@@ -63,13 +63,15 @@ fn version() -> Version {
     VERSION.parse().unwrap()
 }
 
-/// Where a shortcut leads, as Windows' own shell reads it.
+/// Where a shortcut leads, as the Explorer reads it. (Not `WScript.Shell`: it
+/// knows only the letters of the system's own language.)
 fn target(shortcut: &Path) -> String {
     let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-               (New-Object -ComObject WScript.Shell).CreateShortcut($env:SHORTCUT).TargetPath";
+               $folder = (New-Object -ComObject Shell.Application).NameSpace($env:FOLDER); \
+               $folder.ParseName('Nerve.lnk').GetLink.Path";
     let said = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", ask])
-        .env("SHORTCUT", shortcut)
+        .env("FOLDER", shortcut.parent().unwrap())
         .output()
         .unwrap();
     String::from_utf8(said.stdout).unwrap().trim().to_owned()
@@ -103,7 +105,7 @@ fn it_is_there_like_any_other_program_and_goes_without_a_trace() {
     note.push(":Zone.Identifier");
     assert!(std::fs::metadata(note).is_err());
     let same = |path: &str| {
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
         real(Path::new(path)) == real(&program)
     };
     for shortcut in ["Start Menu/Nerve.lnk", "Desktop/Nerve.lnk"] {

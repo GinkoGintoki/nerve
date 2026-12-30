@@ -197,8 +197,11 @@ pub fn show_other(folder: &Path) -> bool {
             if IsIconic(*window).as_bool() {
                 let _ = ShowWindow(*window, SW_RESTORE);
             }
-            SetForegroundWindow(*window).as_bool()
+            // Windows may only let it blink in the taskbar instead. It's still
+            // the one to use.
+            let _ = SetForegroundWindow(*window);
         }
+        true
     })
 }
 

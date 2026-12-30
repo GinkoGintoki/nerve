@@ -77,6 +77,8 @@ function Find-Accent($p) {
 }
 
 function Show-Window($p) {
+    # A button has another color with the mouse on it.
+    Move-Mouse 5 5
     Start-Sleep -Seconds 2
     $p.Refresh()
     [void][Win]::SetForegroundWindow($p.MainWindowHandle)
