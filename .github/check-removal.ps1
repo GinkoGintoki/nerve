@@ -35,7 +35,8 @@ foreach ($at in $shortcuts) {
     $shortcut.TargetPath = $installed
     $shortcut.Save()
 }
-New-Item $entry | Out-Null
+# The list itself may be missing, too, as long as nobody is in it.
+New-Item $entry -Force | Out-Null
 Set-ItemProperty $entry DisplayName "Nerve"
 Set-ItemProperty $entry UninstallString "`"$installed`" --uninstall"
 
