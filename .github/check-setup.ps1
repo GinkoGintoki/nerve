@@ -55,29 +55,40 @@ function Start-Download {
     Start-Process $download -PassThru -RedirectStandardError (Join-Path $folder "app.err")
 }
 
-# The button that stands out, wherever it is: the only thing in this color.
+# The button that stands out, wherever it is: the only broad thing in this
+# color. An edge of the one in the window behind may be in the picture, too.
 function Find-Accent($p) {
-    $r = Get-Place $p.MainWindowHandle
-    $size = New-Object System.Drawing.Size ($r.R - $r.L), ($r.B - $r.T)
-    $picture = New-Object System.Drawing.Bitmap $size.Width, $size.Height
-    [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($r.L, $r.T, 0, 0, $size)
-    $at = foreach ($y in 0..([int] ($size.Height / 6) - 1)) {
-        foreach ($x in 0..([int] ($size.Width / 12) - 1)) {
-            $c = $picture.GetPixel($x * 6, $y * 6)
-            if ([Math]::Abs($c.R - 0x8c) -lt 4 -and [Math]::Abs($c.G - 0xe5) -lt 4 -and [Math]::Abs($c.B - 0xd0) -lt 4) {
-                [pscustomobject]@{ X = $x * 6; Y = $y * 6 }
+    $scale = [Win]::GetDpiForWindow($p.MainWindowHandle) / 96
+    $button = Wait-For 20 {
+        $r = Get-Place $p.MainWindowHandle
+        $size = New-Object System.Drawing.Size ($r.R - $r.L), ($r.B - $r.T)
+        $picture = New-Object System.Drawing.Bitmap $size.Width, $size.Height
+        [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($r.L, $r.T, 0, 0, $size)
+        $rows = foreach ($y in 0..([int] ($size.Height / 6) - 1)) {
+            $row = foreach ($x in 0..([int] ($size.Width / 12) - 1)) {
+                $c = $picture.GetPixel($x * 6, $y * 6)
+                if ([Math]::Abs($c.R - 0x8c) -lt 4 -and [Math]::Abs($c.G - 0xe5) -lt 4 -and [Math]::Abs($c.B - 0xd0) -lt 4) { $x * 6 }
+            }
+            # Twenty in a row, but for the words on it.
+            if (@($row).Count -ge 20) {
+                $x = $row | Measure-Object -Minimum -Maximum
+                [pscustomobject]@{ X = ($x.Minimum + $x.Maximum) / 2; Y = $y * 6 }
             }
         }
+        $picture.Dispose()
+        if (@($rows).Count -ge 4) {
+            $y = $rows.Y | Measure-Object -Minimum -Maximum
+            @{ X = $rows[0].X / $scale; Y = ($y.Minimum + $y.Maximum) / 2 / $scale }
+        }
     }
-    if (-not $at) { throw "no button to press" }
-    $x = $at.X | Measure-Object -Minimum -Maximum
-    $y = $at.Y | Measure-Object -Minimum -Maximum
-    $scale = [Win]::GetDpiForWindow($p.MainWindowHandle) / 96
-    @{ X = ($x.Minimum + $x.Maximum) / 2 / $scale; Y = ($y.Minimum + $y.Maximum) / 2 / $scale }
+    if (-not $button) {
+        Save-Window $p "smoke-setup-failed.png"
+        throw "no button to press"
+    }
+    $button
 }
 
 function Show-Window($p) {
-    # A button has another color with the mouse on it.
     Move-Mouse 5 5
     Start-Sleep -Seconds 2
     $p.Refresh()
@@ -85,13 +96,22 @@ function Show-Window($p) {
     Start-Sleep -Milliseconds 500
 }
 
+# Starts what asks something, and waits for its window.
+function Open-Question([scriptblock] $start) {
+    # A button has another color with the mouse on it, and keeps that if the
+    # window opens there and never sees the mouse move.
+    Move-Mouse 5 5
+    $p = & $start
+    if (-not (Wait-For 30 { $p.Refresh(); $p.MainWindowHandle -ne 0 })) { throw "nothing asks" }
+    Show-Window $p
+    $p
+}
+
 # Presses "Install" in the download's window, and returns the Nerve that comes.
 function Install-Nerve($picture) {
-    $p = Start-Download
-    if (-not (Wait-For 30 { $p.Refresh(); $p.MainWindowHandle -ne 0 })) { throw "the download has no window" }
-    Show-Window $p
-    if ($picture) { Save-Window $p $picture }
+    $p = Open-Question { Start-Download }
     $button = Find-Accent $p
+    if ($picture) { Save-Window $p $picture }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Click $p $button.X $button.Y
     $new = Wait-For 40 { Get-Open $installed }
@@ -147,11 +167,9 @@ try {
 
     # Asked by Windows' settings, and thought better of it.
     $removal = Get-Removal UninstallString
-    $asks = Start-Process @removal -PassThru
-    if (-not (Wait-For 20 { $asks.Refresh(); $asks.MainWindowHandle -ne 0 })) { throw "nothing asks" }
-    Show-Window $asks
-    Save-Window $asks "smoke-remove.png"
+    $asks = Open-Question { Start-Process @removal -PassThru }
     $button = Find-Accent $asks
+    Save-Window $asks "smoke-remove.png"
     Invoke-Click $asks $button.X ($button.Y + 62)
     Test-That "'Keep it' closes the question" ($asks.WaitForExit(5000))
     Test-That "'Keep it' keeps it" ((Test-Path $installed) -and (Test-Path $entry) -and -not $nerve.HasExited)
@@ -167,15 +185,20 @@ try {
     # Once more, and this time everything goes.
     $nerve = Install-Nerve
     $removal = Get-Removal UninstallString
-    $asks = Start-Process @removal -PassThru
-    if (-not (Wait-For 20 { $asks.Refresh(); $asks.MainWindowHandle -ne 0 })) { throw "nothing asks" }
-    Show-Window $asks
+    $notes = Join-Path $folder "remove.err"
+    $asks = Open-Question { Start-Process @removal -PassThru -RedirectStandardError $notes }
     $button = Find-Accent $asks
     Invoke-Click $asks $button.X ($button.Y - 64)
     Start-Sleep -Milliseconds 500
     Save-Window $asks "smoke-remove-all.png"
     Invoke-Click $asks $button.X $button.Y
-    Test-That "'Remove' closes both" ($asks.WaitForExit(15000) -and $nerve.WaitForExit(5000))
+    $closed = $asks.WaitForExit(15000)
+    if (-not $closed) {
+        Write-Host "$([Win]::Receivers()); it should be process $($asks.Id)"
+        Save-Window $asks "smoke-remove-failed.png"
+        Get-Content $notes
+    }
+    Test-That "'Remove' closes both" ($closed -and $nerve.WaitForExit(5000))
     Test-Gone
     Test-That "the settings are gone, too" (-not (Test-Path $settings))
     Test-That "the download is still there" (Test-Path $download)

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -98,7 +98,17 @@ pub fn entry_version(entry: &str) -> Option<String> {
     key.get_string("DisplayVersion").ok()
 }
 
+/// All that is below an entry goes with it. With a wrong name, that could be
+/// everything there is.
+fn may_go(entry: &str) -> bool {
+    let name = entry
+        .strip_prefix(r"Software\")
+        .and_then(|rest| rest.rsplit('\\').next());
+    name.is_some_and(|name| name.starts_with("Nerve"))
+}
+
 pub fn remove_entry(entry: &str) -> anyhow::Result<()> {
+    ensure!(may_go(entry), "{entry:?} isn't an entry of Nerve's");
     if CURRENT_USER.open(entry).is_ok() {
         CURRENT_USER.remove_tree(entry)?;
     }
@@ -236,4 +246,26 @@ pub fn delete_soon(folder: &Path, file: &str) -> anyhow::Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only asks: a mistake in a test that removes them would be a bad one.
+    #[test]
+    fn nothing_else_goes_from_the_registry() {
+        let list = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+        assert!(may_go(&format!(r"{list}\Nerve")));
+        for entry in [
+            "",
+            "Nerve",
+            "Software",
+            r"Software\",
+            r"Software\Nerve\",
+            list,
+        ] {
+            assert!(!may_go(entry), "{entry:?}");
+        }
+    }
 }

@@ -55,7 +55,8 @@ fn main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no config folder on this system"))?
     };
     let (setup, ask) = if removing {
-        // It takes no notes: those go, too, if somebody wants that.
+        // No notes in the folder: that goes, too, if somebody wants it to.
+        nerve_app::logging::to_terminal();
         (this_setup(program, true), Some(Ask::Remove))
     } else {
         // A folder of its own means that it's a second one, for trying things.

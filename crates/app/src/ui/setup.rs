@@ -248,7 +248,11 @@ mod tests {
         });
         let computer = config.path().join("computer");
         let setup = Setup {
-            home: Home::at(computer.join("Nerve"), Vec::new(), String::new()),
+            home: Home::at(
+                computer.join("Nerve"),
+                Vec::new(),
+                format!(r"Software\Nerve-test-{}-window", std::process::id()),
+            ),
             // Not there: installing it fails.
             program: Program::at(computer.join("nerve-windows-x64.exe")),
             version: Version::new(0, 10, 12),
@@ -312,6 +316,32 @@ mod tests {
         }
     }
 
+    /// Until what a click started is done.
+    fn wait(opened: &Opened, cx: &mut VisualTestContext) {
+        let start = std::time::Instant::now();
+        while opened.view.read_with(cx, |view, _| view.busy) {
+            assert!(start.elapsed().as_secs() < 5, "never finished");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn the_settings_go_only_if_somebody_wants_that(cx: &mut TestAppContext) {
+        let (opened, cx) = open(Ask::Remove, cx);
+        let forget = |cx: &mut VisualTestContext| opened.view.read_with(cx, |v, _| v.forget);
+        assert!(!forget(cx));
+        cx.simulate_resize(size(px(760.), px(480.)));
+        // Where the real mouse presses it in check-setup.ps1.
+        let (switch, yes) = (cx.debug_bounds("forget"), cx.debug_bounds("yes"));
+        let (switch, yes) = (switch.unwrap(), yes.unwrap().center());
+        assert!(switch.contains(&gpui::point(yes.x, yes.y - px(64.))));
+        click(cx, "forget");
+        assert!(forget(cx));
+        click(cx, "forget");
+        assert!(!forget(cx));
+    }
+
     #[gpui::test]
     fn no_is_asked_only_once(cx: &mut TestAppContext) {
         let (opened, cx) = open(Ask::Install { instead_of: None }, cx);
@@ -326,12 +356,7 @@ mod tests {
         let (opened, cx) = open(Ask::Install { instead_of: None }, cx);
         for _ in 0..2 {
             click(cx, "yes");
-            let start = std::time::Instant::now();
-            while opened.view.read_with(cx, |view, _| view.busy) {
-                assert!(start.elapsed().as_secs() < 5, "never finished");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                cx.run_until_parked();
-            }
+            wait(&opened, cx);
             let error = opened.view.read_with(cx, |view, _| view.error.clone());
             assert!(error.unwrap().starts_with("That didn't work. writing to"));
         }

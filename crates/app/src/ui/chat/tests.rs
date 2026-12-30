@@ -718,7 +718,7 @@ fn nerve_can_still_be_installed_above_your_name(cx: &mut TestAppContext) {
     // One that was downloaded, on Windows. The panel has the most in it then.
     let folder = window.config.path().join("Nerve");
     let setup = Setup {
-        home: nerve_setup::Home::at(folder, Vec::new(), String::new()),
+        home: nerve_setup::Home::at(folder, Vec::new(), "Software\\Nerve-test".into()),
         program: nerve_update::Program::at("nerve-windows-x64.exe"),
         version: Version::new(0, 10, 12),
     };
