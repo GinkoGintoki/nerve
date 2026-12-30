@@ -27,6 +27,28 @@ pub struct UpdateUi {
     is_newest: bool,
 }
 
+impl UpdateUi {
+    fn looked(&mut self, found: anyhow::Result<Option<Update>>) {
+        let refused = |found: &Option<Update>| matches!(found, Some(Update::Refused { .. }));
+        self.looking = false;
+        self.is_newest = matches!(found, Ok(None));
+        match found {
+            Ok(found) => {
+                // Something may just have been in the way. But it isn't fetched
+                // again and again for nothing.
+                if refused(&found) && !refused(&self.found) {
+                    self.look_at = Some(Instant::now() + TRY_AGAIN);
+                }
+                self.found = found;
+            }
+            Err(err) => {
+                log::info!("no new version for now: {err:#}");
+                self.look_at = Some(Instant::now() + TRY_AGAIN);
+            }
+        }
+    }
+}
+
 impl ChatView {
     pub(super) fn look_for_update_soon(&mut self) {
         self.update.look_at = None;
@@ -48,15 +70,7 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             let found = look.await;
             let _ = this.update(cx, |this, cx| {
-                this.update.looking = false;
-                this.update.is_newest = matches!(found, Ok(None));
-                match found {
-                    Ok(found) => this.update.found = found,
-                    Err(err) => {
-                        log::info!("no new version for now: {err:#}");
-                        this.update.look_at = Some(Instant::now() + TRY_AGAIN);
-                    }
-                }
+                this.update.looked(found);
                 cx.notify();
             });
         })
@@ -134,5 +148,32 @@ impl ChatView {
         let button = accent(text_button("restart", "Restart"));
         let button = tip_on(button, tip).on_click(cx.listener(|this, _, _, cx| this.restart(cx)));
         Some(row.child(button).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nerve_update::Version;
+
+    use super::*;
+
+    #[test]
+    fn what_couldnt_be_installed_is_tried_once_more_soon() {
+        let mut ui = UpdateUi::default();
+        let soon = |ui: &UpdateUi| ui.look_at.unwrap() <= Instant::now() + TRY_AGAIN;
+        let refused = || Update::Refused {
+            version: Version::new(0, 10, 12),
+            why: "in use".into(),
+        };
+        let mut look = |found| {
+            ui.look_at = Some(Instant::now() + LOOK_AGAIN);
+            ui.looked(found);
+            soon(&ui)
+        };
+        assert!(!look(Ok(None)));
+        assert!(look(Ok(Some(refused()))));
+        assert!(!look(Ok(Some(refused()))), "33 MB every five minutes");
+        assert!(look(Err(anyhow::anyhow!("no connection"))));
+        assert!(!look(Ok(Some(Update::Installed(Version::new(0, 10, 12))))));
     }
 }

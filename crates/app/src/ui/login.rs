@@ -12,8 +12,9 @@ use nerve_app::config::SavedSession;
 use nerve_proto::AuthResponse;
 use nerve_tls::{Identity, Refused, read_invite};
 
+use super::art::{Landscape, landscape};
 use super::widgets::{accent, choice, choices, text_button};
-use super::{Session, on_the_landscape, on_tokio, palette, save_session};
+use super::{Session, frame, on_tokio, palette, save_session, this_version};
 
 pub enum LoginEvent {
     SignedIn(Session),
@@ -362,6 +363,14 @@ impl LoginView {
 
 /// Below this height of the window, the form gets smaller to fit.
 const ROOM_FOR_FORM: f32 = 650.;
+/// Left of the form. On a Mac, the window's buttons are there: in a low window
+/// the form reaches up to them.
+const LEFT_OF_FORM: f32 = if frame::LEFT_OF_TOP_ROW > 0. {
+    frame::LEFT_OF_TOP_ROW + 14.
+} else {
+    28.
+};
+
 fn labeled(label: &'static str, input: &Entity<InputState>, tight: bool) -> Div {
     div()
         .flex_1()
@@ -485,15 +494,55 @@ impl Render for LoginView {
                 .child(submit),
         };
 
-        // Always as high as the longer of the two forms, so that choosing one
-        // doesn't move what the mouse points at.
-        let place = div()
-            .h(px(616.))
-            .max_h_full()
-            .flex()
-            .items_start()
-            .child(form);
-        on_the_landscape(window, place)
+        div()
+            .relative()
+            .size_full()
+            .bg(palette::night())
+            .child(landscape(Landscape::Tall))
+            .child(
+                frame::moves_window("title-bar")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(60.)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(10.))
+                    .children(frame::buttons(window)),
+            )
+            // For whoever has to say which one they have.
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(12.))
+                    .right(px(18.))
+                    .text_size(px(13.))
+                    .text_color(palette::soft())
+                    .child(this_version()),
+            )
+            .child(
+                div()
+                    .size_full()
+                    .pl(px(LEFT_OF_FORM))
+                    .pr(px(28.))
+                    .py(px(10.))
+                    .flex()
+                    .items_center()
+                    // Always as high as the longer of the two forms, so that
+                    // choosing one doesn't move what the mouse points at.
+                    .child(
+                        div()
+                            .h(px(616.))
+                            .max_h_full()
+                            .flex()
+                            .items_start()
+                            .child(form),
+                    ),
+            )
     }
 }
 
@@ -502,7 +551,6 @@ mod tests {
     use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, size};
     use gpui_component::Root;
 
-    use super::super::frame;
     use super::*;
 
     fn open(cx: &mut TestAppContext) -> (Entity<LoginView>, &mut VisualTestContext) {

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nerve_update::{Program, Release, ReleaseFile, SecretKey, VERSION, Version, pack};
 
@@ -129,4 +129,25 @@ fn a_damaged_download_is_not_installed() {
     assert!(why.to_string().contains("damaged"), "{why:#}");
     assert!(computer.is_old());
     assert_eq!(computer.files(), 1);
+}
+
+/// Two Nerves may run from the same file, and only one of them tidies up.
+#[test]
+fn what_another_one_is_putting_in_place_stays() {
+    let computer = Computer::new();
+    let beside = |what: &str| {
+        let mut path = computer.installed.clone().into_os_string();
+        path.push(what);
+        PathBuf::from(path)
+    };
+    let (coming, given_up, old) = (beside(".new-1"), beside(".new-2"), beside(".old-3"));
+    for file in [&coming, &given_up, &old] {
+        std::fs::write(file, "a program").unwrap();
+    }
+    let yesterday = SystemTime::now() - Duration::from_secs(24 * 3600);
+    let file = std::fs::File::options().write(true).open(&given_up);
+    file.unwrap().set_modified(yesterday).unwrap();
+    Program::at(&computer.installed).tidy();
+    assert!(coming.exists());
+    assert!(!given_up.exists() && !old.exists());
 }

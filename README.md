@@ -13,7 +13,6 @@ and 1080p60 screen sharing with sound. One small Rust server, one native desktop
 | `crates/server` | `nerve-server`: HTTP API + live events + voice relay (str0m), SQLite storage |
 | `crates/app` | `nerve`: the desktop app (GPUI + gpui-component) |
 | `crates/update` | Signed releases, and how the app replaces itself with a new one |
-| `crates/setup` | Installing the app on Windows, and removing it |
 | `crates/voice` | Microphone, speakers, push-to-talk and the voice connection (libwebrtc) |
 | `crates/denoise` | Strong noise suppression: DeepFilterNet 3 with its model (MIT licence, by Hendrik Schröter) |
 | `crates/media-spike` | Test app that proved 1080p60 screen share + system sound |
@@ -67,18 +66,6 @@ Whoever hasn't chosen a picture gets one of the app's animals. To have your own 
 pictures (PNG, JPEG or WebP, any size: the middle is used) into the folder `characters` inside
 the server's data directory, and restart the server. They're handed out in the order of the files' names:
 `01.png` to the first account, `02.png` to the second, and so on, then from the start again.
-
-## Install the app
-
-On Windows, start the downloaded `nerve-windows-x64.exe`. It asks whether to install itself: then it
-has a folder of its own (`%LOCALAPPDATA%\Programs\Nerve`), shortcuts on the desktop and in the Start
-menu, and an entry in Windows' list of apps, where it can be removed. That needs no administrator, and
-the downloaded file can go. After "Just open it" it runs from where it is and doesn't ask again;
-**Install on this computer** is above your name then. Your version is there as well.
-
-Either way it keeps itself up to date (see [Releases and updates](#releases-and-updates)). The sign-in
-and settings lie in `%APPDATA%\Nerve`. They stay when Nerve is removed, unless you tick
-**Also forget my sign-in and settings**.
 
 ## Run the app
 
@@ -286,7 +273,7 @@ own server and never get one that doesn't fit it.
 
 The first version that can do this has to be installed by hand, once. So does the server, always:
 when a release needs a newer server, the server says so in its log and hands out nothing until
-then. All downloads together take at most 16 Mbit/s of the server's connection (`--update-mbit`).
+then. All downloads together take at most 8 Mbit/s of the server's connection (`--update-mbit`).
 
 An app accepts only what was signed with the key that GitHub keeps as the secret
 `NERVE_UPDATE_KEY`, whoever sends it, and tries whether it starts before replacing itself. If that

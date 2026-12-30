@@ -34,8 +34,10 @@ const LOOKS_PER_FETCH: u32 = 10;
 const LARGEST: u64 = 500_000_000;
 
 /// For everyone together, because it goes out through a home connection that
-/// calls and streams need more.
-pub const DEFAULT_MBIT: u32 = 16;
+/// calls and streams need more. There's another reason not to be quicker: 20 s
+/// after their start, apps up to 0.2.7 take away what they are installing. The
+/// download (33 MB) must not be done by then.
+pub const DEFAULT_MBIT: u32 = 8;
 
 struct Current {
     signed: SignedRelease,

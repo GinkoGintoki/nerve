@@ -18,6 +18,7 @@ use crate::ReleaseFile;
 const LARGEST: u64 = 1 << 30;
 /// Virus scanners look at a new program before it may start.
 const FIRST_START: Duration = Duration::from_secs(60);
+const GIVEN_UP: Duration = Duration::from_secs(3600);
 /// Set for a program that was started by the one it replaces.
 const AFTER: &str = "NERVE_AFTER_UPDATE";
 
@@ -58,75 +59,44 @@ impl Program {
     ) -> anyhow::Result<()> {
         file.check(packed)?;
         let new = Temporary(self.beside("new"));
-        write(GzDecoder::new(packed), &new.0, &self.0)
+        unpack(packed, &new.0, &self.0)
             .with_context(|| format!("writing to {}", new.0.display()))?;
-        self.put_in_place(new, version)
-    }
-
-    /// Put a copy of `from` here, where there may be another version already
-    /// or nothing at all. That one may be running.
-    pub fn copy_from(&self, from: &Self, version: &Version) -> anyhow::Result<()> {
-        if let Some(folder) = self.0.parent() {
-            fs::create_dir_all(folder).with_context(|| format!("making {}", folder.display()))?;
-        }
-        let new = Temporary(self.beside("new"));
-        // Only what's in it: on Windows, a copied file would go on counting as
-        // a download that has to be asked about.
-        File::open(&from.0)
-            .and_then(|content| write(content, &new.0, &from.0))
-            .with_context(|| format!("writing to {}", new.0.display()))?;
-        self.put_in_place(new, version)
-    }
-
-    fn put_in_place(&self, new: Temporary, version: &Version) -> anyhow::Result<()> {
         let says = first_words(&new.0).context("trying out the new version")?;
         ensure!(
             says.split_whitespace().last() == Some(&version.to_string()),
             "the new version says it is {says:?} instead of {version}"
         );
         let old = self.beside("old");
-        let replaces = self.0.exists();
-        if replaces {
-            patiently(|| fs::rename(&self.0, &old)).context("moving the old version away")?;
-        }
+        patiently(|| fs::rename(&self.0, &old)).context("moving the old version away")?;
         if let Err(err) = patiently(|| fs::rename(&new.0, &self.0)) {
-            if replaces {
-                fs::rename(&old, &self.0).context("putting the old version back")?;
-            }
+            fs::rename(&old, &self.0).context("putting the old version back")?;
             return Err(err).context("moving the new version into place");
         }
         Ok(())
     }
 
-    /// Which version it is, if it's there and starts.
-    pub fn version(&self) -> Option<Version> {
-        if !self.0.is_file() {
-            return None;
-        }
-        let says = first_words(&self.0).ok()?;
-        says.split_whitespace().last()?.parse().ok()
-    }
-
-    /// Whether both are one and the same file.
-    pub fn is(&self, other: &Self) -> bool {
-        let real = |program: &Self| fs::canonicalize(&program.0).ok();
-        real(self).is_some_and(|file| real(other) == Some(file))
-    }
-
-    /// Remove what earlier updates left behind. Files still in use stay.
+    /// Remove what earlier updates left behind. Files still in use stay, and a
+    /// version that another process may be putting in place right now.
     pub fn tidy(&self) {
         let (Some(dir), Some(name)) = (self.0.parent(), self.0.file_name()) else {
             return;
         };
         let name = name.to_string_lossy();
-        let left = [format!("{name}.old-"), format!("{name}.new-")];
+        let (old, new) = (format!("{name}.old-"), format!("{name}.new-"));
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let found = entry.file_name();
-            if left.iter().any(|l| found.to_string_lossy().starts_with(l)) {
+            let found = found.to_string_lossy();
+            if found.starts_with(&old) || found.starts_with(&new) && given_up(&entry) {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
+}
+
+/// Nobody has written to it for so long that nobody will.
+fn given_up(file: &fs::DirEntry) -> bool {
+    let written = file.metadata().and_then(|about| about.modified());
+    written.is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago > GIVEN_UP))
 }
 
 /// Gone when dropped, unless it was moved away.
@@ -138,20 +108,16 @@ impl Drop for Temporary {
     }
 }
 
-fn write(content: impl Read, to: &Path, like: &Path) -> io::Result<()> {
+fn unpack(packed: &[u8], to: &Path, like: &Path) -> io::Result<()> {
     let mut out = File::create(to)?;
-    let written = io::copy(&mut content.take(LARGEST), &mut out)?;
+    let written = io::copy(&mut GzDecoder::new(packed).take(LARGEST), &mut out)?;
     if written == LARGEST {
         return Err(io::Error::other("too large"));
     }
     out.flush()?;
     out.sync_all()?;
-    // Above all: that it may be started. Windows only knows "read-only", which
-    // would be in the way of the next version.
-    if cfg!(unix) {
-        fs::set_permissions(to, fs::metadata(like)?.permissions())?;
-    }
-    Ok(())
+    // Above all: that it may be started.
+    fs::set_permissions(to, fs::metadata(like)?.permissions())
 }
 
 /// What a program answers to `--version`. It doesn't get that far if this
