@@ -9,22 +9,13 @@ use std::path::Path;
 const FILE: &str = "nerve.log";
 /// From when the app ran the time before.
 const PREVIOUS: &str = "nerve-previous.log";
-pub(crate) const FILES: [&str; 2] = [FILE, PREVIOUS];
 /// Our own notes, but only trouble from everyone else. `RUST_LOG` changes it.
-const DEFAULT: &str = "warn,nerve_app=info,nerve_voice=info,nerve_capture=info,nerve_setup=info";
-
-fn logger() -> env_logger::Builder {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT))
-}
-
-/// Notes that nobody keeps.
-pub fn to_terminal() {
-    logger().init();
-}
+const DEFAULT: &str = "warn,nerve_app=info,nerve_voice=info,nerve_capture=info";
 
 /// Start taking notes. Without a file if that can't be written.
 pub fn start(dir: &Path) {
-    let mut logger = logger();
+    let env = env_logger::Env::default().default_filter_or(DEFAULT);
+    let mut logger = env_logger::Builder::from_env(env);
     match open(dir) {
         Ok(file) => {
             logger.target(env_logger::Target::Pipe(Box::new(Both(file))));

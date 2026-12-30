@@ -120,23 +120,15 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - The new version is asked `--version` before it takes over: it must answer that without a window,
   a config folder or a network, or no app will ever update to it.
 - Running programs can be renamed on every system, not overwritten; the old file goes away 20 s
-  after the next start. GPUI's own `restart` isn't used: on macOS it opens a plain program in
-  Terminal. The new process waits for the end of its standard input, which the old one holds.
+  after the next start. Up to 0.2.7 that took a new version away, too, while it was being put in
+  place: at 16 Mbit/s the download was done just then. So a server's `--update-mbit` stays at 8 as
+  long as there may be such apps.
+- GPUI's own `restart` isn't used: on macOS it opens a plain program in Terminal. The new process
+  waits for the end of its standard input, which the old one holds.
+- Nerve is one file that runs from where it is; the owner doesn't want it to install itself. 0.2.7
+  could (on Windows), so `nerve.exe --uninstall` still removes such a one: `uninstall.rs`, checked
+  by `.github/check-removal.ps1`. Never run that script on a computer that somebody uses.
 - The Release button only shows up on GitHub once `release.yml` is on `main`.
-
-## Installing on Windows (crates/setup, app `main.rs` and `ui/setup.rs`)
-- No installer to download: the app copies itself to `%LOCALAPPDATA%\Programs\Nerve` and starts from
-  there. Its name there stays `nerve.exe`, whatever version it is. Updates work as anywhere else.
-- Only releases ask, and none with `NERVE_CONFIG_DIR` (a second one, for trying things) or a version
-  like `0.3.0-test.1`. `NERVE_OFFER_INSTALL=1` makes any build ask.
-- A download that is as old as the installed one, or older, starts that one instead. The installed
-  one is open only once: starting it again shows its window.
-- Windows doesn't let a running program delete its file: `cmd.exe` does it a moment later, and only
-  files with our names. It must stop once they are gone, or it would delete a Nerve that somebody
-  installs again right away.
-- `cargo test -p nerve-setup` installs a stand-in in a temporary folder (only on Windows, so CI runs it
-  in the build job). `.github/check-setup.ps1` installs and removes the real app with the real mouse:
-  never run it on a computer that somebody uses.
 
 ## Encryption (crates/tls, server `tls.rs`, app `client.rs`)
 - No domain, no authority: the server makes its own certificate (`identity.pem` in the data folder)

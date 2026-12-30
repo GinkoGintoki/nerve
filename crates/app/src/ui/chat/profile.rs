@@ -13,8 +13,8 @@ use std::path::PathBuf;
 
 use super::super::art::{self, avatar as face};
 use super::super::widgets::{accent, floating, remark, text_button};
-use super::super::{Globals, on_tokio, palette};
-use super::{ChatEvent, ChatView, Panel, sidebar};
+use super::super::{on_tokio, palette};
+use super::{ChatView, Panel, sidebar};
 
 /// The panel's distance from the window's edges; below it is your name.
 const LEFT: f32 = 10.;
@@ -200,16 +200,6 @@ impl ChatView {
             .child(choose)
             .children(animal)
             .child(remark("Everyone sees the middle of it"))
-            .when(cx.global::<Globals>().setup.is_some(), |d| {
-                d.child(
-                    text_button("install", "Install on this computer")
-                        .w_full()
-                        .bg(palette::chosen())
-                        .text_color(gpui::white())
-                        .hover(|d| d.bg(palette::border()))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::Install))),
-                )
-            })
             .child(remark(self.version_text(cx)).debug_selector(|| "version".into()));
         Some(panel.into_any_element())
     }

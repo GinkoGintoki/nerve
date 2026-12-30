@@ -43,11 +43,7 @@ use people::name_color;
 gpui::actions!(chat, [Send]);
 
 pub enum ChatEvent {
-    SignedOut {
-        notice: Option<SharedString>,
-    },
-    /// They'd like Nerve installed on this computer after all.
-    Install,
+    SignedOut { notice: Option<SharedString> },
 }
 
 #[derive(Debug, Clone, PartialEq)]

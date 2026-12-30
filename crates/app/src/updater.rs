@@ -60,6 +60,12 @@ impl Updater {
     /// works.
     pub async fn tidy_later(self) {
         tokio::time::sleep(Duration::from_secs(20)).await;
+        self.tidy().await;
+    }
+
+    pub async fn tidy(&self) {
+        // Not while the next version is being put in place.
+        let _installed = self.version.lock().await;
         self.program.tidy();
     }
 

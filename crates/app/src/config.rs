@@ -23,10 +23,6 @@ pub struct SavedSession {
     pub identity: Option<Identity>,
 }
 
-const SESSION: &str = "session.json";
-const VOICE: &str = "voice.json";
-const NOT_INSTALLED: &str = "not-installed.txt";
-
 pub fn default_dir() -> Option<PathBuf> {
     let base = dirs::config_dir()?;
     Some(if cfg!(target_os = "linux") {
@@ -37,44 +33,20 @@ pub fn default_dir() -> Option<PathBuf> {
 }
 
 pub fn load(dir: &Path) -> Option<SavedSession> {
-    load_json(dir, SESSION)
+    load_json(dir, "session.json")
 }
 
 pub fn save(dir: &Path, session: &SavedSession) -> std::io::Result<()> {
-    save_json(dir, SESSION, session)
+    save_json(dir, "session.json", session)
 }
 
 /// Voice settings; the defaults when nothing (usable) is saved.
 pub fn load_voice(dir: &Path) -> VoiceSettings {
-    load_json(dir, VOICE).unwrap_or_default()
+    load_json(dir, "voice.json").unwrap_or_default()
 }
 
 pub fn save_voice(dir: &Path, settings: &VoiceSettings) -> std::io::Result<()> {
-    save_json(dir, VOICE, settings)
-}
-
-/// Whether somebody said that they don't want Nerve installed here.
-pub fn install_declined(dir: &Path) -> bool {
-    dir.join(NOT_INSTALLED).exists()
-}
-
-pub fn decline_install(dir: &Path) {
-    let content = "Nerve doesn't ask to be installed while this file is here.\n";
-    let written = std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(dir.join(NOT_INSTALLED), content));
-    if let Err(err) = written {
-        log::warn!("Nerve will ask again whether to install it: {err}");
-    }
-}
-
-/// Leave nothing of ours behind. What somebody else put there stays.
-pub fn forget(dir: &Path) {
-    let ours = [SESSION, VOICE, NOT_INSTALLED];
-    for name in ours.into_iter().chain(crate::logging::FILES) {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
-    // Only if it's empty.
-    let _ = std::fs::remove_dir(dir);
+    save_json(dir, "voice.json", settings)
 }
 
 fn load_json<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
@@ -129,26 +101,6 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-    }
-
-    #[test]
-    fn only_what_is_ours_is_forgotten() {
-        let dir = tempfile::tempdir().unwrap();
-        let ours = dir.path().join("Nerve");
-        save_voice(&ours, &VoiceSettings::default()).unwrap();
-        assert!(!install_declined(&ours));
-        decline_install(&ours);
-        assert!(install_declined(&ours));
-        std::fs::write(ours.join("nerve.log"), "notes").unwrap();
-        std::fs::write(ours.join("mine.txt"), "mine").unwrap();
-        forget(&ours);
-        let left: Vec<_> = std::fs::read_dir(&ours).unwrap().flatten().collect();
-        assert_eq!(left.len(), 1, "{left:?}");
-
-        std::fs::remove_file(ours.join("mine.txt")).unwrap();
-        forget(&ours);
-        assert!(!ours.exists());
-        forget(&ours);
     }
 
     #[test]

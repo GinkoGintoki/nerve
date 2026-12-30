@@ -106,6 +106,35 @@ async fn the_app_updates_itself_once() {
     assert_eq!(new.check(&place.api).await.unwrap(), None);
 }
 
+/// The first look for a new version comes right after the start, and so does
+/// tidying up. Up to 0.2.7, that took the new version away.
+#[tokio::test(flavor = "multi_thread")]
+async fn tidying_up_doesnt_disturb_an_update() {
+    let place = Place::new().await;
+    let updater = place.updater("0.0.1");
+    place.release(VERSION, Path::new(NEW), &place.key).await;
+    let mut left = place.program().into_os_string();
+    left.push(".old-1");
+    let left = PathBuf::from(left);
+    std::fs::write(&left, "from an earlier update").unwrap();
+    let tidies = updater.clone();
+    let tidying = tokio::spawn(async move {
+        loop {
+            tidies.tidy().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    let found = updater.check(&place.api).await.unwrap();
+    tidying.abort();
+    assert_eq!(
+        found,
+        Some(Update::Installed(Version::parse(VERSION).unwrap()))
+    );
+    assert!(!place.is_old());
+    updater.tidy().await;
+    assert!(!left.exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_can_not_run_here_changes_nothing() {
     let place = Place::new().await;

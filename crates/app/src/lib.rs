@@ -10,5 +10,7 @@ pub mod outgoing;
 pub mod pictures;
 pub mod sounds;
 pub mod state;
+#[cfg(windows)]
+pub mod uninstall;
 pub mod updater;
 pub mod voice;
