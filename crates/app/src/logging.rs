@@ -9,6 +9,7 @@ use std::path::Path;
 const FILE: &str = "nerve.log";
 /// From when the app ran the time before.
 const PREVIOUS: &str = "nerve-previous.log";
+pub(crate) const FILES: [&str; 2] = [FILE, PREVIOUS];
 /// Our own notes, but only trouble from everyone else. `RUST_LOG` changes it.
 const DEFAULT: &str = "warn,nerve_app=info,nerve_voice=info,nerve_capture=info";
 

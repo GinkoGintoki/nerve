@@ -254,6 +254,14 @@ jobs:
         run: >-
           .github/check-window-moves.ps1
           -App .\target\release\nerve.exe -Server .\target\release\nerve-server.exe
+      - name: Installing and removing (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          cargo test --release -p nerve-setup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .github/check-setup.ps1 -App .\target\release\nerve.exe
       # There's no graphics card, so the processor draws the window, too.
       - name: Pictures and GIFs (Windows)
         if: runner.os == 'Windows'

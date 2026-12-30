@@ -3,7 +3,7 @@
 
 mod pictures;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -19,7 +19,7 @@ use nerve_update::Version;
 use nerve_voice::sounds::Sound;
 use nerve_voice::stream::{Mirror, Quality};
 
-use super::super::{Globals, art, frame};
+use super::super::{Globals, Setup, art, frame};
 use super::channels::Named;
 use super::stream::SharePanel;
 use super::{ChatEvent, ChatView, Panel, sidebar};
@@ -103,10 +103,6 @@ impl Window {
         user: Option<User>,
         cx: &'a mut TestAppContext,
     ) -> (Self, &'a mut VisualTestContext) {
-        // One for all tests and never stopped: Windows takes seconds to find out
-        // that nothing listens (below), longer than a test runs.
-        static RUNTIME: LazyLock<tokio::runtime::Runtime> =
-            LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
         let config = tempfile::tempdir().unwrap();
         let remembered = SavedSession {
             server: server.into(),
@@ -118,11 +114,7 @@ impl Window {
         cx.update(|cx| {
             gpui_component::init(cx);
             super::super::bind_keys(cx);
-            cx.set_global(Globals {
-                runtime: RUNTIME.handle().clone(),
-                config_dir: config.path().to_owned(),
-                updater: None,
-            });
+            cx.set_global(Globals::for_tests(config.path()));
         });
         // The window stays offline, with the state below.
         let api = Api::new(&remembered.server).unwrap();
@@ -718,6 +710,55 @@ fn your_picture_can_be_changed_above_your_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn nerve_can_still_be_installed_above_your_name(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    click(cx, "me");
+    assert!(shown(cx, "version") && !shown(cx, "install"));
+
+    // One that was downloaded, on Windows. The panel has the most in it then.
+    let folder = window.config.path().join("Nerve");
+    let setup = Setup {
+        home: nerve_setup::Home::at(folder, Vec::new(), String::new()),
+        program: nerve_update::Program::at("nerve-windows-x64.exe"),
+        version: Version::new(0, 10, 12),
+    };
+    let photo = image::RgbaImage::from_pixel(256, 256, image::Rgba([9; 4]));
+    art::set_photo(ME, "abc".into(), photo);
+    let mut with_picture = user(ME, "me");
+    with_picture.avatar = Some("abc".into());
+    let news = ServerEvent::UserUpdated { user: with_picture };
+    window.event(cx, news);
+    cx.update(|window, cx| {
+        cx.global_mut::<Globals>().setup = Some(setup);
+        window.refresh();
+    });
+    for (width, height) in [(1180., 760.), (760., 480.)] {
+        resize(cx, width, height);
+        if !shown(cx, "profile") {
+            click(cx, "me");
+        }
+        let panel = place(cx, "profile");
+        assert!(panel.top() > px(0.), "too high: {panel:?}");
+        for part in ["remove-picture", "install", "version"] {
+            assert!(place(cx, part).is_contained_within(&panel), "{part}");
+        }
+    }
+
+    let wanted = Rc::new(Cell::new(0));
+    let count = wanted.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&window.view, move |_, event: &ChatEvent, _| {
+            if matches!(event, ChatEvent::Install) {
+                count.set(count.get() + 1);
+            }
+        })
+        .detach();
+    });
+    click(cx, "install");
+    assert_eq!(wanted.get(), 1);
+}
+
+#[gpui::test]
 fn a_file_that_is_no_picture_changes_nothing(cx: &mut TestAppContext) {
     let (window, cx) = Window::open(cx);
     cx.executor().allow_parking();
@@ -791,7 +832,9 @@ fn you_can_leave_a_server_that_never_answers(cx: &mut TestAppContext) {
     cx.update(|_, cx| {
         let left = left.clone();
         cx.subscribe(&window.view, move |_, event, _| {
-            let ChatEvent::SignedOut { notice } = event;
+            let ChatEvent::SignedOut { notice } = event else {
+                panic!("not signed out");
+            };
             left.set(notice.is_none());
         })
         .detach();

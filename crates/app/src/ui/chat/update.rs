@@ -9,7 +9,7 @@ use gpui::{
 use nerve_app::updater::Update;
 
 use super::super::widgets::{accent, text_button, tip_on};
-use super::super::{Globals, on_tokio, palette};
+use super::super::{Globals, on_tokio, palette, this_version};
 use super::ChatView;
 
 /// The server tells when there's a new version. This is in case that was
@@ -23,6 +23,8 @@ pub struct UpdateUi {
     /// Now, if `None`.
     look_at: Option<Instant>,
     looking: bool,
+    /// The last look found nothing newer.
+    is_newest: bool,
 }
 
 impl ChatView {
@@ -47,6 +49,7 @@ impl ChatView {
             let found = look.await;
             let _ = this.update(cx, |this, cx| {
                 this.update.looking = false;
+                this.update.is_newest = matches!(found, Ok(None));
                 match found {
                     Ok(found) => this.update.found = found,
                     Err(err) => {
@@ -67,6 +70,21 @@ impl ChatView {
         match nerve_update::start_again(updater.program()) {
             Ok(()) => cx.quit(),
             Err(err) => self.notify_error(format!("Couldn't start the new version: {err}"), cx),
+        }
+    }
+
+    /// Which version this is, and whether there is a newer one.
+    pub(super) fn version_text(&self, cx: &mut Context<Self>) -> String {
+        let this = this_version();
+        if cx.global::<Globals>().updater.is_none() {
+            // It has no number, and stays as it is.
+            return this.into();
+        }
+        match &self.update.found {
+            Some(Update::Installed(version)) => format!("{this} · restart for {version}"),
+            Some(Update::Refused { version, .. }) => format!("{this} · {version} is out"),
+            None if self.update.is_newest => format!("{this} · up to date"),
+            None => format!("{this} · looking for updates…"),
         }
     }
 

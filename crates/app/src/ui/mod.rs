@@ -4,6 +4,7 @@ mod art;
 mod chat;
 mod frame;
 mod login;
+mod setup;
 mod widgets;
 
 use std::future::Future;
@@ -23,6 +24,8 @@ use nerve_proto::User;
 
 use chat::{ChatEvent, ChatView};
 use login::{LoginEvent, LoginView};
+pub use setup::{Ask, Setup};
+use setup::{SetupEvent, SetupView};
 
 /// Process-wide things the views need.
 struct Globals {
@@ -30,9 +33,27 @@ struct Globals {
     config_dir: PathBuf,
     /// Only in releases.
     updater: Option<Updater>,
+    /// Only if this one isn't installed, but could be.
+    setup: Option<Setup>,
 }
 
 impl Global for Globals {}
+
+impl Globals {
+    #[cfg(test)]
+    fn for_tests(config_dir: &std::path::Path) -> Self {
+        // One for all tests and never stopped: Windows takes seconds to find
+        // out that nothing listens somewhere, longer than a test runs.
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+        Self {
+            runtime: RUNTIME.handle().clone(),
+            config_dir: config_dir.to_owned(),
+            updater: None,
+            setup: None,
+        }
+    }
+}
 
 /// Run a networking future on Tokio and get its result back on the UI side.
 fn on_tokio<T, F>(cx: &App, future: F) -> impl Future<Output = T> + use<T, F>
@@ -179,6 +200,68 @@ fn set_theme(cx: &mut App) {
 enum Screen {
     Login(Entity<LoginView>),
     Chat(Entity<ChatView>),
+    /// With what was there before, which goes on after a no.
+    Setup(Entity<SetupView>, Option<Box<Screen>>),
+}
+
+/// Left of what is on the landscape. On a Mac, the window's buttons are there:
+/// in a low window the sign-in form reaches up to them.
+const LEFT: f32 = if frame::LEFT_OF_TOP_ROW > 0. {
+    frame::LEFT_OF_TOP_ROW + 14.
+} else {
+    28.
+};
+
+/// A whole window with the landscape, and one thing on it.
+fn on_the_landscape(window: &Window, thing: impl IntoElement) -> impl IntoElement {
+    div()
+        .relative()
+        .size_full()
+        .bg(palette::night())
+        .child(art::landscape(art::Landscape::Tall))
+        .child(
+            frame::moves_window("title-bar")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(60.)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(8.))
+                .right(px(10.))
+                .children(frame::buttons(window)),
+        )
+        // For whoever has to say which one they have.
+        .child(
+            div()
+                .absolute()
+                .bottom(px(12.))
+                .right(px(18.))
+                .text_size(px(13.))
+                .text_color(palette::soft())
+                .child(this_version()),
+        )
+        .child(
+            div()
+                .size_full()
+                .pl(px(LEFT))
+                .pr(px(28.))
+                .py(px(10.))
+                .flex()
+                .items_center()
+                .child(thing),
+        )
+}
+
+/// What this program is called.
+fn this_version() -> SharedString {
+    match nerve_update::RELEASE {
+        Some(version) => format!("Nerve {version}").into(),
+        None => "Nerve, a test build".into(),
+    }
 }
 
 struct NerveApp {
@@ -186,10 +269,46 @@ struct NerveApp {
 }
 
 impl NerveApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(ask: Option<(Setup, Ask)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self {
             screen: Screen::Login(cx.new(|cx| LoginView::new(None, window, cx))),
         };
+        match ask {
+            Some((setup, ask)) => app.ask(setup, ask, None, window, cx),
+            None => app.sign_in(window, cx),
+        }
+        app
+    }
+
+    /// `before`: what goes on after a no, or nothing has started yet.
+    fn ask(
+        &mut self,
+        setup: Setup,
+        ask: Ask,
+        before: Option<Box<Screen>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|_| SetupView::new(setup, ask));
+        cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            SetupEvent::No => {
+                let before = match &mut this.screen {
+                    Screen::Setup(_, before) => before.take(),
+                    _ => None,
+                };
+                match before {
+                    Some(before) => this.screen = *before,
+                    None => this.sign_in(window, cx),
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.screen = Screen::Setup(view, before);
+        cx.notify();
+    }
+
+    fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saved = saved_session(cx);
         let resume = saved.as_ref().and_then(|s| {
             let token = s.token.clone()?;
@@ -199,10 +318,9 @@ impl NerveApp {
         match resume {
             // Signed in before: go straight to chat; it returns to the
             // sign-in screen if the session was revoked.
-            Some(api) => app.show_chat(api, None, window, cx),
-            None => app.show_login(None, window, cx),
+            Some(api) => self.show_chat(api, None, window, cx),
+            None => self.show_login(None, window, cx),
         }
-        app
     }
 
     fn show_login(
@@ -240,6 +358,17 @@ impl NerveApp {
         let view = cx.new(|cx| ChatView::new(api, user, window, cx));
         cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             ChatEvent::SignedOut { notice } => this.show_login(notice.clone(), window, cx),
+            ChatEvent::Install => {
+                let Some(setup) = cx.global::<Globals>().setup.clone() else {
+                    return;
+                };
+                let Screen::Chat(chat) = &this.screen else {
+                    return;
+                };
+                let before = Box::new(Screen::Chat(chat.clone()));
+                let ask = Ask::Install { instead_of: None };
+                this.ask(setup, ask, Some(before), window, cx);
+            }
         })
         .detach();
         self.screen = Screen::Chat(view);
@@ -256,6 +385,7 @@ impl Render for NerveApp {
         let screen = match &self.screen {
             Screen::Login(view) => view.clone().into_any_element(),
             Screen::Chat(view) => view.clone().into_any_element(),
+            Screen::Setup(view, _) => view.clone().into_any_element(),
         };
         div()
             .size_full()
@@ -290,10 +420,13 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// `ask`: a question that comes before everything else.
 pub fn run(
     runtime: tokio::runtime::Handle,
     config_dir: PathBuf,
     updater: Option<Updater>,
+    setup: Option<Setup>,
+    ask: Option<Ask>,
     smoke: Option<Duration>,
 ) {
     let app = Application::new().with_assets(art::Assets);
@@ -311,12 +444,18 @@ pub fn run(
             runtime,
             config_dir,
             updater,
+            setup: setup.clone().filter(|s| !s.home.program().is(&s.program)),
         });
         bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let screen = cx.primary_display().map(|d| d.bounds().size);
-        let bounds = Bounds::centered(None, window_size(screen), cx);
+        let wanted = match ask {
+            // Nothing else comes after it.
+            Some(Ask::Remove) => size(px(MIN_WIDTH), px(MIN_HEIGHT)),
+            _ => window_size(screen),
+        };
+        let bounds = Bounds::centered(None, wanted, cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -325,7 +464,7 @@ pub fn run(
                 ..Default::default()
             },
             |window, cx| {
-                let app = cx.new(|cx| NerveApp::new(window, cx));
+                let app = cx.new(|cx| NerveApp::new(setup.zip(ask), window, cx));
                 cx.new(|cx| Root::new(app, window, cx))
             },
         )

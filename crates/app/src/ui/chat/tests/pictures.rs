@@ -382,6 +382,11 @@ fn a_copied_picture_can_be_pasted(cx: &mut TestAppContext) {
 
 /// How many pictures an animation shows in half a second.
 fn moments(window: &Window, cx: &mut VisualTestContext, large: bool) -> usize {
+    moments_in_time(window, cx, large).0
+}
+
+/// And how long that really took: a busy computer may stop in between.
+fn moments_in_time(window: &Window, cx: &mut VisualTestContext, large: bool) -> (usize, Duration) {
     let mut seen: Vec<usize> = Vec::new();
     let start = Instant::now();
     let mut clock = Duration::ZERO;
@@ -401,7 +406,7 @@ fn moments(window: &Window, cx: &mut VisualTestContext, large: bool) -> usize {
             seen.push(now);
         }
     }
-    seen.len()
+    (seen.len(), clock)
 }
 
 /// Whether it moves; on a busy computer that takes longer to see.
@@ -417,8 +422,12 @@ fn animations_move_only_while_they_are_seen(cx: &mut TestAppContext) {
     window.has_messages(cx, messages[..1].to_vec());
     window.receives(cx, "gif", Copy::Whole, gif(12));
     assert!(moves(&window, cx, false));
-    let running = moments(&window, cx, false);
-    assert!(running <= 11, "{running} pictures in 0.5 s, 50 ms each");
+    let (running, time) = moments_in_time(&window, cx, false);
+    let most = time.as_millis() / 50 + 1;
+    assert!(
+        running as u128 <= most,
+        "{running} pictures in {time:?}, 50 ms each"
+    );
 
     // Another program is in front.
     cx.deactivate_window();

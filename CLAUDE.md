@@ -124,6 +124,20 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   Terminal. The new process waits for the end of its standard input, which the old one holds.
 - The Release button only shows up on GitHub once `release.yml` is on `main`.
 
+## Installing on Windows (crates/setup, app `main.rs` and `ui/setup.rs`)
+- No installer to download: the app copies itself to `%LOCALAPPDATA%\Programs\Nerve` and starts from
+  there. Its name there stays `nerve.exe`, whatever version it is. Updates work as anywhere else.
+- Only releases ask, and none with `NERVE_CONFIG_DIR` (a second one, for trying things) or a version
+  like `0.3.0-test.1`. `NERVE_OFFER_INSTALL=1` makes any build ask.
+- A download that is as old as the installed one, or older, starts that one instead. The installed
+  one is open only once: starting it again shows its window.
+- Windows doesn't let a running program delete its file: `cmd.exe` does it a moment later, and only
+  files with our names. It must stop once they are gone, or it would delete a Nerve that somebody
+  installs again right away.
+- `cargo test -p nerve-setup` installs a stand-in in a temporary folder (only on Windows, so CI runs it
+  in the build job). `.github/check-setup.ps1` installs and removes the real app with the real mouse:
+  never run it on a computer that somebody uses.
+
 ## Encryption (crates/tls, server `tls.rs`, app `client.rs`)
 - No domain, no authority: the server makes its own certificate (`identity.pem` in the data folder)
   and apps recognize it by `Identity`, 120 bits of its SHA-256. Invites carry it after the code
