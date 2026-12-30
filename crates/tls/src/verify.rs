@@ -73,9 +73,12 @@ pub fn refused(err: &(dyn StdError + 'static)) -> Option<Refused> {
 /// Accept the server with this identity and no other. Without one, accept what
 /// a browser would: a certificate from an authority for the server's name.
 pub fn client_config(expected: Option<Identity>) -> Arc<ClientConfig> {
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
+    let roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
+    client_config_with(expected, RootCertStore { roots })
+}
+
+/// The same with other authorities, for tests.
+pub fn client_config_with(expected: Option<Identity>, roots: RootCertStore) -> Arc<ClientConfig> {
     let authorities = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
         .build()
         .expect("there are authorities");

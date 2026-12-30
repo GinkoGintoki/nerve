@@ -177,8 +177,16 @@ impl Api {
 
     /// For the server with this identity and no other.
     pub fn known(server: &str, identity: Option<Identity>) -> Result<Self, ClientError> {
-        let base = normalize_server(server)?;
         let tls = nerve_tls::client_config(identity.clone());
+        Self::through(server, identity, tls)
+    }
+
+    fn through(
+        server: &str,
+        identity: Option<Identity>,
+        tls: Arc<ClientConfig>,
+    ) -> Result<Self, ClientError> {
+        let base = normalize_server(server)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
@@ -314,6 +322,60 @@ impl Api {
         };
         self.call(reqwest::Method::POST, "/auth/register", Some(&body))
             .await
+    }
+
+    /// Create an account with an invite. Also says how to reach the server from
+    /// now on, for that may be another way than the invite knows: with a web
+    /// server in front of Nerve (Caddy, for example), a domain name answers
+    /// with that one's certificate instead of Nerve's own.
+    pub async fn join(
+        self,
+        invite: &str,
+        username: &str,
+        display_name: Option<&str>,
+        password: &str,
+    ) -> (Self, Result<AuthResponse, ClientError>) {
+        let by_name = self.by_name();
+        self.join_or(by_name, invite, username, display_name, password)
+            .await
+    }
+
+    async fn join_or(
+        self,
+        by_name: Option<Self>,
+        invite: &str,
+        username: &str,
+        display_name: Option<&str>,
+        password: &str,
+    ) -> (Self, Result<AuthResponse, ClientError>) {
+        let reply = self.register(invite, username, display_name, password);
+        let reply = reply.await;
+        // What this computer remembers from before is another matter: a person
+        // has to decide then.
+        let invited = nerve_tls::read_invite(invite).is_ok_and(|(_, said)| said.is_some());
+        let (Err(ClientError::Refused(Refused::Changed(_))), true, Some(by_name)) =
+            (&reply, invited, by_name)
+        else {
+            return (self, reply);
+        };
+        // The one that answered got nothing, and won't now, unless an authority
+        // vouches for the name that was typed in.
+        match by_name
+            .register(invite, username, display_name, password)
+            .await
+        {
+            Err(ClientError::Refused(Refused::Unknown(_))) => (self, reply),
+            better => (by_name, better),
+        }
+    }
+
+    /// The same server, known as a browser would know it. Only with a domain
+    /// name: whoever has an IP address now may not be who had it before.
+    fn by_name(&self) -> Option<Self> {
+        let name = ServerName::try_from(self.host()).ok()?;
+        matches!(name, ServerName::DnsName(_))
+            .then(|| Self::new(&self.base).ok())
+            .flatten()
     }
 
     pub async fn logout(&self) -> Result<(), ClientError> {
@@ -870,6 +932,9 @@ async fn session(
         }
     }
 }
+
+#[cfg(test)]
+mod at_a_domain;
 
 #[cfg(test)]
 mod tests {
