@@ -131,6 +131,9 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
 - With an identity the app accepts that certificate and nothing else. Without one it accepts what a
   browser would, or fails with `Refused::Unknown` *before* anything is sent; only a person may
   answer that (`LoginView::trust`). Never retry with the identity that was just seen.
+- One exception, `Api::join`: an invite made at home carries Nerve's identity, but at a domain name
+  the web server in front answers. If an authority vouches for that name, it's fine, and the app
+  goes on without an identity. Not for IP addresses, and not for a remembered identity.
 - One port for both: the first byte tells TLS from HTTP. Plain HTTP is for this computer only
   (tests, examples, a web server in front). `normalize_server` makes everything else `https://`,
   also what older versions saved. To test encryption on one computer, write `https://127.0.0.1:…`.

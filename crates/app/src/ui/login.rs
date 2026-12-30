@@ -178,21 +178,21 @@ impl LoginView {
         self.notice = None;
         self.question = None;
         cx.notify();
-        let request = {
-            let api = api.clone();
-            async move {
-                match mode {
-                    Mode::SignIn => api.login(&username, &password).await,
-                    Mode::Join => {
-                        api.register(&invite, &username, Some(&display_name), &password)
-                            .await
-                    }
+        let request = async move {
+            match mode {
+                Mode::SignIn => {
+                    let reply = api.login(&username, &password).await;
+                    (api, reply)
+                }
+                Mode::Join => {
+                    api.join(&invite, &username, Some(&display_name), &password)
+                        .await
                 }
             }
         };
         let reply = on_tokio(cx, request);
         cx.spawn(async move |this, cx| {
-            let reply = reply.await;
+            let (api, reply) = reply.await;
             let _ = this.update(cx, |this, cx| this.answered(api, reply, cx));
         })
         .detach();

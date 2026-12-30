@@ -55,8 +55,10 @@ anything to set up. Voice and streams have WebRTC's own encryption.
   that, everyone signs in once more.
 
 With a domain name, a web server such as Caddy can stand in front of Nerve, on the same computer,
-with a certificate from an authority. Apps then accept it without asking. Create invites at that
-address. Voice doesn't go through it: open Nerve's own port for UDP, at the same address.
+with a certificate from an authority. Apps then accept it without asking, also with an invite
+that you created at another address, such as the one at home. (Up to 0.2.5 such an invite was
+refused there; the part before its first dash alone worked.) Voice doesn't go through it: open
+Nerve's own port for UDP, at the same address.
 
 ### Your own characters for new people
 

@@ -14,7 +14,7 @@ use rustls::crypto::CryptoProvider;
 
 pub use identity::{Identity, NotAnInvite, invite_text, read_invite};
 pub use rustls;
-pub use verify::{Refused, client_config, refused};
+pub use verify::{Refused, client_config, client_config_with, refused};
 
 /// The implementation of the ciphers, for both ends.
 pub fn provider() -> Arc<CryptoProvider> {
