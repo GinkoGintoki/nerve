@@ -166,11 +166,14 @@ Repeat the server numbers with a throwaway server and
 ## Screen sharing (in progress)
 
 In a voice channel, the button with the screen picks a screen or window (on macOS the system's
-own picker), a quality, and whether the computer's sound goes along. Everyone else in the channel
+own picker), a quality, and whether the computer's sound goes along. With a window that's only what
+its program plays, with a screen everything you hear (on Linux always), but never the people in the
+call. To Windows, all windows and tabs of a browser are one program. Everyone else in the channel
 gets a line "… is sharing" with a **Watch** button over the microphone; the **Live** mark below the
 sharer's name does the same. The text channel stays next to the stream if the window is at least
 1000 pixels wide and it isn't hidden (the button with the speech bubble, which gets a dot when
-someone writes); volume and **Stop watching** are at the bottom, next to the microphone.
+someone writes); volume and **Stop watching** are at the bottom, next to the microphone, and before
+them what reaches you, "1440p · 60 fps", renewed every other second.
 Only people watching receive the picture and its sound, and while nobody does, nothing is
 encoded or sent at all.
 

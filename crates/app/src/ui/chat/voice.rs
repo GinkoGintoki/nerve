@@ -60,6 +60,8 @@ pub struct VoiceUi {
     pub(super) own: Option<Own>,
     #[cfg(test)]
     pub(super) pretended_share: Option<nerve_proto::StreamInfo>,
+    #[cfg(test)]
+    pub(super) pretended_arriving: Option<nerve_voice::stream::Arriving>,
     /// The watched stream fills the screen.
     pub(super) theater: bool,
     /// How long the buttons over it stay.
@@ -99,6 +101,8 @@ impl VoiceUi {
             own: None,
             #[cfg(test)]
             pretended_share: None,
+            #[cfg(test)]
+            pretended_arriving: None,
             theater: false,
             theater_bar_until: None,
             announce: false,
@@ -298,6 +302,7 @@ impl ChatView {
         let redraw = match &update {
             Update::Level(_) => self.voice.panel.is_some(),
             Update::Ping { ms } => call.ping_ms != Some(*ms),
+            Update::ScreenArriving { arriving, .. } => call.arriving.as_ref() != Some(arriving),
             Update::Offer { .. } | Update::Speaking(_) => false,
             _ => true,
         };

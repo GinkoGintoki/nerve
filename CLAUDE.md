@@ -313,14 +313,21 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   are taken. Few pictures *sent* without that line: look for `Budget`'s "were left out".
 - `mfplat.dll` is loaded by hand: European "N" editions of Windows lack it, and the app wouldn't
   start there if it were linked (CI looks for it in nerve.exe).
-- The line next to "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`).
+- The line next to "Stop sharing" shows what goes out and what encodes it (`Update::ShareSending`),
+  the one before a watched stream's volume what arrives (`Update::ScreenArriving`).
   Ask the owner for that line, and for `nerve.log` (next to `session.json`; `logging.rs`).
 
 ## Computer sound (crates/capture: all system interfaces that WebRTC's capturer lacks)
-- Rule: viewers hear everything the sharer hears, except Nerve itself (or they'd hear themselves).
-  If sound fails, the picture is still shared and `StreamInfo.sound` is corrected (`ShareSilent`).
+- Rule: with a screen, viewers hear everything the sharer hears, with a window only its program
+  (`Whose`). Never Nerve itself, or they'd hear themselves. If sound fails, the picture is still
+  shared and `StreamInfo.sound` is corrected (`ShareSilent`); never take everyone's sound instead.
 - Windows: WASAPI process loopback excluding our process *tree*, so a browser started by clicking a
-  link in Nerve would be silent too. Needs Windows 10 2004.
+  link in Nerve would be silent too. Needs Windows 10 2004. For a window it includes the tree of the
+  window's process instead (`program.rs`). If Nerve is in that tree (opened from the browser's list
+  of downloads, say) there's no sound, and the sharer is told why.
+- Windows' "process tree" is only the process and what it started *itself* (measured on Server 2022
+  and 2025). Programs with Windows' built-in Edge play their sound one generation further down, so
+  `together.rs` looks twice a second for such processes and mixes them in.
 - Linux: an unconnected PipeWire stream, linked by hand to every `Stream/Output/Audio` node that
   isn't ours and has no `node.link-group` (effects pass on other programs' sound). The `pipewire`
   crate needs headers newer than Ubuntu 22.04's, hence ubuntu-24.04 in CI (glibc 2.39).
@@ -328,6 +335,8 @@ measurable results (RAM, fps, bitrate, latency) and a short hands-on checklist i
   the system picker spares the "screen recording" permission. A window comes with its program's
   sound only. A still screen delivers no pictures, so the last one is repeated for new viewers.
 - Sound that stops must be filled with silence (`Blocks`): gaps make viewers' jitter buffers grow.
+- `check-program-sound.ps1` (every Windows build, on a pretended sound card) has a "game" with a
+  window and a "browser" play at the same time, and measures the delay: 57-74 ms for both ways.
 - `sound_check` plays a tone itself and records another process's. CI runs it on every push on Linux
   (`.github/check-linux-sound.sh`, pretended speaker) and, with the `build` label, on Windows
   (virtual sound card, in a job of its own) and macOS.

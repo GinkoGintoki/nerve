@@ -11,8 +11,12 @@ mod h264;
 mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(windows)]
+mod program;
 pub mod screen;
 pub mod sound;
+#[cfg(windows)]
+mod together;
 #[cfg(windows)]
 mod windows;
 

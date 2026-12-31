@@ -14,7 +14,7 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use nerve_app::state::InVoice;
 use nerve_proto::{StreamInfo, UserId};
 use nerve_voice::desktop::{self, Capturable, Kind};
-use nerve_voice::stream::{Mirror, Picture, Pictures, Quality, Sending, Share};
+use nerve_voice::stream::{Arriving, Mirror, Picture, Pictures, Quality, Sending, Share};
 
 use super::super::art::{Landscape, icon, landscape};
 use super::super::widgets::{
@@ -239,6 +239,11 @@ pub(super) fn describe(sending: &Sending) -> String {
     format!("{}p · {} fps · {by}", sending.height, sending.fps)
 }
 
+/// "1440p · 60 fps": what reaches you of the stream you watch.
+fn describe_arriving(arriving: &Arriving) -> String {
+    format!("{}p · {} fps", arriving.height, arriving.fps)
+}
+
 /// What to say while you share `title`: how it goes out, once it does.
 pub(super) fn describe_sharing(
     title: &str,
@@ -252,8 +257,8 @@ pub(super) fn describe_sharing(
     }
 }
 
-const SOUND_HINT: &str = if desktop::SYSTEM_PICKER {
-    "Everything you hear, without the people in the call. With a window: only that program."
+const SOUND_HINT: &str = if desktop::WINDOW_SOUND_ALONE {
+    "A window: only that program. A screen: everything you hear, without the people in the call."
 } else {
     "Everything you hear, without the people in the call."
 };
@@ -266,6 +271,15 @@ impl ChatView {
             return self.voice.pretended_share.as_ref();
         }
         self.voice.call.as_ref()?.sharing.as_ref()
+    }
+
+    /// How the stream you watch arrives. Window tests have no call.
+    fn arriving(&self) -> Option<&Arriving> {
+        #[cfg(test)]
+        if self.voice.pretended_arriving.is_some() {
+            return self.voice.pretended_arriving.as_ref();
+        }
+        self.voice.call.as_ref()?.arriving.as_ref()
     }
 
     pub(super) fn sharing(&self) -> bool {
@@ -865,7 +879,8 @@ impl ChatView {
         Some(mark.into_any_element())
     }
 
-    /// The stream's own controls: how loud it is, and the way out.
+    /// The stream's own controls: how well it arrives, how loud it is, and
+    /// the way out.
     fn render_stream_controls(&self, watching: &Watching, cx: &mut Context<Self>) -> Div {
         let sound = self.watched_stream().is_some_and(|s| s.sound);
         let percent = self.voice.settings.stream_volume * 100.0;
@@ -876,6 +891,16 @@ impl ChatView {
             let what = "This is what the others see";
             return controls.child(div().mr(px(6.)).child(what)).child(back);
         };
+        let arrives = self.arriving().map(|arriving| {
+            let tip = "How big and how smooth the stream reaches you";
+            tip_on(div().id("stream-arrives"), tip)
+                .debug_selector(|| "stream-arrives".into())
+                .flex_none()
+                .w(px(STREAM_ARRIVES))
+                .whitespace_nowrap()
+                .child(describe_arriving(arriving))
+        });
+        let controls = controls.children(arrives);
         let controls = match sound {
             true => controls.child(
                 tip_on(div().id("stream-volume"), "How loud the stream is")
@@ -1145,8 +1170,11 @@ impl ChatView {
 /// The text channel next to a stream.
 const CHAT_WIDTH: f32 = 296.;
 const GAP: f32 = 12.;
-/// Volume and "Stop watching".
-const STREAM_CONTROLS: f32 = 320.;
+/// "1440p · 60 fps" (94 pixels), always this wide: what's next to it
+/// shouldn't move with each number.
+const STREAM_ARRIVES: f32 = 104.;
+/// That, the volume and "Stop watching".
+const STREAM_CONTROLS: f32 = 320. + STREAM_ARRIVES + 8.;
 /// How much height the people under a stream may take.
 const BELOW: f32 = 150.;
 /// Narrower windows show a stream without the text channel.
@@ -1177,6 +1205,18 @@ mod tests {
         // A server too old to say who watches.
         assert_eq!(said(Some(&sending), None), describe(&sending));
         assert_eq!(said(None, None), "Sharing Screen 1");
+    }
+
+    #[test]
+    fn viewers_see_what_reaches_them() {
+        let mut arriving = Arriving {
+            width: 2560,
+            height: 1440,
+            fps: 60,
+        };
+        assert_eq!(describe_arriving(&arriving), "1440p · 60 fps");
+        arriving.fps = 0;
+        assert_eq!(describe_arriving(&arriving), "1440p · 0 fps");
     }
 
     #[test]
