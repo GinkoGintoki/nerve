@@ -25,10 +25,12 @@ use pw::stream::{StreamBox, StreamFlags};
 use pw::types::ObjectType;
 
 use crate::RATE;
+use crate::sound::Part;
 
 /// Record until `stopped`. `on_sound` gets whatever came in, every 20 ms at
 /// the latest, or nothing.
 pub fn record(
+    _everyone: Part,
     stopped: &AtomicBool,
     on_open: &mut dyn FnMut(),
     on_sound: &mut dyn FnMut(&[i16]),

@@ -134,6 +134,11 @@ pub enum Update {
     ShareSilent(String),
     /// How the shared screen goes out, every other second.
     ShareSending(stream::Sending),
+    /// How the screen of `user`, whom you watch, arrives, every other second.
+    ScreenArriving {
+        user: UserId,
+        arriving: stream::Arriving,
+    },
     /// Sharing stopped by itself (e.g. the shared window closed); tell the
     /// others with a `voice_stream` and show this.
     ShareEnded(String),

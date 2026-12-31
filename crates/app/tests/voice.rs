@@ -818,6 +818,15 @@ async fn a_shared_screen_reaches_exactly_its_viewers() {
     assert!(median < 150, "delay {median} ms");
     assert_eq!(cat_sees.count(), 0, "Cat didn't ask to watch");
 
+    // Bob is told how it arrives, like Ana how it goes out.
+    let told = |p: &Person| p.call.as_ref().unwrap().0.arriving.clone();
+    let arriving = told(&bob).expect("Bob isn't told how the stream arrives");
+    println!("Bob is told: {arriving:?}");
+    assert_eq!((arriving.width, arriving.height), SCREEN);
+    let (told_fps, least) = (arriving.fps as f32, expected_fps());
+    assert!(told_fps >= least && told_fps <= 40.0, "{arriving:?}");
+    assert_eq!((told(&ana), told(&cat)), (None, None));
+
     // The sound comes with it, left and right kept apart; only for Bob.
     assert!(bob.devices.heard_on(LEFT, TONES[0], from) > 0.9);
     assert!(bob.devices.heard_on(RIGHT, TONES[2], from) > 0.9);
@@ -857,6 +866,8 @@ async fn a_shared_screen_reaches_exactly_its_viewers() {
     let (count, from) = (bob_sees.count(), Instant::now());
     run(&mut [&mut ana, &mut bob, &mut cat], MS(700)).await;
     assert_eq!(bob_sees.count(), count, "pictures after the end");
+    bob.call.as_mut().unwrap().0.watch(None);
+    assert_eq!(told(&bob), None, "nothing is watched any more");
     assert_eq!(
         bob.devices.heard(TONES[0], from),
         0.0,

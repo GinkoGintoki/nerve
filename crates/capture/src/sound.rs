@@ -1,10 +1,12 @@
 //! Records what the computer plays (games, videos, music) for a shared
 //! screen, without Nerve's own sound: otherwise everyone in the call would
-//! hear themselves back.
+//! hear themselves back. For a shared window, only what its program plays.
 //!
 //! - Windows 10 (2004) and newer: WASAPI process loopback, "everything but
-//!   this program and what it started".
-//! - Linux: PipeWire, connected to every other program that plays something.
+//!   this program and what it started", or only a program and what it started.
+//! - Linux: PipeWire, connected to every other program that plays something,
+//!   also for a window: with the desktop's own picker, nobody says which
+//!   program that belongs to.
 //! - macOS: not here; the sound comes with the picture (`mac.rs`).
 
 #[cfg(target_os = "linux")]
@@ -17,6 +19,7 @@ mod system {
     use std::sync::atomic::AtomicBool;
 
     pub fn record(
+        _everyone: super::Part,
         _stopped: &AtomicBool,
         _on_open: &mut dyn FnMut(),
         _on_sound: &mut dyn FnMut(&[i16]),
@@ -33,8 +36,30 @@ use anyhow::{Context, anyhow};
 
 use crate::blocks::Blocks;
 
+/// Whose sound to record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// All that you hear, except Nerve.
+    Everyone,
+    /// The program that this window belongs to (see [`ALONE`]).
+    Window(u64),
+}
+
+/// Whether a window's program can be recorded alone. Otherwise a window comes
+/// with everyone's sound.
+pub const ALONE: bool = cfg!(windows);
+
+/// What one recording of the system's can deliver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Everyone,
+    /// This process and those it started itself, but not what they started.
+    #[cfg(windows)]
+    Process(u32),
+}
+
 /// Recording, until dropped.
-pub struct Recording(Arc<AtomicBool>);
+pub struct Recording(pub(crate) Arc<AtomicBool>);
 
 impl Drop for Recording {
     fn drop(&mut self) {
@@ -44,13 +69,27 @@ impl Drop for Recording {
 
 /// Start recording. `on_block` gets [`BLOCK`](crate::BLOCK) samples (left/right pairs,
 /// interleaved) every 10 ms, silence included.
-pub fn record(on_block: impl FnMut(&[i16]) + Send + 'static) -> anyhow::Result<Recording> {
+pub fn record(
+    whose: Whose,
+    on_block: impl FnMut(&[i16]) + Send + 'static,
+) -> anyhow::Result<Recording> {
+    match whose {
+        #[cfg(windows)]
+        Whose::Window(id) => crate::together::record(id, on_block),
+        _ => record_part(Part::Everyone, on_block),
+    }
+}
+
+pub(crate) fn record_part(
+    part: Part,
+    on_block: impl FnMut(&[i16]) + Send + 'static,
+) -> anyhow::Result<Recording> {
     let stopped = Arc::new(AtomicBool::new(false));
     let recording = Recording(stopped.clone());
     let (started, result) = mpsc::channel();
     std::thread::Builder::new()
         .name("nerve-sound".into())
-        .spawn(move || keep_recording(&stopped, started, on_block))
+        .spawn(move || keep_recording(part, &stopped, started, on_block))
         .context("starting to record the computer's sound")?;
     result
         .recv_timeout(Duration::from_secs(5))
@@ -59,6 +98,7 @@ pub fn record(on_block: impl FnMut(&[i16]) + Send + 'static) -> anyhow::Result<R
 }
 
 fn keep_recording(
+    part: Part,
     stopped: &AtomicBool,
     started: mpsc::Sender<anyhow::Result<()>>,
     on_block: impl FnMut(&[i16]),
@@ -67,6 +107,7 @@ fn keep_recording(
     let mut blocks = Blocks::new(Instant::now(), on_block);
     loop {
         let result = system::record(
+            part,
             stopped,
             &mut || {
                 opened = true;

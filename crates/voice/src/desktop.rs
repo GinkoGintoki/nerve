@@ -15,6 +15,7 @@ use libwebrtc::desktop_capturer::{
     CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame,
 };
 use nerve_capture::screen;
+use nerve_capture::sound::{self, Whose};
 
 use crate::stream::{FrameSink, Quality, ScreenSource, SoundSink, SoundSource, Wanted};
 
@@ -34,6 +35,10 @@ pub struct Capturable {
 
 /// Whether the system shows its own picker (macOS) instead of [`list`].
 pub const SYSTEM_PICKER: bool = cfg!(target_os = "macos");
+
+/// Whether a shared window comes with its program's sound only, and not with
+/// everything the computer plays.
+pub const WINDOW_SOUND_ALONE: bool = SYSTEM_PICKER || sound::ALONE;
 
 fn options(kind: Kind) -> DesktopCapturerOptions {
     let source = match kind {
@@ -87,10 +92,15 @@ fn list_here() -> Vec<Capturable> {
 /// A picture and, if asked for, its sound.
 pub type Captured = (Box<dyn ScreenSource>, Option<Box<dyn SoundSource>>);
 
-/// Capture `what`, and everything the computer plays except Nerve.
+/// Capture `what` and its sound: for a screen everything the computer plays
+/// except Nerve, for a window what its program plays ([`WINDOW_SOUND_ALONE`]).
 pub fn capture(what: Capturable, quality: Quality, sound: bool) -> Captured {
     let fps = quality.fps;
-    let sound = sound.then(|| Box::new(ComputerSound) as Box<dyn SoundSource>);
+    let whose = match what.kind {
+        Kind::Screen => Whose::Everyone,
+        Kind::Window => Whose::Window(what.id),
+    };
+    let sound = sound.then(|| Box::new(ComputerSound(whose)) as Box<dyn SoundSource>);
     (Box::new(DesktopScreen { what, fps }), sound)
 }
 
@@ -107,12 +117,12 @@ pub fn pick(_quality: Quality, _sound: bool) -> Captured {
     unreachable!("only with SYSTEM_PICKER")
 }
 
-/// Everything the computer plays, except Nerve.
-struct ComputerSound;
+/// What the computer plays, or one of its programs.
+struct ComputerSound(Whose);
 
 impl SoundSource for ComputerSound {
     fn start(self: Box<Self>, sink: SoundSink) -> anyhow::Result<Box<dyn Send>> {
-        let recording = nerve_capture::sound::record(move |block| sink.push(block))?;
+        let recording = sound::record(self.0, move |block| sink.push(block))?;
         Ok(Box::new(recording))
     }
 }

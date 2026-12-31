@@ -115,6 +115,10 @@ jobs:
           check=./target/debug/examples/sound_check.exe
           $check play 440 20 & sleep 2
           $check check 440
+      - name: A window comes with its program's sound only
+        timeout-minutes: 5
+        shell: pwsh
+        run: .github/check-program-sound.ps1 -Check .\target\debug\examples\sound_check.exe
 
   build:
     name: Build ${{ matrix.name }}

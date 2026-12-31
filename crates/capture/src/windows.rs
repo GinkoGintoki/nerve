@@ -5,10 +5,12 @@ use anyhow::{Context, anyhow};
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
 use crate::RATE;
+use crate::sound::Part;
 
 /// Record until `stopped`. `on_sound` gets whatever came in, every 20 ms at
 /// the latest, or nothing.
 pub fn record(
+    part: Part,
     stopped: &AtomicBool,
     on_open: &mut dyn FnMut(),
     on_sound: &mut dyn FnMut(&[i16]),
@@ -18,8 +20,12 @@ pub fn record(
     if com.is_err() {
         return Err(anyhow!("Windows' sound system isn't available ({com:?})"));
     }
-    // `false`: everything except this process and the ones it started.
-    let mut client = AudioClient::new_application_loopback_client(std::process::id(), false)
+    // Each time a process and those it started: only them, or all others.
+    let (process, only) = match part {
+        Part::Everyone => (std::process::id(), false),
+        Part::Process(process) => (process, true),
+    };
+    let mut client = AudioClient::new_application_loopback_client(process, only)
         .context("this needs Windows 10 version 2004 or newer")?;
     let format = WaveFormat::new(16, 16, SampleType::Int, RATE as usize, 2, None);
     let mode = StreamMode::EventsShared {

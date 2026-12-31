@@ -17,7 +17,7 @@ use nerve_app::updater::Update;
 use nerve_proto::{Channel, ChannelKind, Message, Role, ServerEvent, StreamInfo, User, VoiceState};
 use nerve_update::Version;
 use nerve_voice::sounds::Sound;
-use nerve_voice::stream::{Mirror, Quality};
+use nerve_voice::stream::{Arriving, Mirror, Quality};
 
 use super::super::{Globals, art, frame};
 use super::channels::Named;
@@ -294,6 +294,53 @@ fn a_stream_has_the_text_channel_next_to_it(cx: &mut TestAppContext) {
     assert!(stream.right() < composer.left(), "{stream:?} {composer:?}");
     // The channel list made room for the stream.
     assert!(f32::from(stream.left()) < sidebar::WIDTH, "{stream:?}");
+}
+
+/// Viewers see how well the stream arrives, like whoever shares it sees how
+/// it goes out: once there's something to tell, and in every window.
+#[gpui::test]
+fn viewers_see_how_the_stream_arrives(cx: &mut TestAppContext) {
+    let (window, cx) = Window::open(cx);
+    window.watch_stella(cx);
+    assert!(!shown(cx, "stream-arrives"), "nothing has arrived yet");
+    let before = place(cx, "stream");
+
+    let arrives = |cx: &mut VisualTestContext, height, fps| {
+        window.update(cx, |view, cx| {
+            let width = height * 16 / 9;
+            view.voice.pretended_arriving = Some(Arriving { width, height, fps });
+            cx.notify();
+        });
+    };
+    arrives(cx, 1440, 60);
+    assert!(shown(cx, "stream-arrives"));
+    assert_eq!(place(cx, "stream"), before, "the picture jumped");
+
+    for (width, height) in [(1180., 760.), (760., 480.), (1000., 700.), (1920., 1080.)] {
+        resize(cx, width, height);
+        let what = format!("{width}×{height}");
+        arrives(cx, 720, 5);
+        let (text, volume) = (place(cx, "stream-arrives"), place(cx, "stream-volume"));
+        assert!(text.top() >= place(cx, "stream").bottom(), "{what}");
+        assert!(text.right() <= volume.left(), "{what}: {text:?} {volume:?}");
+        let controls = place(cx, "stream-controls");
+        assert!(text.is_contained_within(&controls), "{what}: {text:?}");
+        for part in ["people-in-voice", "call-buttons"] {
+            assert!(!overlap(controls, place(cx, part)), "{what}: over {part}");
+        }
+        // More digits don't push the volume around.
+        arrives(cx, 1440, 60);
+        assert_eq!(place(cx, "stream-volume"), volume, "{what}");
+    }
+
+    // On the whole screen, too.
+    resize(cx, 1920., 1080.);
+    click(cx, "theater");
+    let middle = place(cx, "stream").center();
+    cx.simulate_mouse_move(middle, None, Modifiers::default());
+    cx.run_until_parked();
+    let (text, controls) = (place(cx, "stream-arrives"), place(cx, "stream-controls"));
+    assert!(text.is_contained_within(&controls), "{text:?}");
 }
 
 /// The owner wants everything about a stream in one place: at the bottom,

@@ -3,7 +3,7 @@
 use nerve_proto::{ChannelId, ClientEvent, ServerEvent, StreamInfo, UserId, VoiceEnd};
 use nerve_voice::devices::AudioIo;
 use nerve_voice::sounds::Sound;
-use nerve_voice::stream::{Mirror, Pictures, Sending, Share};
+use nerve_voice::stream::{Arriving, Mirror, Pictures, Sending, Share};
 use nerve_voice::{Engine, Update, VoiceSettings};
 use tokio::sync::mpsc;
 
@@ -56,6 +56,8 @@ pub struct Call {
     pub viewers: Option<Vec<UserId>>,
     /// Whose shared screen I watch.
     pub watching: Option<UserId>,
+    /// How that arrives, once it does.
+    pub arriving: Option<Arriving>,
 }
 
 impl Call {
@@ -90,6 +92,7 @@ impl Call {
             sending: None,
             viewers: None,
             watching: None,
+            arriving: None,
         };
         Ok((call, updates))
     }
@@ -124,6 +127,9 @@ impl Call {
 
     /// Watch someone's shared screen, or stop (`None`).
     pub fn watch(&mut self, user: Option<UserId>) {
+        if self.watching != user {
+            self.arriving = None;
+        }
         self.watching = user;
         self.engine.watch(user);
     }
@@ -183,6 +189,13 @@ impl Call {
             Update::ShareSending(sending) => {
                 if self.sharing.is_some() && sending.fps > 0 {
                     self.sending = Some(sending);
+                }
+            }
+            // Before the first picture there's nothing to tell; after it, "0"
+            // says that the stream stands still.
+            Update::ScreenArriving { user, arriving } => {
+                if self.watching == Some(user) && (self.arriving.is_some() || arriving.fps > 0) {
+                    self.arriving = Some(arriving);
                 }
             }
             Update::ShareEnded(text) => {

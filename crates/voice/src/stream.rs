@@ -89,6 +89,15 @@ pub struct Sending {
     pub on_graphics_card: bool,
 }
 
+/// How the watched screen arrives at the moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arriving {
+    pub width: u32,
+    pub height: u32,
+    /// Pictures in the last second. 0: the stream stands still.
+    pub fps: u32,
+}
+
 /// Whether what is shared goes out. While nobody watches it doesn't: then
 /// there's no need to capture or encode anything either. A connection has one
 /// for everything it ever shares.

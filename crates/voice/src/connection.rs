@@ -37,8 +37,8 @@ use crate::devices::Playback;
 use crate::encoder::{self, Encoders, Own};
 use crate::room::{self, Room};
 use crate::stream::{
-    FrameSink, Mirror, Outlet, Picture, Quality, Sending, Share, SoundSink, Stage, Way, to_picture,
-    wall_clock_us,
+    Arriving, FrameSink, Mirror, Outlet, Picture, Quality, Sending, Share, SoundSink, Stage, Way,
+    to_picture, wall_clock_us,
 };
 use crate::{Controls, RATE, Update, VoiceSettings};
 
@@ -952,6 +952,8 @@ impl Connection {
             let ms = (seconds * 1000.0).round() as u32;
             let _ = self.updates.send(Update::Ping { ms });
         }
+        let watched = self.sections.iter().find(|s| s.kind == TrackKind::Screen);
+        let watched = watched.and_then(|s| Some((s.user?, s.transceiver.mid()?)));
         for s in &stats {
             match s {
                 RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
@@ -978,20 +980,34 @@ impl Connection {
                         o.outbound.pli_count,
                     )
                 }
-                RtcStats::InboundRtp(i) if i.stream.kind == "video" => log::info!(
-                    "screen received: {}x{} {:.0} fps, {} decoded ({} full), {} dropped, \
+                RtcStats::InboundRtp(i) if i.stream.kind == "video" => {
+                    if let Some((user, mid)) = &watched
+                        && *mid == i.inbound.mid
+                    {
+                        let _ = self.updates.send(Update::ScreenArriving {
+                            user: *user,
+                            arriving: Arriving {
+                                width: i.inbound.frame_width,
+                                height: i.inbound.frame_height,
+                                fps: i.inbound.frames_per_second.round() as u32,
+                            },
+                        });
+                    }
+                    log::info!(
+                        "screen received: {}x{} {:.0} fps, {} decoded ({} full), {} dropped, \
                      {} freezes, {} packets lost, {} lost-packet and {} full-picture requests",
-                    i.inbound.frame_width,
-                    i.inbound.frame_height,
-                    i.inbound.frames_per_second,
-                    i.inbound.frames_decoded,
-                    i.inbound.key_frames_decoded,
-                    i.inbound.frames_dropped,
-                    i.inbound.freeze_count,
-                    i.received.packets_lost,
-                    i.inbound.nack_count,
-                    i.inbound.pli_count,
-                ),
+                        i.inbound.frame_width,
+                        i.inbound.frame_height,
+                        i.inbound.frames_per_second,
+                        i.inbound.frames_decoded,
+                        i.inbound.key_frames_decoded,
+                        i.inbound.frames_dropped,
+                        i.inbound.freeze_count,
+                        i.received.packets_lost,
+                        i.inbound.nack_count,
+                        i.inbound.pli_count,
+                    )
+                }
                 _ => {}
             }
         }
